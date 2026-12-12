@@ -528,7 +528,9 @@ impl Templates {
                 .filter(|(b, _)| !relative.contains_key(b))
                 .find_map(|(b, base_values)| {
                     let d = values[0] - base_values[0];
-                    (values.iter().zip(base_values)).all(|(v, b)| v - b == d).then_some((*b, d))
+                    (values.iter().zip(base_values))
+                        .all(|(v, b)| v - b == d)
+                        .then_some((*b, d))
                 });
             if let Some(base) = base {
                 relative.insert(*c, base);
