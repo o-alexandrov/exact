@@ -56,14 +56,26 @@ fn an_action_string_holding_declaration_text_keeps_every_row() {
     let src = "component App\n  state s = \"\"\n  action odd\n    s = \";const a_2=act(()=>{});\"\n  action unnamed\n    s = \"x\"\n  action plain\n    s = \"y\"\n  view\n    column\n      button press=odd testId=\"odd\"\n        text \"odd\"\n      button press=plain testId=\"plain\"\n        text s\n";
     let plan = contract::compile(src).unwrap();
     let js = crate::emit::emit(&plan, false, false).unwrap().js;
-    let row = |name: &str| plan.actions.iter().position(|r| plan.str(r.name) == name).unwrap();
+    let row = |name: &str| {
+        plan.actions
+            .iter()
+            .position(|r| plan.str(r.name) == name)
+            .unwrap()
+    };
     let declared = |i: usize| js.matches(&format!("const a_{i}=")).count();
-    assert_eq!((row("odd"), row("unnamed"), row("plain")), (0, 1, 2), "{js}");
+    assert_eq!(
+        (row("odd"), row("unnamed"), row("plain")),
+        (0, 1, 2),
+        "{js}"
+    );
     // The literal's own text is the one `a_2` declaration-looking string; the real a_2 is declared too.
     assert_eq!(declared(0), 1, "{js}");
     assert_eq!(declared(1), 0, "{js}");
     assert_eq!(declared(2), 2, "{js}");
-    assert!(js.contains(";const a_2=act(()=>{});\""), "the literal is whole: {js}");
+    assert!(
+        js.contains(";const a_2=act(()=>{});\""),
+        "the literal is whole: {js}"
+    );
 }
 
 /// A plan whose only trapping action nothing names keeps no trap label, commit-trap report or table.
@@ -73,5 +85,9 @@ fn dropped_trapping_actions_leave_no_table_or_trap_reports() {
     let out = crate::emit::emit(&plan, false, false).unwrap();
     assert!(!out.js.contains("namedActions("), "{}", out.js);
     assert!(!out.js.contains("$E"), "{}", out.js);
-    assert!(out.names.contains("export const commitTraps=false;"), "{}", out.names);
+    assert!(
+        out.names.contains("export const commitTraps=false;"),
+        "{}",
+        out.names
+    );
 }
