@@ -355,9 +355,17 @@ fn a_shared_budget_loop_is_one_call_that_steps_as_the_inline_loop() {
     let shapes = [
         ("range(n).map(x => x * 2)", "xs.filter(x => x > 3)"),
         // A nested map: its inner steps count on the outer reader's budget.
-        ("range(n).map(x => range(n).map(y => y).length)", "xs.filter(x => x > 0)"),
+        (
+            "range(n).map(x => range(n).map(y => y).length)",
+            "xs.filter(x => x > 0)",
+        ),
     ];
-    for (n, nested, want) in [(3, 0, Some("3/1/true/0")), (3, 1, Some("3/3/true/0")), (40000, 0, None), (300, 1, None)] {
+    for (n, nested, want) in [
+        (3, 0, Some("3/1/true/0")),
+        (3, 1, Some("3/3/true/0")),
+        (40000, 0, None),
+        (300, 1, None),
+    ] {
         let (xs, big) = shapes[nested];
         let mut plan = contract::compile(&format!("component App\n  derive n = {n}\n  derive xs = {xs}\n  derive big = {big}\n  derive kept = xs.filter(x => x >= 0)\n  derive same = kept.length == xs.length\n  derive empty = range(0).map(x => x).length\n  view\n    text `${{xs.length}}/${{big.length}}/${{same}}/${{empty}}`\n")).unwrap();
         for row in &mut plan.derives {
@@ -383,7 +391,10 @@ fn a_shared_budget_loop_is_one_call_that_steps_as_the_inline_loop() {
         .current_dir(&dir)
         .output()
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "Trap(ValueTooLarge { pc: 9 })");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "Trap(ValueTooLarge { pc: 9 })"
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
