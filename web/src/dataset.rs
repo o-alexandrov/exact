@@ -169,29 +169,32 @@ fn lower_native(plan: &Plan, pairs: Vec<Entry>) -> Checked<Entry> {
     let mut fields = Vec::with_capacity(pairs.len() / 2);
     let mut pairs = pairs.into_iter();
     while let (Some(key), Some(value)) = (pairs.next(), pairs.next()) {
-        let raw_key = key
-            .value
-            .as_ref()
-            .and_then(Value::as_str)
-            .ok_or_else(|| "native view prop needs a literal name".to_string())?;
-        let quoted_key = quote(raw_key);
-        match value.value {
-            Some(v) => match format::text(&v) {
-                Some(Some(text)) => fields.push(format!("{quoted_key}:{}", quote(&text))),
-                Some(None) => {}
+        if let Some(raw_key) = key.value.as_ref().and_then(Value::as_str) {
+            let quoted_key = quote(raw_key);
+            match value.value {
+                Some(v) => match format::text(&v) {
+                    Some(Some(text)) => fields.push(format!("{quoted_key}:{}", quote(&text))),
+                    Some(None) => {}
+                    None => {
+                        return Err(format!(
+                            "native view prop `{raw_key}` needs text, a number or a boolean without NUL"
+                        ));
+                    }
+                },
                 None => {
-                    return Err(format!(
-                        "native view prop `{raw_key}` needs text, a number or a boolean without NUL"
+                    Helper::Data.require(plan);
+                    fields.push(format!(
+                        "...((v)=>v===null?{{}}:{{{quoted_key}:v}})($dataValue({quoted_key},{}))",
+                        value.js
                     ));
                 }
-            },
-            None => {
-                Helper::Data.require(plan);
-                fields.push(format!(
-                    "...((v)=>v===null?{{}}:{{{quoted_key}:v}})($dataValue({quoted_key},{}))",
-                    value.js
-                ));
             }
+        } else {
+            Helper::Data.require(plan);
+            fields.push(format!(
+                "...((k,v)=>v===null?{{}}:{{[k]:v}})(String({}),$dataValue(String({}),{}))",
+                key.js, key.js, value.js
+            ));
         }
     }
     Ok(entry(format!("({{{}}})", fields.join(",")), false))
