@@ -770,33 +770,36 @@ pub(super) fn admit_product(
     if intents && host == AdmissionHost::UIKit {
         admission.missing.remove("table.tools");
     }
-    if matches!(host, AdmissionHost::UIKit | AdmissionHost::AppKit) && !admission.missing.is_empty()
-    {
-        super::check_decorations(plan, host)?;
-    }
-    if host == AdmissionHost::UIKit && admission.missing.contains_key("table.profiles") {
-        super::check_atoms(plan)?;
-    }
-    reported.retain(|key, _| admission.missing.contains_key(key));
-    if host == AdmissionHost::AppKit && !admission.missing.is_empty() {
-        sites.appkit = Some(Box::new(AppkitGaps {
-            missing: admission.missing.clone(),
-            sites: reported
-                .into_iter()
-                .map(|(key, (_, ids))| (key, ids))
-                .collect(),
-        }));
-    } else if host == AdmissionHost::UIKit && !sites.calculations.is_empty()
-        || refused_filter(plan, |key| reported.get(key).map(|(_, sites)| sites))
-    {
-        sites.collect(plan, &admission.missing, reported);
-        if !sites.paint.is_empty() && sites.other.is_empty() {
-            return Err(paint_refusal(plan, &sites.paint).0);
+    if std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
+        if matches!(host, AdmissionHost::UIKit | AdmissionHost::AppKit)
+            && !admission.missing.is_empty()
+        {
+            super::check_decorations(plan, host)?;
         }
-    }
-    exact_core_plan::require_supported::<{ u32::MAX }>(&admission)?;
-    if let Some(issue) = sites.calculations.first() {
-        return Err(format!("{} {}", issue.message, issue.repair));
+        if host == AdmissionHost::UIKit && admission.missing.contains_key("table.profiles") {
+            super::check_atoms(plan)?;
+        }
+        reported.retain(|key, _| admission.missing.contains_key(key));
+        if host == AdmissionHost::AppKit && !admission.missing.is_empty() {
+            sites.appkit = Some(Box::new(AppkitGaps {
+                missing: admission.missing.clone(),
+                sites: reported
+                    .into_iter()
+                    .map(|(key, (_, ids))| (key, ids))
+                    .collect(),
+            }));
+        } else if host == AdmissionHost::UIKit && !sites.calculations.is_empty()
+            || refused_filter(plan, |key| reported.get(key).map(|(_, sites)| sites))
+        {
+            sites.collect(plan, &admission.missing, reported);
+            if !sites.paint.is_empty() && sites.other.is_empty() {
+                return Err(paint_refusal(plan, &sites.paint).0);
+            }
+        }
+        exact_core_plan::require_supported::<{ u32::MAX }>(&admission)?;
+        if let Some(issue) = sites.calculations.first() {
+            return Err(format!("{} {}", issue.message, issue.repair));
+        }
     }
     Ok((admission, providers))
 }

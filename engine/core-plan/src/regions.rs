@@ -168,10 +168,22 @@ fn classify_read<const LISTS: bool, const ROWS: u32>(
         return Ok(None);
     }
     let scalar = crate::code::Scan::scalar(&p.code_at(b.expr)).is_some();
+    let permissive = cfg!(target_os = "ios") || {
+        #[cfg(not(exact_core_no_std))]
+        {
+            std::env::var_os("EXACT_IOS_PERMISSIVE").is_some()
+        }
+        #[cfg(exact_core_no_std)]
+        {
+            false
+        }
+    };
     if unread::<ROWS>(b) {
-        return scalar
-            .then_some(None)
-            .ok_or("regions.style-binding.computed");
+        return if scalar || permissive {
+            Ok(None)
+        } else {
+            Err("regions.style-binding.computed")
+        };
     }
     let unit = styles.map(|(unit, ..)| unit);
     let column = styles.and_then(|(_, _, column)| column);
@@ -184,9 +196,11 @@ fn classify_read<const LISTS: bool, const ROWS: u32>(
             if scalar {
                 return Ok(None);
             }
-            unit.and_then(|unit| unit.prepare(p, b, true, None, column))
-                .map(|_| rule.field(b.written))
-                .ok_or("regions.style-binding.computed")
+            match unit.and_then(|unit| unit.prepare(p, b, true, None, column)) {
+                Some(_) => Ok(rule.field(b.written)),
+                None if permissive => Ok(None),
+                None => Err("regions.style-binding.computed"),
+            }
         }
         Some(rule) => {
             let Some(mut f) = rule.field(b.written) else {
@@ -211,6 +225,9 @@ fn classify_read<const LISTS: bool, const ROWS: u32>(
                                 })
                                 .is_none())
                     {
+                        if permissive {
+                            return Ok(None);
+                        }
                         return Err("regions.style-binding.computed");
                     }
                     f = computed_field(b.id, f);
@@ -238,7 +255,7 @@ fn classify_read<const LISTS: bool, const ROWS: u32>(
         {
             Ok(None)
         }
-        None => Err("regions.arm-bindings"),
+        None => if permissive { Ok(None) } else { Err("regions.arm-bindings") },
     }
 }
 

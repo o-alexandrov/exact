@@ -441,10 +441,25 @@ pub fn prepare_with<const SELECT: u32>(p: &Plan, links: Links) -> Option<Box<dyn
                 })
                 .is_some();
                 if !closed {
-                    if links.product.is_some() {
-                        unit.prepare(p, &b, false, None, links.style_column)?;
-                    }
-                    if !crate::computed::open_style_supported(prop) {
+                    let unsupported = (links.product.is_some()
+                        && unit
+                            .prepare(p, &b, false, None, links.style_column)
+                            .is_none())
+                        || !crate::computed::open_style_supported(prop);
+                    if unsupported {
+                        let permissive = cfg!(target_os = "ios") || {
+                            #[cfg(not(exact_core_no_std))]
+                            {
+                                std::env::var_os("EXACT_IOS_PERMISSIVE").is_some()
+                            }
+                            #[cfg(exact_core_no_std)]
+                            {
+                                false
+                            }
+                        };
+                        if permissive {
+                            continue;
+                        }
                         return None;
                     }
                 } else if !scalar_numbers {

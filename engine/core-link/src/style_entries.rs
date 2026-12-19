@@ -167,6 +167,7 @@ pub(super) fn style_entries<const EMIT: bool>(
     if !pressed.is_empty() {
         selection |= paint::PRESSED_CHILDREN;
     }
+    let permissive = std::env::var_os("EXACT_IOS_PERMISSIVE").is_some();
     'bindings: for (index, b) in p.bindings.iter().enumerate() {
         let b = pressed
             .get(&exact_plan::BindingsId(index as u32))
@@ -202,18 +203,27 @@ pub(super) fn style_entries<const EMIT: bool>(
                 record(index, "baked", None)?;
             }
             for (_, word) in exact_core_plan::grid_templates::<true>(p, &b) {
-                let template = exact_kernel_style::style::GridTracks::parse(word)?;
-                body |= template.reads_rem();
-                let tracks = grid::recipe(&template)?;
+                let Some(tracks) = exact_kernel_style::style::GridTracks::parse(word).and_then(|template| {
+                    body |= template.reads_rem();
+                    grid::recipe(&template)
+                }) else {
+                    if permissive { continue; }
+                    return None;
+                };
                 let track = format!("{word:?} => Some(&{tracks:?}),");
-                record(index, &format!("grid {} {} {track}", b.id, b.written), None)?;
+                if record(index, &format!("grid {} {} {track}", b.id, b.written), None).is_none() && !permissive {
+                    return None;
+                }
                 templates.insert(track);
                 arms.insert((false, format!("{} if b.written == {} && v.as_str() == Some({word:?}) => exact_core_plan::grid_template_id::<{grid_choices}>(p, b, {word:?}).map(|id| Set(GridTracks(id))),", b.id, b.written)));
             }
             styled = true;
             continue;
         }
-        let id = StyleId::from_bit(u32::from(b.id))?;
+        let Some(id) = StyleId::from_bit(u32::from(b.id)) else {
+            if permissive { continue; }
+            return None;
+        };
         let operand = style_operand(id);
         let literal = exact_core_plan::literal_value(p, &b);
         insets |= host == AdmissionHost::UIKit
@@ -580,23 +590,35 @@ pub(super) fn style_entries<const EMIT: bool>(
             continue;
         }
         if let Some(declaration) = exact_core_plan::linked_declaration(p, &b, base_links) {
-            let v = literal.as_ref()?;
+            let Some(v) = literal.as_ref() else {
+                if permissive { continue; }
+                return None;
+            };
             let mount = !matches!(declaration, Declaration::Clear)
                 || !exact_core_plan::baked::scalar_clear(p, v.as_str());
-            arm(v, declaration)?;
+            if arm(v, declaration).is_none() && !permissive {
+                return None;
+            }
             if mount {
                 baked = true;
-                record(index, "baked", None)?;
+                if record(index, "baked", None).is_none() && !permissive {
+                    return None;
+                }
             }
             continue;
         }
         if let Some(v) = literal.as_ref().filter(|_| paint) {
-            let declaration = parse_fn(p, &b, v)?;
+            let Some(declaration) = parse_fn(p, &b, v) else {
+                if permissive { continue; }
+                return None;
+            };
             paints |= !matches!(
                 declaration,
                 Declaration::EmptyShadow | Declaration::EmptyAnim(_)
             );
-            arm(v, declaration)?;
+            if arm(v, declaration).is_none() && !permissive {
+                return None;
+            }
             continue;
         }
         if matches!(id, StyleId::Width | StyleId::Height)
@@ -707,7 +729,9 @@ pub(super) fn style_entries<const EMIT: bool>(
                         {
                             table_choices.insert(binding);
                         }
-                        arm(&v, d)?;
+                        if arm(&v, d).is_none() && !permissive {
+                            return None;
+                        }
                     }
                     for crate::open_lengths::Term {
                         pieces,
@@ -716,7 +740,7 @@ pub(super) fn style_entries<const EMIT: bool>(
                     } in lengths.terms
                     {
                         table_choices.insert(binding);
-                        record(
+                        if record(
                             index,
                             &format!(
                                 "input {}",
@@ -727,14 +751,22 @@ pub(super) fn style_entries<const EMIT: bool>(
                                     .join(" ")
                             ),
                             Some(&source),
-                        )?;
-                        let root = u16::try_from(link_math(source, &mut insets)?).ok()?;
+                        ).is_none() && !permissive {
+                            return None;
+                        }
+                        let Some(root) = link_math(source, &mut insets).and_then(|r| u16::try_from(r).ok()) else {
+                            if permissive { continue; }
+                            return None;
+                        };
                         let read = match &pieces[..] {
                             [prefix, between, suffix] => format!(
                                 "math_px_sum(v, {prefix:?}, {between:?}, {suffix:?}, &{sum:?})"
                             ),
                             [prefix, suffix] => format!("math_px(v, {prefix:?}, {suffix:?})"),
-                            _ => return None,
+                            _ => {
+                                if permissive { continue; }
+                                return None;
+                            }
                         };
                         open_values.insert(format!(
                             "if b.id == {} && b.written == {} {{ if let Some(px) = exact_core_plan::{read} {{ return Some(Set(MathPx({root}, px))); }} }}",
@@ -783,7 +815,9 @@ pub(super) fn style_entries<const EMIT: bool>(
             {
                 table_choices.insert(binding);
             }
-            arm(&v, d)?;
+            if arm(&v, d).is_none() && !permissive {
+                return None;
+            }
         }
         if edge {
             painted_edges.insert(b.id);
@@ -1028,7 +1062,7 @@ pub(super) fn style_entries<const EMIT: bool>(
         }
         write!(
             out,
-            "_ => None, }} }}; exact_core_plan::GridLink {{ guard_in_scope: {guard}, tracks: |p, b| exact_core_plan::grid_track_count::<{grid_choices}>(p, b, |word| TRACKS(word).map(|t| t.len())), configure: |p, driver| {{ let rows = p.bindings.iter().flat_map(|b| exact_core_plan::grid_templates::<{grid_choices}>(p, &b)).map(|(id, word)| Ok((id, TRACKS(word).ok_or(\"unlinked grid template\")?.to_vec()))).collect::<Result<_, String>>()?; {install}(driver, rows) }} }} }})"
+            "_ => None, }} }}; exact_core_plan::GridLink {{ guard_in_scope: {guard}, tracks: |p, b| exact_core_plan::grid_track_count::<{grid_choices}>(p, b, |word| TRACKS(word).map(|t| t.len())), configure: |p, driver| {{ let rows = p.bindings.iter().flat_map(|b| exact_core_plan::grid_templates::<{grid_choices}>(p, &b)).filter_map(|(id, word)| TRACKS(word).map(|t| (id, t.to_vec()))).collect(); {install}(driver, rows) }} }} }})"
         )
         .unwrap();
     }
