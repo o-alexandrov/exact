@@ -58,20 +58,35 @@ extension SessionView {
     guard button.configuration == nil && !usesButtonMaterialStyle(self, id) else { return }
     if let label = button.titleLabel { clearAttributedForTypography(self, label) }
     let caption = snapshot.buttonCaption(ids)
+    button.setAttributedTitle(nil, for: .normal)
     button.setTitle(caption.title, for: .normal)
     let titleNode = caption.first ?? id
     let size = snapshot.font(titleNode)
     let body = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traitCollection)
     button.titleLabel?.adjustsFontForContentSizeCategory = size == nil
     button.titleLabel?.font = size.map { body.withSize(CGFloat($0)) } ?? body
+    let ink = snapshot.buttonTitleInk(caption.first, button: id)
+    let fg = ink.map { packedControlColour($0.light, $0.dark) }
+    button.setTitleColor(fg, for: .normal)
     #if TEXT_STYLES
       if textStyle(titleNode) != nil {
-        button.titleLabel?.font = platformFont(titleNode)
-        if let label = button.titleLabel { styleText(label, titleNode) }
+        let resolved = platformFont(titleNode)
+        button.titleLabel?.font = resolved
+        if let label = button.titleLabel {
+          styleText(label, titleNode)
+          if let attr = label.attributedText, attr.length > 0 {
+            let styled = NSMutableAttributedString(attributedString: attr)
+            if let fg {
+              styled.addAttribute(
+                .foregroundColor, value: fg, range: NSRange(location: 0, length: styled.length))
+            }
+            button.setAttributedTitle(styled, for: .normal)
+          } else {
+            button.titleLabel?.font = resolved
+          }
+        }
       }
     #endif
-    let ink = snapshot.buttonTitleInk(caption.first, button: id)
-    button.setTitleColor(ink.map { packedControlColour($0.light, $0.dark) }, for: .normal)
   }
 }
 @inline(__always)
