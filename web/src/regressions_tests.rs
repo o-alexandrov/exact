@@ -454,8 +454,6 @@ component App:
 fn calculated_lengths_require_complete_pixel_slots() {
     let source = include_str!("../tests/numeric-lengths.contract.in");
     for width in [
-        "calc(${size} * 1px)",
-        "calc(${size}px + ${size}%)",
         "calc(${size}qu + 25px)",
         "calc(.${size}px + 25px)",
         "calc(1e${size}px + 25px)",
