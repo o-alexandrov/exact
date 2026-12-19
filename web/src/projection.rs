@@ -304,7 +304,7 @@ pub(crate) fn project_plan<'p>(
     plan.facts.transactional.take();
     census.local_turn |= plan.facts.local_turn();
     let live = live || plan.facts.local_turn();
-    if live {
+    if live && !census.markup_only {
         crate::commands::prove_row_ids(&plan);
     }
     plan.facts.split_navigation = crate::routes::split::active(&plan, census);
