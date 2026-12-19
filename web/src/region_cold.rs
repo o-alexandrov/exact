@@ -436,12 +436,29 @@ pub(super) fn dynamic(
         }
     };
     prelude.push_str(&crate::admission::clock::cold_origin(plan, timers));
-    let reached = active::walk(&cold_plan, lowered)
-        .into_iter()
-        .filter(|i| matches!(i.op, Opcode::LoadSlot | Opcode::StoreSlot))
-        .map(|i| i.args[0] as u32)
+    // Walk slot initializers transitively (and component_def_frames actions/slots)
+    // so a cold-split region never hits `unreached state` on a slot only read inside
+    // another slot's initializer or a compiled-once component's local action.
+    let lowered_all = lowered;
+    let mut reached: BTreeSet<u32> = plan
+        .component_def_frames
+        .iter()
+        .flat_map(|df| df.slots.iter().map(|s| s.0))
         .filter(|id| Some(exact_plan::SlotsId(*id)) != plan.router)
-        .collect::<BTreeSet<_>>();
+        .collect();
+    let mut queue = lowered_all;
+    queue.extend(reached.iter().map(|&id| plan.slots[id as usize].init));
+    while !queue.is_empty() {
+        let batch = std::mem::take(&mut queue);
+        for i in active::walk(&cold_plan, batch) {
+            if matches!(i.op, Opcode::LoadSlot | Opcode::StoreSlot) {
+                let id = i.args[0] as u32;
+                if Some(exact_plan::SlotsId(id)) != plan.router && reached.insert(id) {
+                    queue.push(plan.slots[id as usize].init);
+                }
+            }
+        }
+    }
     let cold = cold_plan.facts.cold_region.as_mut().unwrap();
     cold.prelude = prelude;
     cold.has_url = has_url || census.literal_regions;
