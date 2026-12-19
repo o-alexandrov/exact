@@ -452,6 +452,14 @@ impl Plan {
             .filter(|maximum| length > maximum.get() as usize)
     }
 
+    /// A record field's declared literal default value, if any (expo/exact#3712).
+    pub fn field_default(&self, field: &FieldsRow) -> Option<Value> {
+        if field.default.len == 0 {
+            return None;
+        }
+        Value::from_bytes(self.bytes(field.default)).ok()
+    }
+
     fn validate_list_maxima(&self) -> Result<(), PlanError> {
         let rows = &self.list_maxima;
         let bad = |row, field| PlanError::BadReference {
@@ -545,6 +553,20 @@ impl Plan {
         self.validate_unsettled_in(code)?;
         self.validate_list_maxima()?;
         self.validate_sheet_routes()?;
+        for (i, field) in self.fields.iter().enumerate() {
+            if field.default.len > 0 {
+                let valid = Value::from_bytes(self.bytes(field.default))
+                    .ok()
+                    .is_some_and(|v| v.conforms(self, field.ty));
+                if !valid {
+                    return Err(PlanError::BadReference {
+                        table: "fields",
+                        row: i as u32,
+                        field: "default",
+                    });
+                }
+            }
+        }
         let activity = !self.activity_slots.is_empty();
         if self.snapshot_entry.is_empty() {
             if self.snapshot_refresh.is_some() || activity {

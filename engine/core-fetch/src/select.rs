@@ -400,6 +400,7 @@ impl<'b, P: Numbers> Reader<'b, P> {
         depth: usize,
         held: Option<&Value>,
     ) -> Result<Got, CoreFault> {
+        let shape = shape.without_default();
         self.json.space();
         let next = self.json.peek().ok_or(Bad)?;
         if let (Shape::Option(inner), false) = (shape, next == b'n') {
@@ -606,6 +607,9 @@ impl<'b, P: Numbers> Reader<'b, P> {
                     (found.iter().zip(fields).zip(kept)).all(|((f, (_, shape)), k)| {
                         match (f, shape) {
                             (Some(Ok(v)), _) => identical(v, k),
+                            (None, _) if shape.has_default() => {
+                                shape.default_value().is_some_and(|v| identical(&v, k))
+                            }
                             (None, Shape::Option(_)) => identical(&Value::NONE, k),
                             _ => false,
                         }
@@ -619,6 +623,9 @@ impl<'b, P: Numbers> Reader<'b, P> {
                     for (found, (_, shape)) in found.iter_mut().zip(fields) {
                         match (found.take(), shape) {
                             (Some(Ok(v)), _) => values.push(v),
+                            (None, _) if shape.has_default() => {
+                                values.push(shape.default_value().unwrap());
+                            }
                             (None, Shape::Option(_)) => values.push(Value::NONE),
                             (value, shape) => {
                                 if P::FLAT_FAILURE {
@@ -858,7 +865,7 @@ fn deep_identical(a: &Value, b: &Value) -> bool {
 pub(super) use exact_js_value::declared::array_index;
 
 fn scalar_kind(shape: &Shape) -> &'static str {
-    let scalar = match shape {
+    let scalar = match shape.without_default() {
         Shape::Option(inner) => inner,
         shape => shape,
     };
