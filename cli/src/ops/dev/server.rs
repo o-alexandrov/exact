@@ -41,7 +41,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 64;
-const MAX_RETAINED_SCRIPT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RETAINED_SCRIPT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct RouteRow {
@@ -142,7 +142,11 @@ impl DevServer {
     }
 
     pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}/", self.bound.port())
+        std::env::var("EXACT_DEV_PUBLIC_URL")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}/", self.bound.port()))
     }
 
     #[cfg(test)]
