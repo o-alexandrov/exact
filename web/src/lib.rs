@@ -158,6 +158,25 @@ pub(crate) struct Prepared {
     lowering_witness: Option<witness::LoweringWitness>,
 }
 
+struct CachedDevPrepared {
+    render_hash: [u8; 32],
+    files: BTreeMap<String, Vec<u8>>,
+    assets: assets::Cache,
+    statuses: BTreeMap<String, u16>,
+    closure: serde_json::Value,
+    static_route_reasons: BTreeMap<String, native_route::Reason>,
+    long_list_hints: BTreeMap<String, list_hint::Hint>,
+    warnings: Vec<Diagnostic>,
+    layout_warnings: Vec<String>,
+    enumerated_urls: Vec<String>,
+    app_data_wasm_sha256: Option<String>,
+    regions: Option<serde_json::Value>,
+    reader_policies: Option<(serde_json::Value, Option<String>)>,
+}
+
+static DEV_PREPARED_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedDevPrepared>>> =
+    std::sync::OnceLock::new();
+
 /// Publication choices for comparing the deferred and full session paths.
 #[derive(Clone, Copy)]
 pub enum ColdEntries {
@@ -695,7 +714,15 @@ fn prepare_inner(
         digest.update(b"exact-app-data-wasm\0");
         digest.update(wasm.as_bytes());
     }
-    digest.update(plan.encode());
+    let encoded_plan = plan.encode();
+    if let Some(emit_path) = std::env::var_os("EXACT_EMIT_PLAN").filter(|p| !p.is_empty()) {
+        let emit_path = PathBuf::from(emit_path);
+        if let Some(parent) = emit_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&emit_path, &encoded_plan);
+    }
+    digest.update(&encoded_plan);
     let router_key = digest.clone().finalize().into();
     digest.update([u8::from(options.development)]);
     if census.session_selection {
@@ -714,6 +741,80 @@ fn prepare_inner(
             "plan admission and input digest",
             json!({"nodes":plan.nodes.len(),"asset_reads":collected.reads,"asset_bytes_hashed":collected.hashed}),
         );
+    }
+    let can_cache_dev_prepared = options.development
+        && options.fragment.is_none()
+        && recording.is_none()
+        && census.embed.is_none()
+        && !census.edit_only
+        && census.paint.is_none()
+        && census.edit_scripts.is_none()
+        && census.shadow_edit.is_none()
+        && matches!(cold_entries, ColdEntries::Automatic)
+        && snapshot.is_none();
+    // Key the dev Prepared cache by compiled plan + non-.contract inputs + asset fingerprints
+    // so comment-only or whitespace-only .contract edits reuse the rendered HTML/JS/CSS.
+    let dev_render_hash: Option<[u8; 32]> = can_cache_dev_prepared.then(|| {
+        let mut d = Sha256::new();
+        d.update(b"exact-dev-render-v1\0");
+        d.update((app.as_os_str().len() as u64).to_le_bytes());
+        d.update(app.to_string_lossy().as_bytes());
+        for (name, bytes) in &inputs {
+            if name.ends_with(".contract") {
+                continue;
+            }
+            d.update((name.len() as u64).to_le_bytes());
+            d.update(name);
+            d.update((bytes.len() as u64).to_le_bytes());
+            d.update(bytes);
+        }
+        assets::fingerprint(&mut d, &collected.fingerprints, &inputs);
+        if let Some(wasm) = &app_data_wasm_sha256 {
+            d.update(b"exact-app-data-wasm\0");
+            d.update(wasm.as_bytes());
+        }
+        d.update(&encoded_plan);
+        d.update([
+            u8::from(census.session_selection),
+            u8::from(census.agent_manifest),
+            u8::from(delivery_canonical.is_some()),
+        ]);
+        if let Some(ref dc) = delivery_canonical {
+            d.update((dc.len() as u64).to_le_bytes());
+            d.update(dc);
+        }
+        d.finalize().into()
+    });
+    if let Some(render_hash) = dev_render_hash {
+        if let Some(hit) = DEV_PREPARED_CACHE
+            .get_or_init(Default::default)
+            .lock()
+            .ok()
+            .and_then(|slot| {
+                slot.as_ref()
+                    .filter(|c| c.render_hash == render_hash)
+                    .map(|c| Prepared {
+                        regions: c.regions.clone(),
+                        reader_policies: c.reader_policies.clone(),
+                        statuses: c.statuses.clone(),
+                        files: c.files.clone(),
+                        assets: c.assets.clone(),
+                        inputs_sha256: hash.clone(),
+                        app_data_wasm_sha256: c.app_data_wasm_sha256.clone(),
+                        closure: c.closure.clone(),
+                        control_needs: BTreeMap::new(),
+                        static_route_reasons: c.static_route_reasons.clone(),
+                        long_list_hints: c.long_list_hints.clone(),
+                        warnings: c.warnings.clone(),
+                        layout_warnings: c.layout_warnings.clone(),
+                        receipt: None,
+                        enumerated_urls: c.enumerated_urls.clone(),
+                        lowering_witness: None,
+                    })
+            })
+        {
+            return Ok(hit);
+        }
     }
     if let Some(paint) = &mut census.paint {
         let mut environment = Sha256::new();
@@ -792,14 +893,21 @@ fn prepare_inner(
             Default::default(),
         )
     } else if routed {
-        let (routes, table, shells) = routes::documents(&plan, exact_paths)?;
+        let dev_shell = options.development
+            && census.edit_scripts.is_none()
+            && census.paint.is_none()
+            && !census.edit_only
+            && snapshot.is_none();
+        let (routes, table, shells) = routes::documents(&plan, exact_paths, dev_shell)?;
         (routes, Some(table), shells)
     } else {
         (routes::literal_documents(&plan)?, None, Default::default())
     };
-    if let Some(table) = &mut route_table {
-        head::populate_cold_urls(&plan, manifest, &mut routes, &shells, table)
-            .map_err(|(code, why, fix)| refusal(code, why, fix))?;
+    if !options.development {
+        if let Some(table) = &mut route_table {
+            head::populate_cold_urls(&plan, manifest, &mut routes, &shells, table)
+                .map_err(|(code, why, fix)| refusal(code, why, fix))?;
+        }
     }
     if let Some(snapshot) = &snapshot {
         for url in &snapshot.url_states {
@@ -1492,7 +1600,7 @@ fn prepare_inner(
                     && routed
                     && options.fragment.is_none()
                     && census.embed.is_none()
-                    && (!options.development || all_tabs.script.is_some())
+                    && !options.development
                     && snapshot.is_none()
                     && !window_mode::enabled(&plan)
                     && !route_draws)
@@ -1951,21 +2059,46 @@ fn prepare_inner(
     if let Some(canonical) = delivery_canonical {
         delivery::attach_prepared(canonical, &mut files);
     }
-    let lowering_witness = Some(witness::build_witness_for_files(&compiled, &files, &hash));
+    let lowering_witness = if options.development {
+        None
+    } else {
+        Some(witness::build_witness_for_files(&compiled, &files, &hash))
+    };
+    let reader_policies = if plan.facts.replies.editor || !plan.facts.replies.sites.is_empty() {
+        let docs = document_files.into_iter().collect::<Vec<_>>();
+        Some(
+            chunk_api::reader_policies(&docs, &files, &import_map, &plan, manifest).map_err(
+                |why| refusal(diagnostic::STATIC, why, "Restore the standalone reader"),
+            )?,
+        )
+    } else {
+        None
+    };
+    let closure = json!(census.emitted);
+    if let Some(render_hash) = dev_render_hash.filter(|_| census.refusals.is_empty()) {
+        if let Ok(mut slot) = DEV_PREPARED_CACHE.get_or_init(Default::default).lock() {
+            *slot = Some(CachedDevPrepared {
+                render_hash,
+                files: files.clone(),
+                assets: collected.fingerprints.clone(),
+                statuses: document_statuses.clone(),
+                closure: closure.clone(),
+                static_route_reasons: static_route_reasons.clone(),
+                long_list_hints: long_list_hints.clone(),
+                warnings: warnings.clone(),
+                layout_warnings: layout_warnings.clone(),
+                enumerated_urls: enumerated_urls.clone(),
+                app_data_wasm_sha256: app_data_wasm_sha256.clone(),
+                regions: census.regions.clone(),
+                reader_policies: reader_policies.clone(),
+            });
+        }
+    }
     Ok(Prepared {
         regions: census.regions.clone(),
-        reader_policies: if plan.facts.replies.editor || !plan.facts.replies.sites.is_empty() {
-            let docs = document_files.into_iter().collect::<Vec<_>>();
-            Some(
-                chunk_api::reader_policies(&docs, &files, &import_map, &plan, manifest).map_err(
-                    |why| refusal(diagnostic::STATIC, why, "Restore the standalone reader"),
-                )?,
-            )
-        } else {
-            None
-        },
+        reader_policies,
         statuses: document_statuses,
-        closure: json!(census.emitted),
+        closure,
         control_needs,
         static_route_reasons,
         long_list_hints,

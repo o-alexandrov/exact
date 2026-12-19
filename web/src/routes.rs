@@ -393,9 +393,9 @@ pub(crate) fn literal_documents(
     Ok(routes)
 }
 
-pub(crate) fn documents(plan: &Plan, exact_paths: bool) -> DocumentResult {
-    let shell = plan.facts.route_options.client_shell;
-    if shell
+pub(crate) fn documents(plan: &Plan, exact_paths: bool, dev_shell: bool) -> DocumentResult {
+    let client_shell = plan.facts.route_options.client_shell;
+    if client_shell
         && (exact_paths
             || !stateful(plan)
             || !plan.routes.iter().any(|r| plan.str(r.pattern) == "/")
@@ -407,12 +407,58 @@ pub(crate) fn documents(plan: &Plan, exact_paths: bool) -> DocumentResult {
         return Err(refusal(STATIC, "Cannot publish a single client shell",
             "Use a stateful router at /, client-rendered routes and a pattern-capable host, or remove web_routes.client_shell").into());
     }
+    let shell = client_shell
+        || (dev_shell
+            && !exact_paths
+            && plan.routes.len() > 8
+            && stateful(plan)
+            && plan.routes.iter().any(|r| plan.str(r.pattern) == "/"));
+    let primary_lang_only = !shell
+        && std::env::var("EXACT_WEB_PRIMARY_LANG").as_deref() == Ok("1");
+    let non_primary_langs: BTreeSet<String> = if primary_lang_only {
+        let mut set: BTreeSet<String> = plan
+            .locales
+            .iter()
+            .skip(1)
+            .flat_map(|row| {
+                let raw = plan.str(row.name).to_ascii_lowercase();
+                let short = raw.split('-').next().unwrap_or(&raw).to_owned();
+                [raw, short]
+            })
+            .collect();
+        for code in [
+            "ar", "de", "es", "fr", "hi", "id", "ja", "ko", "pt", "ru", "th", "vi", "zh",
+            "zh-hk", "zh-tw",
+        ] {
+            set.insert(code.to_owned());
+        }
+        set
+    } else {
+        BTreeSet::new()
+    };
+    let is_secondary_lang = |pattern: &str| -> bool {
+        if !primary_lang_only {
+            return false;
+        }
+        let Some(first) = pattern.strip_prefix('/').and_then(|s| s.split('/').next()) else {
+            return false;
+        };
+        !first.is_empty() && !first.starts_with(':') && non_primary_langs.contains(first)
+    };
     let mut documents = vec![];
     let mut rows = vec![];
     let mut shells = BTreeSet::new();
     for (i, r) in plan.routes.iter().enumerate() {
         let pattern = plan.str(r.pattern);
+        if is_secondary_lang(pattern) {
+            rows.push(json!({"pattern":pattern,"document":"index.html"}));
+            continue;
+        }
         if crate::static_pages::is_static_pages_route(plan, r) {
+            if shell {
+                rows.push(json!({"pattern":pattern,"document":"index.html"}));
+                continue;
+            }
             crate::static_pages::push_static_documents(plan, r, &mut documents, Some(&mut rows))?;
             continue;
         }

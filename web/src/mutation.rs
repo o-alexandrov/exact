@@ -1212,7 +1212,11 @@ pub(crate) fn script(
             ("[]".into(), "{}".into())
         } else {
             (
-                esc(&serde_json::to_string(&census.sites).unwrap()),
+                if census.edit_scripts.is_none() && census.sites.len() > 256 {
+                    "[]".into()
+                } else {
+                    esc(&serde_json::to_string(&census.sites).unwrap())
+                },
                 esc(&serde_json::to_string(&census.styles).unwrap()),
             )
         };

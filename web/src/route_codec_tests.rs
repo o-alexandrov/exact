@@ -625,7 +625,7 @@ console.log(JSON.stringify(out));
         }
     }
     // Verify routes.json includes static redirect rows.
-    let (_, routes_json_bytes, _) = crate::routes::documents(&plan, false).expect("documents");
+    let (_, routes_json_bytes, _) = crate::routes::documents(&plan, false, false).expect("documents");
     let routes_json: Vec<serde_json::Value> = serde_json::from_slice(&routes_json_bytes).unwrap();
     assert!(
         routes_json

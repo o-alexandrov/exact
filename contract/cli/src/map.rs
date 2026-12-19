@@ -95,7 +95,8 @@ pub(crate) fn compile_path_mapped_with_omissions_warned_in(
     warnings: Option<&mut Vec<CompileError>>,
 ) -> Result<(exact_plan::Plan, SourceMap), Vec<CompileError>> {
     let capture = CaptureSites::Publication {
-        omissions: development_provenance,
+        omissions: development_provenance
+            && std::env::var("EXACT_DESIGN_PROVENANCE").as_deref() == Ok("1"),
     };
     super::lowered::compile_publication_in(
         cx,
@@ -123,7 +124,8 @@ pub fn compile_path_mapped_inline(
     development_provenance: bool,
 ) -> Result<(exact_plan::Plan, SourceMap), Vec<CompileError>> {
     let capture = CaptureSites::Publication {
-        omissions: development_provenance,
+        omissions: development_provenance
+            && std::env::var("EXACT_DESIGN_PROVENANCE").as_deref() == Ok("1"),
     };
     let src = crate::read_source(path).map_err(|e| vec![e])?;
     super::lowered::compile_path_warned_inline(

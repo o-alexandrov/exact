@@ -27,6 +27,47 @@ pub fn build_unmeasured(options: &Build) -> Envelope {
     build_recorded_with_measure(options, None, Measure::RawOnly)
 }
 
+/// Metadata snapshot of a single observed compiler input path.
+/// `None` records a lookup that missed on disk so creating the file later invalidates the cache.
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    meta: Option<(u64, u128)>,
+}
+
+impl FileStamp {
+    fn capture(path: PathBuf) -> Self {
+        let meta = std::fs::metadata(&path).ok().map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (m.len(), mtime)
+        });
+        Self { path, meta }
+    }
+
+    fn matches(&self) -> bool {
+        Self::capture(self.path.clone()).meta == self.meta
+    }
+}
+
+struct CachedCompile {
+    entry: PathBuf,
+    development: bool,
+    inputs: Vec<FileStamp>,
+    compiled: Compiled,
+}
+
+impl CachedCompile {
+    fn is_fresh(&self, entry: &Path, development: bool) -> bool {
+        self.development == development
+            && self.entry == entry
+            && self.inputs.iter().all(FileStamp::matches)
+    }
+}
+
 /// Only the publisher owns these files, under one run on one filesystem.
 #[derive(Default)]
 pub struct DevSession {
@@ -38,6 +79,7 @@ pub struct DevSession {
 struct DevCache {
     assets: std::sync::Arc<crate::assets::Cache>,
     app_bundle: exact_js_ts_build::AppBundleCache,
+    last_compiled: Option<CachedCompile>,
 }
 
 impl DevSession {
@@ -80,10 +122,13 @@ fn build_cached(
     mut cache: Option<&mut DevCache>,
 ) -> Envelope {
     let mut census = census::Census::default();
+    let mut last = None;
     if let Some(cache) = &mut cache {
         census.asset_cache = Some(std::mem::take(&mut cache.assets));
         census.app_bundle = Some(std::mem::take(&mut cache.app_bundle));
+        last = Some(cache.last_compiled.take());
     }
+    let mut last_compiled = last.as_mut();
     let compiled;
     let checked = match options.app.canonicalize() {
         Ok(app)
@@ -93,17 +138,53 @@ fn build_cached(
                 .is_none_or(|id| crate::static_pages::valid_root(id)) =>
         {
             let entry = app.join("app.contract");
-            match session.compile_path_mapped_with_omissions(&entry, options.development) {
-                Ok(pair) => {
-                    compiled = pair;
-                    Ok(Some(&compiled))
+            if let Some(cached) = last_compiled
+                .as_deref()
+                .and_then(|slot| slot.as_ref())
+                .filter(|c| c.is_fresh(&entry, options.development))
+            {
+                for stamp in &cached.inputs {
+                    session.record_input_lookup(&stamp.path);
                 }
-                Err(errors) => Err(errors
-                    .into_iter()
-                    .map(|error| {
-                        crate::diagnostic::compiler_refusal(error, &entry, &app, Some(session))
-                    })
-                    .collect()),
+                Ok(Some(&cached.compiled))
+            } else if let Some(slot) = last_compiled.as_deref_mut() {
+                let (res, observed) = session.observe_source_paths(|s| {
+                    s.compile_path_mapped_with_omissions(&entry, options.development)
+                });
+                match res {
+                    Ok(pair) => {
+                        let inputs = observed.into_iter().map(FileStamp::capture).collect();
+                        let entry_slot = slot.insert(CachedCompile {
+                            entry,
+                            development: options.development,
+                            inputs,
+                            compiled: pair,
+                        });
+                        Ok(Some(&entry_slot.compiled))
+                    }
+                    Err(errors) => {
+                        *slot = None;
+                        Err(errors
+                            .into_iter()
+                            .map(|error| {
+                                crate::diagnostic::compiler_refusal(error, &entry, &app, Some(session))
+                            })
+                            .collect())
+                    }
+                }
+            } else {
+                match session.compile_path_mapped_with_omissions(&entry, options.development) {
+                    Ok(pair) => {
+                        compiled = pair;
+                        Ok(Some(&compiled))
+                    }
+                    Err(errors) => Err(errors
+                        .into_iter()
+                        .map(|error| {
+                            crate::diagnostic::compiler_refusal(error, &entry, &app, Some(session))
+                        })
+                        .collect()),
+                }
             }
         }
         _ => Ok(None),
@@ -121,6 +202,9 @@ fn build_cached(
             path.canonicalize()
         },
     );
+    if let (Some(cache), Some(last)) = (cache.as_deref_mut(), last) {
+        cache.last_compiled = last;
+    }
     if let Some(cache) = cache.filter(|_| result.exit_code == 0) {
         cache.assets = census.asset_cache.unwrap_or_default();
         cache.app_bundle = census.app_bundle.unwrap_or_default();

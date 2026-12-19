@@ -427,12 +427,29 @@ pub(crate) fn publish_recorded(
                 .remove(name.as_str())
                 .expect("precomputed revision for in-memory file");
             let brotli = (measure == Measure::ExactBrotli).then(|| compressed[&revision]);
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .and_then(|mut file| file.write_all(bytes))
-                .map_err(write_refusal)?;
+            let cache_dir = parent.join(".asset-cache");
+            let cached = (measure == Measure::RawOnly && bytes.len() >= 4096).then(|| cache_dir.join(&revision));
+            let linked = if let Some(ref cpath) = cached {
+                if cpath.is_file() {
+                    std::fs::hard_link(cpath, &path).is_ok()
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !linked {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(bytes))
+                    .map_err(write_refusal)?;
+                if let Some(ref cpath) = cached {
+                    let _ = std::fs::create_dir_all(&cache_dir);
+                    let _ = std::fs::hard_link(&path, cpath);
+                }
+            }
             (bytes.len() as u64, brotli, revision)
         } else {
             let asset = asset
