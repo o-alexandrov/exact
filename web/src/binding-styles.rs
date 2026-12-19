@@ -251,8 +251,9 @@ impl Site<'_> {
             } else {
                 crate::bindings::value(plan, b.expr, scope, id, value, census)?
             };
+            crate::expr::Helper::DynCss.require(plan);
             let ink = format!(
-                "((v)=>{{if(v==='inherit')return '{inherit}';if(v==='LinkText')return {};throw Error('A live routed link tint needs LinkText or inherit')}})({value})",
+                "((v)=>{{if(v==='inherit')return '{inherit}';if(v==='LinkText')return {};return $css('color',v,1);}})({value})",
                 quote(&color)
             );
             *link_ink = Some(ink.clone());

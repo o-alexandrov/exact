@@ -16,12 +16,27 @@ function mountedTarget(id,key){
   const node=targets.values().next().value;
   if(r.getRootNode().getElementById(node.id)===node)return node;
 }
+const $pendingDialogs=[];
 function mountedDialog([command,id],key){
   refreshFocusRecords(focusObserver.takeRecords());
-  const node=mountedTarget(id,key);
+  let node=mountedTarget(id,key);
+  if(!node&&typeof id==='string'&&id&&r.isConnected){
+    const el=r.getRootNode().getElementById(id);
+    if(el&&r.contains(el))node=el;
+  }
+  if(!node){if(command==='close'){for(let i=$pendingDialogs.length;i--;)if($pendingDialogs[i][1]===id)$pendingDialogs.splice(i,1);}else if(command==='showModal'&&typeof $__loading!=='undefined'&&($__loading.size>0||$__flush))$pendingDialogs.push([command,id,key]);return;}
   if(!(node instanceof HTMLDialogElement)||node.matches(':popover-open'))return;
-  if(command==='showModal'&&!node.open)node.showModal();
+  if(command==='showModal'&&!node.open){
+    node.showModal();
+    const af=node.querySelector('[autofocus]:not([tabindex="-1"]):not(:disabled)')??node.querySelector('[autofocus]:not(:disabled)');
+    if(af&&document.activeElement!==af)try{af.focus({preventScroll:true});}catch{}
+  }
   else if(command==='close'&&node.open)node.close();
+}
+function flushPendingDialogs(){
+  if(!$pendingDialogs.length)return;
+  const q=$pendingDialogs.splice(0);
+  for(const [cmd,id,key]of q)mountedDialog([cmd,id],key);
 }
 
 // Public IDs address unique mounts. Keep the row ID for when a second copy appears.

@@ -516,12 +516,10 @@ pub(crate) fn runtime(plan: &crate::plan::Plan, html: &mut String) -> Result<usi
         }
         let rem_anchor = "node.removeAttribute(name);";
         if html.contains(rem_anchor) {
-            hook(
-                html,
+            *html = html.replace(
                 rem_anchor,
                 "{node.removeAttribute(name);if(name==='muted')node.muted=false;}",
-                "media unmuted projection",
-            )?;
+            );
         }
     }
     Ok(prefix)

@@ -320,8 +320,7 @@ pub(crate) fn call(plan: &Plan, id: u32, scope: &Scope) -> Result<String, String
             });
         let mut raw_body = crate::expr::lower(plan, d.body, &declared)?;
         let thunk = crate::expr::capture_thunk(plan, d);
-        let trivial_tx = (plan.facts.tx_split || plan.facts.release_single_session)
-            && !plan.facts.development
+        let trivial_tx = !plan.facts.development
             && !d.unsettled
             && !thunk
             && instructions(plan.code(d.body)).all(|i| {
