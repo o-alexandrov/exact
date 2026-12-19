@@ -1159,6 +1159,74 @@ pub(crate) fn script(
             "writes",
             !read_only,
         ));
+        if std::env::var_os("EXACT_WEB_TEST").is_some() {
+        // Dev-only state/derive introspection for browser .test.contract runner.
+        let mut type_meta = Vec::new();
+        for (ti, t) in plan.types.iter().enumerate() {
+            if t.kind == TypeKind::Record && !t.fields.is_empty() {
+                let fields = t
+                    .fields
+                    .iter()
+                    .map(|fid| {
+                        let f = &plan.fields[fid.0 as usize];
+                        format!("[\x22{}\x22,{}]", plan.str(f.name).replace('\\', "\\\\").replace('"', "\\\""), f.ty.0)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                type_meta.push(format!("{ti}:[0,[{fields}]]"));
+            } else if t.kind == TypeKind::List {
+                if let Some(el) = t.elem {
+                    type_meta.push(format!("{ti}:[1,{}]", el.0));
+                }
+            } else if t.kind == TypeKind::Option {
+                if let Some(el) = t.elem {
+                    type_meta.push(format!("{ti}:[2,{}]", el.0));
+                }
+            }
+        }
+        let mut slot_entries = Vec::new();
+        for (i, id) in reached.iter().enumerate() {
+            let s = &plan.slots[*id as usize];
+            if s.owner.is_none() {
+                let name = serde_json::to_string(plan.str(s.name)).unwrap();
+                slot_entries.push(format!("{name}:[()=>s{i},{}]", s.ty.0));
+            }
+        }
+        let mut derive_entries = Vec::new();
+        let emitted_derives = plan.facts.derive_functions.borrow();
+        for (id, d) in plan.derives.iter().enumerate() {
+            let id_u32 = id as u32;
+            if d.owner.is_none() && emitted_derives.contains_key(&id_u32) {
+                let name = serde_json::to_string(plan.str(d.name)).unwrap();
+                derive_entries.push(format!("{name}:[()=>d{id}(''),{}]", d.ty.0));
+            }
+        }
+        drop(emitted_derives);
+        let mut resource_entries = Vec::new();
+        for (ri, r) in plan.resources.iter().enumerate() {
+            let name = serde_json::to_string(plan.str(r.name)).unwrap();
+            resource_entries.push(format!("{name}:[()=>resources[{ri}]?.value,{}]", r.ty.0));
+        }
+        let mut persist_entries = Vec::new();
+        let digest = crate::web_keep::plan_digest12(plan);
+        for &(_, slot_id) in &persisted_slots {
+            let name = plan.str(plan.slots[slot_id as usize].name);
+            let key = format!("exact:persist:v1:{digest}:{name}");
+            persist_entries.push(format!(
+                "{}:{}",
+                serde_json::to_string(name).unwrap(),
+                serde_json::to_string(&key).unwrap()
+            ));
+        }
+        js.push_str(&format!(
+            "{{const $T={{{}}},$S={{{}}},$D={{{}}},$R={{{}}},$P={{{}}};      function $dec(v,ti){{if(v==null)return v;const m=$T[ti];if(!m)return v;if(m[0]===0&&Array.isArray(v)){{const o={{}};for(let i=0;i<m[1].length;i++)o[m[1][i][0]]=$dec(v[i],m[1][i][1]);return o;}}if(m[0]===1&&Array.isArray(v))return v.map(x=>$dec(x,m[1]));if(m[0]===2)return $dec(v,m[1]);return v;}}      globalThis.__exactTest=r.exactTest={{read(name){{if(name==='scrollY')return window.scrollY;if(name==='scrollX')return window.scrollX;if(Object.hasOwn($S,name)){{const [g,ti]=$S[name];return $dec(g(),ti);}}if(Object.hasOwn($D,name)){{const [g,ti]=$D[name];return $dec(g(),ti);}}if(Object.hasOwn($R,name)){{const [g,ti]=$R[name];return $dec(g(),ti);}}return undefined;}},has(name){{return name==='scrollY'||name==='scrollX'||Object.hasOwn($S,name)||Object.hasOwn($D,name)||Object.hasOwn($R,name);}},persistKeys:$P,pending(){{return typeof resources!=='undefined'?resources.filter(x=>x&&x.pending).length:0;}}}};}}",
+            type_meta.join(","),
+            slot_entries.join(","),
+            derive_entries.join(","),
+            resource_entries.join(","),
+            persist_entries.join(","),
+        ));
+        }
     }
     if routed && development {
         js.push_str(&crate::routes::development(plan));
