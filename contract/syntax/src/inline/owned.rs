@@ -34,7 +34,7 @@ pub(super) fn names(c: &Component, n: u32) -> BTreeMap<String, String> {
 /// outside every region arm, `Some(Some(gate))` under `if` and view `match`
 /// arms only, and `None` under a row, an optional `match` arm or a tab
 /// panel.
-fn placement(ctx: &Ctx<'_>, span: crate::Span) -> Option<Option<Expr>> {
+pub(super) fn placement(ctx: &Ctx<'_>, span: crate::Span) -> Option<Option<Expr>> {
     let mut shown: Option<Expr> = None;
     for gate in &ctx.gates {
         if let Some(gate) = gate.clone() {
