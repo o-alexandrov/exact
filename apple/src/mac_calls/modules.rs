@@ -77,6 +77,15 @@ impl Jobs {
             .is_some_and(|result| job.complete(done.id, result).is_ok())
         {
             self.resume(capability, job, &mut answers);
+            // Resolving this Promise may also have settled other live jobs sharing the same
+            // in-flight JS Promise (e.g. `ssr.ts` `recent` cache). Poll them so they deliver.
+            let others: Vec<u64> = self.live.keys().copied().collect();
+            for ticket in others {
+                if let Some((cap, mut other)) = self.live.remove(&ticket) {
+                    other.poll();
+                    self.resume(cap, other, &mut answers);
+                }
+            }
         } else {
             answers.push((capability, Runtime::unavailable("module call retired")));
         }

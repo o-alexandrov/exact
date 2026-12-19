@@ -248,6 +248,18 @@ impl LocalCall {
             .unwrap_or_default()
     }
 
+    /// Re-poll a live job whose JS Promise may have been settled by another job's completion
+    /// (for example two resources sharing an in-flight `Promise` in module-level cache).
+    pub fn pending_count(&self) -> usize {
+        self.running.as_ref().map_or(0, |s| s.host.borrow().pending.len())
+    }
+
+    pub fn poll(&mut self) {
+        if self.running.is_some() {
+            self.resume();
+        }
+    }
+
     pub fn complete(&mut self, id: u64, result: Result<Vec<u8>, String>) -> Result<(), String> {
         let state = self.running.as_ref().ok_or("app call is no longer live")?;
         let mut host = state.host.borrow_mut();
