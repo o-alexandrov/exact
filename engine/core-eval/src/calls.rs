@@ -17,6 +17,7 @@ use libm as math;
 
 struct Args<'a> {
     values: &'a [Value],
+    plan: &'a exact_plan::Plan,
     scope: &'a mut dyn super::Scope,
     pc: usize,
     steps: &'a mut usize,
@@ -75,7 +76,7 @@ macro_rules! roster {
         $(pub fn $name(f: &mut Frame<'_>, step: &Step) -> Result<(), Trap> {
             let n = Stdlib::$id.arity();
             let at = f.stack.len().checked_sub(n).ok_or(Trap::Arity { pc: step.pc, expected: n })?;
-            let value = Args { scope: f.scope, values: &f.stack[at..], pc: step.pc, steps: &mut f.fuel.lists }.$name()?;
+            let value = Args { plan: f.plan, scope: f.scope, values: &f.stack[at..], pc: step.pc, steps: &mut f.fuel.lists }.$name()?;
             f.stack.truncate(at);
             f.stack.push(value);
             Ok(())
@@ -168,6 +169,7 @@ roster! {
     FormatDay => format_day,
     Frame => frame,
     Measure => measure,
+    T => translate,
 }
 
 // Only hosts with a point reader link this step through lower_linked.
@@ -546,5 +548,34 @@ impl Args<'_> {
         Ok(Value::Number(
             lists::sum(self.items(0)?).ok_or_else(|| self.mismatch())?,
         ))
+    }
+    fn translate(&mut self) -> Result<Value, Trap> {
+        let loc = self.text(0)?;
+        let key = self.text(1)?;
+        let lookup = |wanted: &str| -> Option<&str> {
+            let row = self.plan.locales.iter().find(|r| self.plan.str(r.name) == wanted)?;
+            let slice = &self.plan.texts[row.texts.start as usize..][..row.texts.len as usize];
+            slice.iter().find(|t| self.plan.str(t.key) == key).map(|t| self.plan.str(t.text))
+        };
+        let base = lookup(loc)
+            .or_else(|| self.plan.locales.first().and_then(|r| lookup(self.plan.str(r.name))))
+            .unwrap_or(key);
+        let args = self.items(2)?;
+        if args.is_empty() {
+            return Ok(Value::str(base));
+        }
+        let mut out = String::from(base);
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if let (Some(k), Some(v)) = (args[i].as_str(), text_of(&args[i + 1])) {
+                if let Some(vs) = v.as_str() {
+                    let pat1 = alloc::format!("{{{k}}}");
+                    let pat2 = alloc::format!("{{${k}}}");
+                    out = out.replace(&pat1, vs).replace(&pat2, vs);
+                }
+            }
+            i += 2;
+        }
+        self.bounded(out)
     }
 }
