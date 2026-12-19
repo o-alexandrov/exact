@@ -159,7 +159,10 @@ pub(super) fn paint<const BORDERS: bool>(
                 pair
             } else {
                 #[cfg(any(target_os = "ios", exact_no_scene_colours))]
-                return Err("border needs a scene colour role".into());
+                {
+                    // Fallback to neutral CanvasText RGBA (black in light, white in dark) when a border omits colour on iOS.
+                    [0x0000_00ff, 0xffff_ffff]
+                }
                 #[cfg(not(any(target_os = "ios", exact_no_scene_colours)))]
                 {
                     roles[i + 1] = exact_scene::ColourRole::CanvasText as u8;
@@ -357,7 +360,7 @@ pub(super) fn image_tint(
                 }
                 #[cfg(any(target_os = "ios", exact_no_scene_colours))]
                 {
-                    return Err("raster tint needs a scene colour role".into());
+                    return Ok([0x0000_00ff, 0xffff_ffff]);
                 }
             }
         },
@@ -379,7 +382,10 @@ pub(super) fn image_tint(
         row.tint = ColourRole::of(role.into()).ok_or("unknown raster tint role")?;
     }
     #[cfg(any(target_os = "ios", exact_no_scene_colours))]
-    return Err(format!("raster tint requires colour role {role}"));
+    {
+        let _ = role;
+        return Ok([0x0000_00ff, 0xffff_ffff]);
+    }
     #[cfg(not(any(target_os = "ios", exact_no_scene_colours)))]
     Ok([0; 2])
 }
