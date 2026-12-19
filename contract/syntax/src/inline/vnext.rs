@@ -7,7 +7,7 @@ use super::{
     subst_expr, Ctx, Instance, Subst,
 };
 use crate::ast::vnext::{EnumMatchArm, MatchPattern, OutcomeSubject, ViewMatchArm};
-use crate::{Attr, Expr, File, Node, Span, SyntaxError};
+use crate::{Attr, Expr, File, Node, Span, SyntaxError, TypeExpr};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Expand any non-compiled `Node::Use` inside compiled component bodies (e.g., an inline
@@ -18,6 +18,10 @@ pub(super) fn inline_non_compiled_body_uses(
     called: &mut File,
     compiled: &BTreeSet<String>,
     sites: Option<&BTreeSet<(String, Span)>>,
+    allowed_contexts: Option<&BTreeSet<(String, bool, bool)>>,
+    allow_with_style: bool,
+    prop_tys: &BTreeMap<String, Vec<(String, Option<TypeExpr>)>>,
+    records: &BTreeSet<String>,
     capture_callers: bool,
 ) -> (BTreeMap<String, Vec<Instance>>, Vec<SyntaxError>) {
     let mut errors = Vec::new();
@@ -35,14 +39,13 @@ pub(super) fn inline_non_compiled_body_uses(
         }
         let body = c.clone();
         let root = std::mem::replace(&mut called.components[0], body);
-        let (sub_ex, mut sub_err) =
-            expand_prepared(called, capture_callers, false, Some(compiled), sites);
+        let (mut sub_ex, mut sub_err) =
+            expand_prepared(called, capture_callers, false, Some(compiled), None, None, allow_with_style, true);
         called.components[0] = root;
         let c = &mut called.components[idx];
         if sub_err.is_empty()
             && sub_ex.root.states.len() == c.states.len()
             && sub_ex.root.actions.len() == c.actions.len()
-            && sub_ex.root.resources.len() == c.resources.len()
             && sub_ex.root.mutations.len() == c.mutations.len()
         {
             c.view = sub_ex.root.view;
@@ -134,6 +137,47 @@ pub(super) fn inline_element(
     } else if has_nav_key {
         ctx.tabs = false;
     }
+    let prev_ctx = (ctx.ctx_plain, ctx.ctx_popover, ctx.ctx_a11y_merged, ctx.ctx_bad);
+    if ctx.compiled_contexts.is_some() {
+        let attr_is_lit = |name: &str, expected: &str| -> bool {
+            if let Some(a) = out_attrs.iter().rev().find(|a| a.name == name) {
+                return matches!(literal(&a.value), Expr::Str(s, _) if s == expected);
+            }
+            let Some(Expr::Ident(class_name, _)) =
+                out_attrs.iter().find(|a| a.name == "class").map(|a| &a.value)
+            else {
+                return false;
+            };
+            ctx.file
+                .styles
+                .iter()
+                .find(|s| s.name == *class_name)
+                .and_then(|s| s.attrs.iter().rev().find(|a| a.name == name))
+                .is_some_and(|a| matches!(&a.value, Expr::Str(s, _) if s == expected))
+        };
+        let bad_button = tag == "button" && !attr_is_lit("appearance", "none");
+        let bad_list = tag == "list" && !attr_is_lit("listStyle", "none");
+        let a11y_merge = out_attrs
+            .iter()
+            .any(|a| a.name == "a11y-merge" && matches!(literal(&a.value), Expr::Bool(true, _)));
+        let bad_a11y_merge = out_attrs
+            .iter()
+            .any(|a| a.name == "a11y-merge" && !matches!(literal(&a.value), Expr::Bool(..)));
+        let bad_tag = matches!(
+            tag,
+            "canvas" | "dl" | "g" | "ol" | "option" | "p" | "select" | "svg" | "table" | "text" | "time" | "tr" | "ul"
+        );
+        let bad_role = out_attrs
+            .iter()
+            .any(|a| a.name == "role" && matches!(literal(&a.value), Expr::Str(r, _) if r == "alertdialog"));
+        ctx.ctx_plain = matches!(
+            tag,
+            "view" | "column" | "row" | "button" | "link" | "scroll" | "main" | "section" | "header" | "footer" | "nav" | "article" | "aside" | "form" | "dialog" | "label"
+        ) && !bad_button;
+        ctx.ctx_popover = out_attrs.iter().any(|a| a.name == "popover");
+        ctx.ctx_a11y_merged = ctx.ctx_a11y_merged || a11y_merge;
+        ctx.ctx_bad = ctx.ctx_bad || bad_tag || bad_button || bad_list || bad_a11y_merge || bad_role;
+    }
     // @ref LLP 1075.003 §9.14 — a tab panel's contents are made
     // when its tab is first selected: they are one arm, which
     // owns the state of the children used in it, as an `if`'s
@@ -154,6 +198,7 @@ pub(super) fn inline_element(
         inline_nodes(children, subst, ctx)
     };
     ctx.tabs = tabs;
+    (ctx.ctx_plain, ctx.ctx_popover, ctx.ctx_a11y_merged, ctx.ctx_bad) = prev_ctx;
     let positional = if positional.is_empty() {
         Vec::new()
     } else {
@@ -190,7 +235,7 @@ pub(super) fn inline_compiled_use(
         parent: Some(ctx.instance),
         span: ctx.capture_callers.then_some(span),
     });
-    let args = args
+    let mut args: Vec<Attr> = args
         .iter()
         .map(|a| Attr {
             name: a.name.clone(),
@@ -199,6 +244,22 @@ pub(super) fn inline_compiled_use(
             written: a.written,
         })
         .collect();
+    if let Some(c) = ctx
+        .component_index
+        .get(name)
+        .map(|&idx| &ctx.file.components[idx])
+    {
+        for p in &c.injects {
+            if let Some((_, e)) = ctx.provides.iter().rev().find(|(n, _)| n == &p.name) {
+                args.push(Attr {
+                    name: p.name.clone(),
+                    value: e.clone(),
+                    span,
+                    written: false,
+                });
+            }
+        }
+    }
     let children = if children.is_empty() {
         Vec::new()
     } else {
@@ -253,7 +314,12 @@ pub(super) fn inline_with_style(
             written: a.written,
         })
         .collect();
+    let prev_bad = ctx.ctx_bad;
+    if ctx.compiled_contexts.is_some() && !ctx.allow_with_style {
+        ctx.ctx_bad = true;
+    }
     let body = inline_nodes(body, subst, ctx)?;
+    ctx.ctx_bad = prev_bad;
     out.push(Node::WithStyle { attrs, body, span });
     Ok(())
 }

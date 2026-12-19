@@ -61,7 +61,20 @@ pub(super) fn init<const DATA: bool>(
             Ok(Vec::new())
         }
     };
-    for row in &p.timers {
+    for (ti, row) in p.timers.iter().enumerate() {
+        if p.component_timer(ti).is_some() {
+            slots.push(TimerSlot {
+                gate: Vec::new(),
+                key: Vec::new(),
+                armed: false,
+                current_key: None,
+                next_ms: f64::INFINITY,
+                frame_base: now,
+                frame_k: 1,
+                rearmed_live: false,
+            });
+            continue;
+        }
         let immediate = !(row.gated || row.keyed || row.change);
         slots.push(TimerSlot {
             gate: expression(row.gated, row.gate)?,
@@ -106,7 +119,7 @@ pub(super) fn gate_step<const DATA: bool>(
     let mut updates = Vec::new();
     let mut scope = None;
     for (i, (row, slot)) in p.timers.iter().zip(&state.timers).enumerate() {
-        if !(row.gated || row.keyed) {
+        if p.component_timer(i).is_some() || !(row.gated || row.keyed) {
             continue;
         }
         let scope = scope.get_or_insert_with(|| {
@@ -114,8 +127,15 @@ pub(super) fn gate_step<const DATA: bool>(
             s.questions = questions;
             s
         });
-        let on = !row.gated
-            || run(&slot.gate, p, scope).map_err(ActionError::Trap)? == Value::Bool(true);
+        let on = if row.gated {
+            match run(&slot.gate, p, scope) {
+                Ok(v) => v == Value::Bool(true),
+                Err(Trap::BadScope { .. }) => false,
+                Err(e) => return Err(ActionError::Trap(e)),
+            }
+        } else {
+            true
+        };
         let key = if row.keyed && on {
             // Scalar equality treats signed zeros alike and compares text by bytes.
             let value = run(&slot.key, p, scope).map_err(ActionError::Trap)?;

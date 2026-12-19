@@ -155,14 +155,18 @@ impl Lowerer<'_> {
                 .active_action_prop_types
                 .get(&ai)
                 .ok_or_else(unknown)?;
-            let Ty::Action(Some(params)) = &component.props[prop] else {
-                return err(
-                    "lower-unknown-action",
-                    format!("`{name}` is not a typed action prop"),
-                    a.span,
-                );
-            };
-            params
+            match &component.props[prop] {
+                Ty::Action(Some(params)) => params.as_slice(),
+                // A framed def admits an untyped prop only when every use is nullary.
+                Ty::Action(None) => &[],
+                _ => {
+                    return err(
+                        "lower-unknown-action",
+                        format!("`{name}` is not a typed action prop"),
+                        a.span,
+                    )
+                }
+            }
         };
         Ok((name, args, ai, params))
     }

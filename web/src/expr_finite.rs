@@ -562,10 +562,10 @@ pub(super) fn finite_lower(
                 crate::projection::styles::css_name(id),
                 matches!(id, X | Y),
             ))
-        } else if let Some(id) = cx.scope.numeric_style {
+        } else if let Some(id) = cx.scope.numeric_style.filter(|_| cx.scope.component_def.is_none() || value.template.is_some() || !value.js.contains("$p[")) {
             *cx.traps = true;
             numeric_css(id, value, dimension, map)
-        } else if let Some(id) = cx.scope.swatch {
+        } else if let Some(id) = cx.scope.swatch.filter(|_| cx.scope.component_def.is_none()) {
             *cx.traps = true;
             let name = crate::projection::styles::css_name(id);
             let mut tokens = String::new();

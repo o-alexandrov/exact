@@ -12,6 +12,7 @@ pub(super) struct ElementStep<'n> {
     pub(super) positioned: bool,
     pub(super) button_context: Option<&'static str>,
     pub(super) menu_parent: Option<menu_rows::Parent>,
+    pub(super) a11y_merged: bool,
     pub(super) bounded: bool,
     /// Whether this element stacks its children top to bottom.
     pub(super) stacks: bool,
@@ -1458,6 +1459,9 @@ impl Lowerer<'_> {
         let is_button = native_button || t.node_type == NodeType::Pressable;
         let (menu_parent, button_context) =
             menu_rows::Parent::step(self.menu_parent, tag, control, is_button, expanded);
+        let a11y_merged = attrs
+            .iter()
+            .any(|a| a.name == "a11y-merge" && matches!(a.value, Expr::Bool(true, _)));
         Ok(ElementStep {
             id,
             children,
@@ -1474,6 +1478,7 @@ impl Lowerer<'_> {
                     .any(|(id, v)| *id == StyleId::PositionType && *v != "static"),
             button_context,
             menu_parent,
+            a11y_merged,
             bounded: scroll_bounds::bounded_column(tag, expanded, self.parent_bounded_column),
             stacks: scroll_bounds::stacks(tag, t.fixed_styles, expanded),
             horizontal_flex: (!attrs

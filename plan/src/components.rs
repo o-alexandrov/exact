@@ -183,6 +183,15 @@ impl Plan {
         false
     }
 
+    /// If timer `index` belongs to a framed component def, return `(def, local_index)`.
+    pub fn component_timer(&self, index: usize) -> Option<(ComponentDefsId, u32)> {
+        let idx = index as u32;
+        self.component_def_frames.iter().find_map(|df| {
+            let k = idx.checked_sub(df.timers.start)?;
+            (k < df.timers.len).then_some((df.def, k))
+        })
+    }
+
     /// Look up the [`ComponentDefFramesRow`] for `def`, if `def` is framed.
     pub fn def_frame(&self, def: ComponentDefsId) -> Option<&ComponentDefFramesRow> {
         self.component_def_frames.iter().find(|df| df.def == def)

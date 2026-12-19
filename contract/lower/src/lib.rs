@@ -248,6 +248,7 @@ pub(crate) struct Lowerer<'a> {
     window_margin_themes: std::cell::OnceCell<Vec<exact_kernel_style::style::theme::Table>>,
     margin_values: &'a BTreeMap<Span, (Span, Box<str>)>,
     field_defaults: Option<&'a BTreeMap<(String, String), Expr>>,
+    prop_defaults: Option<&'a BTreeMap<(String, String), Expr>>,
     pub theme: Vec<theme::ThemeEntry>,
     inherited_dials: Vec<(String, exact_forma::Kind)>,
     sites: Option<Sites>,
@@ -369,6 +370,8 @@ pub(crate) struct Lowerer<'a> {
     pub(crate) button_context: Option<&'static str>,
     /// Which menu container, if any, supplies the element being lowered as a row.
     pub(crate) menu_parent: Option<menu_rows::Parent>,
+    /// Whether an enclosing element set `a11y-merge=true` (for live ContextKey lookup).
+    pub(crate) in_a11y_merge: bool,
     /// Where the element being lowered sits relative to a navigation root.
     nav_place: routes::NavPlace,
     /// Declarative `routes` metadata for implicit navigation IR synthesis (LLP 1212 D2/D3).
@@ -440,6 +443,7 @@ fn lower_with_sites(
         window_margin_themes: std::cell::OnceCell::new(),
         margin_values: &file.names.margin_values,
         field_defaults: file.names.vnext().map(|vn| &vn.field_defaults),
+        prop_defaults: file.names.vnext().map(|vn| &vn.prop_defaults),
         theme: Vec::new(),
         inherited_dials: Vec::new(),
         sites: capture.is_mapped().then(|| Sites::declared(file, ex, capture)),
@@ -494,6 +498,7 @@ fn lower_with_sites(
         parent_horizontal_flex: Some(false),
         button_context: None,
         menu_parent: None,
+        in_a11y_merge: false,
         nav_place: Default::default(),
         declared_routes: routes::DeclaredRoutesMeta::from_file(file),
         route_entry_var: None,
@@ -1150,6 +1155,8 @@ impl<'a> Lowerer<'a> {
         let new_button_context = step.button_context.or(self.button_context);
         let button_context = std::mem::replace(&mut self.button_context, new_button_context);
         let menu_parent = std::mem::replace(&mut self.menu_parent, step.menu_parent);
+        let next_a11y_merge = self.in_a11y_merge || step.a11y_merged;
+        let in_a11y_merge = std::mem::replace(&mut self.in_a11y_merge, next_a11y_merge);
         let bounded = std::mem::replace(&mut self.parent_bounded_column, step.bounded);
         let stacks = std::mem::replace(&mut self.parent_stacks, step.stacks);
         let nav_place = std::mem::replace(&mut self.nav_place, step.nav_place);
@@ -1182,6 +1189,7 @@ impl<'a> Lowerer<'a> {
         self.parent_bounded_column = bounded;
         self.parent_stacks = stacks;
         self.button_context = button_context;
+        self.in_a11y_merge = in_a11y_merge;
         self.menu_parent = menu_parent;
         self.parent_positioned = parent_positioned;
         self.svg_depth -= step.enters as u32;

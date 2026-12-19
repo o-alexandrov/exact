@@ -586,6 +586,35 @@ impl<'p> Plan<'p> {
         self.baked_path(node.parent, node.arm)
     }
 
+    /// True when the ancestor chain from `(parent, arm)` passes through an arm matching `matches`.
+    pub(crate) fn in_arms(
+        plan: &exact_plan::Plan,
+        mut parent: Option<exact_plan::NodesId>,
+        mut arm: Option<exact_plan::ArmsId>,
+        mut matches: impl FnMut(exact_plan::ArmsId) -> bool,
+    ) -> bool {
+        loop {
+            while let Some(aid) = arm {
+                if matches(aid) {
+                    return true;
+                }
+                let region = plan.region(plan.arm(aid).region);
+                if region.parent.is_some() {
+                    parent = region.parent;
+                    break;
+                }
+                arm = region.arm;
+            }
+            if let Some(pid) = parent {
+                let pn = plan.node(pid);
+                parent = pn.parent;
+                arm = pn.arm;
+            } else {
+                return false;
+            }
+        }
+    }
+
     pub(crate) fn baked_path(
         &self,
         mut parent: Option<exact_plan::NodesId>,

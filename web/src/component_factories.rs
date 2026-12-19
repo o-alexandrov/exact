@@ -63,7 +63,10 @@ pub(crate) fn dynamic_style(
         {
             return Ok(None);
         }
-        return svg_tint_style(plan, def, prop - start, leaf);
+        return match svg_tint_style(plan, def, prop - start, leaf) {
+            Ok(css) => Ok(css),
+            Err(_) => Ok(None),
+        };
     }
     let reads_numeric_prop = ops.iter().any(|i| {
         i.op == Opcode::LoadDerive
@@ -82,7 +85,7 @@ pub(crate) fn dynamic_style(
     let prop = css_name(style_id);
     let expr = match printer {
         Printer::Px | Printer::Length => {
-            format!("'{prop}:'+(({value})===0?'0':({value})+'px')+';'")
+            format!("((v)=>'{prop}:'+(typeof v==='number'?(v===0?'0':v+'px'):v)+';')({value})")
         }
         Printer::Percent => format!("'{prop}:'+({value})+'%;'"),
         Printer::Number => format!("'{prop}:'+({value})+';'"),
@@ -159,6 +162,8 @@ pub(crate) fn ensure_factory(
         return Ok(name);
     }
     census.emitted_component_defs.insert(idx);
+    census.document_component_defs.insert(idx);
+    census.seen_component_defs.insert(idx);
     let def = plan.component_def(def_id);
     let df = plan.def_frame(def_id);
     let has_props = def.props.len > 0;
@@ -180,6 +185,31 @@ pub(crate) fn ensure_factory(
     // Emit def-local derives (if any) as local `const _d<k>=...;` bindings or lazy thunks
     // when read inside the body; expressions evaluate them via `expr::lower` in `def_scope`.
     let body = emit_body(plan, def.arm, census, &def_scope, split)?;
+    let mut timer_prefix = String::new();
+    if let Some(df) = df {
+        for ti in df.timers.start..(df.timers.start + df.timers.len) {
+            let t = &plan.timers[ti as usize];
+            let mut t_scope = def_scope.clone();
+            t_scope.ordered = true;
+            let gate_js = expr::lower(plan, t.gate, &def_scope)?;
+            let key_js = if t.keyed {
+                format!("({gate_js})?({}):null", expr::lower(plan, t.key, &def_scope)?)
+            } else {
+                format!("({gate_js})?true:null")
+            };
+            let act_js = if let Some((_d, ap_idx)) = plan.component_action_prop(t.action) {
+                format!("$f[{ap_idx}]();")
+            } else {
+                expr::lower(plan, plan.action(t.action).body, &t_scope)?
+            };
+            let rep = !(t.once || t.change);
+            let ms = if t.frame { 16 } else { t.interval_ms };
+            timer_prefix.push_str(&format!(
+                "$cTimer(k+':t{ti}',{ms},{rep},{},{key_js},()=>{{{act_js}}});",
+                t.frame
+            ));
+        }
+    }
     let mut params = vec!["k"];
     if has_props {
         params.push("$p");
@@ -193,7 +223,7 @@ pub(crate) fn ensure_factory(
     let params = params.join(",");
     census
         .view_functions
-        .declare_named(&name, &params, &format!("return {body}"));
+        .declare_named(&name, &params, &format!("{timer_prefix}return {body}"));
     Ok(name)
 }
 
@@ -250,7 +280,15 @@ fn emit_action_prop_arg(
         } else {
             let mut action_scope = scope.clone();
             action_scope.ordered = true;
-            census.action_expression(plan, ua.target, &action_scope, &site)
+            let body = census.action_expression(plan, ua.target, &action_scope, &site);
+            if scope.flat && body.len() > 64 {
+                census
+                    .view_functions
+                    .hoist_body(plan, &action_scope, total_params as u32, &body)
+                    .unwrap_or(body)
+            } else {
+                body
+            }
         };
     let mut inner = call_body;
     for (ci, val) in curried_vals.into_iter().enumerate().rev() {
@@ -315,6 +353,8 @@ pub(crate) fn emit_use_call(
     if has_slot {
         let slot_expr = match uf.and_then(|f| f.slot_arm) {
             Some(slot_arm) => {
+                census.document_slot_arms.insert(slot_arm.0);
+                census.seen_slot_arms.insert(slot_arm.0);
                 // Evaluate slot fill in the caller's lexical scope (preserving caller `$p`/`$a`/`$s`
                 // and item bindings) and hoist to a top-level view function when `scope.flat` is
                 // active so nested closures never accumulate across deep slot-wrapper chains.
@@ -718,5 +758,163 @@ if (JSON.stringify(t2) !== JSON.stringify(['picked:second:b', 'Alpha', 'Toggle',
             shop_plan.component_def_frames.len(),
             shop_plan.component_use_actions.len(),
         );
+    }
+
+    #[test]
+    fn framed_local_action_calling_action_prop_matches_inline_on_web() {
+        let app_json = r#"{"name":"call-action-prop","id":"com.example.callaction","app":{"id":"com.example.callaction","name":"call-action-prop"}}"#;
+        let src = r##"component App
+  state total = 0
+  state last = "none"
+  action bump(tag: string)
+    total = total + 1
+    last = tag
+  view
+    column
+      text `total:${total}`
+      text `last:${last}`
+      ClickBox(label="one", enabled=true, press=bump("first"))
+      ClickBox(label="two", enabled=false, press=bump("second"))
+
+component ClickBox
+  props
+    label: string
+    enabled: bool
+    press: action()
+  state count = 0
+  action click
+    count = count + 1
+    if enabled
+      press()
+  view
+    row
+      button label press=click
+      text `${label}:${count}`
+"##;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.json"), app_json).unwrap();
+        std::fs::write(dir.path().join("app.contract"), src).unwrap();
+        let out = dir.path().join("dist");
+        let env = build_unmeasured(&Build {
+            app: dir.path().to_path_buf(),
+            out: out.clone(),
+            development: false,
+            fragment: None,
+        });
+        assert_eq!(env.exit_code, 0, "{env:?}");
+        let html = std::fs::read_to_string(out.join("index.html")).unwrap();
+        let js = extract_scripts(&html);
+        assert!(js.contains("function _c0("), "expected ClickBox factory _c0 in JS");
+        assert!(js.contains("$f[0]("), "expected local action to invoke $f[0]() in JS");
+        if let Ok(output) = std::process::Command::new("node")
+            .arg("-e")
+            .arg(
+                r#"
+const script = process.argv[1];
+class Elem {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.localName = tag.toLowerCase();
+    this.children = [];
+    this.attributes = new Map();
+    this.dataset = {};
+    this.style = {};
+    this._text = '';
+    this.parentElement = null;
+    this.onclick = null;
+  }
+  get firstElementChild() { return this.children[0] || null; }
+  get parentNode() { return this.parentElement; }
+  replaceWith() { this.remove(); }
+  get nextElementSibling() {
+    if (!this.parentElement) return null;
+    const i = this.parentElement.children.indexOf(this);
+    return this.parentElement.children[i + 1] || null;
+  }
+  get firstChild() { return this._textNode || this.children[0] || null; }
+  get textContent() { return this._textNode ? this._textNode.data : ''; }
+  set textContent(v) { this._textNode = { data: String(v) }; }
+  getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
+  setAttribute(k, v) { this.attributes.set(k, String(v)); }
+  removeAttribute(k) { this.attributes.delete(k); }
+  appendChild(c) { c.parentElement = this; this.children.push(c); return c; }
+  insertBefore(c, ref) {
+    if (c.parentElement) c.parentElement.removeChild(c);
+    c.parentElement = this;
+    const i = ref ? this.children.indexOf(ref) : -1;
+    if (i < 0) this.children.push(c); else this.children.splice(i, 0, c);
+    return c;
+  }
+  removeChild(c) {
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    c.parentElement = null;
+    return c;
+  }
+  remove() { if (this.parentElement) this.parentElement.removeChild(this); }
+  contains(n) { return n === this || this.children.some(c => c.contains(n)); }
+  closest() { return null; }
+  replaceChildren(...nodes) { this.children = []; for (const n of nodes) this.appendChild(n); }
+}
+const root = new Elem('div');
+const cur = new Elem('script');
+root.appendChild(cur);
+globalThis.document = {
+  currentScript: cur,
+  createElement: t => new Elem(t),
+  createElementNS: (_, t) => new Elem(t),
+  querySelectorAll: () => [],
+};
+globalThis.addEventListener = () => {};
+globalThis.window = globalThis;
+globalThis.structuredClone = globalThis.structuredClone || (v => new Map([...v].map(([k, val]) => [k, { ...val }])));
+const parts = script.split('(()=>{');
+let main = parts.length > 1 ? '(()=>{' + parts.slice(1).join('(()=>{') : script;
+main = main.replace('if(r._log?.length)adopt(r,view());', 'patch(r,view());');
+main = main.replace('adopt(r,view());', 'patch(r,view());');
+new Function(main)();
+function walk(n, out = []) {
+  if (n.textContent) out.push(n.textContent);
+  for (const c of n.children) walk(c, out);
+  return out;
+}
+function buttons(n, out = []) {
+  if (n.localName === 'button') out.push(n);
+  for (const c of n.children) buttons(c, out);
+  return out;
+}
+const ev = () => ({ stopPropagation() {}, preventDefault() {} });
+if (JSON.stringify(walk(root)) !== JSON.stringify(['total:0', 'last:none', 'one', 'one:0', 'two', 'two:0'])) {
+  throw new Error('boot mismatch: ' + JSON.stringify(walk(root)));
+}
+buttons(root)[0].onclick(ev());
+if (JSON.stringify(walk(root)) !== JSON.stringify(['total:1', 'last:first', 'one', 'one:1', 'two', 'two:0'])) {
+  throw new Error('after click one mismatch: ' + JSON.stringify(walk(root)));
+}
+buttons(root)[1].onclick(ev());
+if (JSON.stringify(walk(root)) !== JSON.stringify(['total:1', 'last:first', 'one', 'one:1', 'two', 'two:1'])) {
+  throw new Error('after click two mismatch: ' + JSON.stringify(walk(root)));
+}
+buttons(root)[0].onclick(ev());
+if (JSON.stringify(walk(root)) !== JSON.stringify(['total:2', 'last:first', 'one', 'one:2', 'two', 'two:1'])) {
+  throw new Error('after second click one mismatch: ' + JSON.stringify(walk(root)));
+}
+console.log('NODE_CALL_ACTION_PROP_OK');
+"#,
+            )
+            .arg(&js)
+            .output()
+        {
+            assert!(
+                output.status.success(),
+                "JS runtime parity failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("NODE_CALL_ACTION_PROP_OK"),
+                "expected NODE_CALL_ACTION_PROP_OK"
+            );
+        }
     }
 }

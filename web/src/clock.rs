@@ -95,7 +95,10 @@ pub(crate) fn wire(
     let mut keys = Vec::new();
     let mut reads_clock = false;
     let frames = plan.timers.iter().any(|t| t.frame);
-    for t in plan.timers.iter() {
+    for (ti, t) in plan.timers.iter().enumerate() {
+        if plan.component_timer(ti).is_some() {
+            continue;
+        }
         let body = plan.action(t.action).body;
         let timer_clock = reads(plan, body);
         reads_clock |= timer_clock;
@@ -212,8 +215,21 @@ pub(crate) fn wire(
     } else {
         String::new()
     };
+    let def_timer_rt = if plan.component_def_frames.iter().any(|df| df.timers.len > 0) {
+        concat!(
+            "const $ct=new Map();function $cTimer(id,ms,rep,fr,kv,fn){",
+            "let s=$ct.get(id);if(kv===null){if(s){if(s.h)c.clear(s.h);$ct.delete(id);}return;}",
+            "if(s&&s.k===kv){s.fn=fn;return;}",
+            "if(s&&s.h)c.clear(s.h);",
+            "s={k:kv,fn,h:0};$ct.set(id,s);",
+            "const fire=()=>{if($ct.get(id)!==s||hidden||!r.isConnected)return;s.h=0;turn(s.fn);if(rep&&$ct.get(id)===s){s.h=fr?requestAnimationFrame(fire):c.set(fire,ms);}};",
+            "s.h=fr?requestAnimationFrame(fire):c.set(fire,ms);}"
+        )
+    } else {
+        ""
+    };
     Ok(format!(
-        "const T=[{}];{helper}{origin}{bridge}{runtime}",
+        "const T=[{}];{helper}{def_timer_rt}{origin}{bridge}{runtime}",
         rows.join(",")
     ))
 }

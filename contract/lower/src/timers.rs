@@ -35,11 +35,10 @@ impl Lowerer<'_> {
     pub(crate) fn timers(&mut self, tasks: &[Task], scope: &Scope) -> Result<(), Vec<LowerError>> {
         for t in tasks {
             let action = self.actions[self
-                .root
-                .actions
-                .iter()
-                .position(|a| a.name == t.timer.1)
-                .unwrap()];
+                .action_names
+                .get(t.timer.1.as_str())
+                .copied()
+                .expect("task action declared in component")];
             let id = if t.kind == TaskKind::Change {
                 if t.key.is_none() || !t.options.is_empty() {
                     return Err(err_one(

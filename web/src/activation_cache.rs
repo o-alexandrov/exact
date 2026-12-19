@@ -72,6 +72,8 @@ pub(crate) struct ActivationOutput {
     mode_css: BTreeMap<(String, usize), String>,
     emitted: BTreeMap<String, BTreeSet<&'static str>>,
     document_handlers: BTreeMap<String, BTreeSet<&'static str>>,
+    document_component_defs: BTreeSet<u32>,
+    document_slot_arms: BTreeSet<u32>,
     emitted_handlers: usize,
     root_height: bool,
     local_insets: u32,
@@ -256,6 +258,8 @@ fn capture_output(
         mode_css,
         emitted: census.emitted.clone(),
         document_handlers: census.document_handlers.clone(),
+        document_component_defs: census.document_component_defs.clone(),
+        document_slot_arms: census.document_slot_arms.clone(),
         emitted_handlers: census
             .emitted_handlers
             .saturating_sub(prev_emitted_handlers),
@@ -314,6 +318,10 @@ fn apply_output(plan: &Plan, page: &mut Page, census: &mut Census, out: &Activat
         }
     }
     census.emitted_handlers += out.emitted_handlers;
+    census.document_component_defs.extend(out.document_component_defs.iter().copied());
+    census.seen_component_defs.extend(out.document_component_defs.iter().copied());
+    census.document_slot_arms.extend(out.document_slot_arms.iter().copied());
+    census.seen_slot_arms.extend(out.document_slot_arms.iter().copied());
     census.root_height |= out.root_height;
     census.local_insets |= out.local_insets;
     census.paired_paint |= out.paired_paint;

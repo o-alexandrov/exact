@@ -563,3 +563,119 @@ component GoodCard
     assert_eq!(d0.stage, crate::FramingStage::Fallback);
     assert_eq!(d0.rejection_reason.as_deref(), Some("nested-dag-pruned"));
 }
+
+fn kept_framed(source: &str) -> Vec<String> {
+    let file = contract_syntax::parse(source).unwrap();
+    let checked = contract_types::check(&file, crate::is_module_tag).unwrap();
+    let mut work = AdmissionWork::default();
+    let prepared = prepare_with_expanded_tier(
+        checked.file,
+        &checked.types,
+        &checked.expanded,
+        false,
+        true,
+        None,
+        &mut work,
+    );
+    prepared.map_or_else(Vec::new, |p| {
+        p.defs
+            .into_keys()
+            .map(|(name, ctx)| ctx.def_name(&name))
+            .collect()
+    })
+}
+
+#[test]
+fn framed_admits_wrapper_use_and_conditional_roots() {
+    let src = r#"component App:
+  action ping:
+    let x = 1
+  view:
+    column:
+      Button(label="A", press=ping)
+      Button(label="B", press=ping)
+      Switcher(flag=true, label="One")
+      Switcher(flag=false, label="Two")
+component Button:
+  props:
+    label: string
+    press: action()
+  view:
+    ButtonBase(label=label, press=press)
+component ButtonBase:
+  props:
+    label: string
+    press: action()
+  view:
+    button press=press appearance="none":
+      text label
+component Switcher:
+  props:
+    flag: bool
+    label: string
+  view:
+    if flag:
+      text label
+    else:
+      row:
+        text label
+"#;
+    let kept = kept_framed(src);
+    assert!(kept.contains(&"Button".to_string()), "Button: {kept:?}");
+    assert!(kept.contains(&"ButtonBase".to_string()), "ButtonBase: {kept:?}");
+    assert!(kept.contains(&"Switcher".to_string()), "Switcher: {kept:?}");
+}
+
+#[test]
+fn framed_admits_safe_ui_commands_popover_and_combobox_roles() {
+    let src = r#"component App:
+  view:
+    column:
+      Combo(id="c1", label="First")
+      Combo(id="c2", label="Second")
+component Combo:
+  props:
+    id: string
+    label: string
+  state open = false
+  action openMenu:
+    open = true
+    showPopover(`${id}-menu`, source=`${id}-box`)
+  action closeMenu:
+    open = false
+    hidePopover(`${id}-menu`)
+  action keyed(key: string, e: KeyboardEvent):
+    if key == "Escape" && open:
+      preventDefault()
+      hidePopover(`${id}-menu`)
+      focus(id)
+  view:
+    column id=`${id}-box`:
+      input id=id role="combobox" aria-label=label aria-controls=`${id}-menu` focus=openMenu blur=closeMenu keydown=keyed
+      column id=`${id}-menu` popover="manual" role="listbox" aria-label=label:
+        button role="option" appearance="none" press=closeMenu:
+          text label
+"#;
+    let kept = kept_framed(src);
+    assert!(kept.contains(&"Combo".to_string()), "Combo: {kept:?}");
+}
+
+#[test]
+fn framed_rejects_unsafe_host_commands_in_local_actions() {
+    let src = r#"component App:
+  view:
+    column:
+      Opener(url="https://a.example")
+      Opener(url="https://b.example")
+component Opener:
+  props:
+    url: string
+  action go:
+    openURL(url)
+  view:
+    button press=go appearance="none":
+      text url
+"#;
+    let kept = kept_framed(src);
+    assert!(!kept.contains(&"Opener".to_string()), "Opener must stay inline: {kept:?}");
+}

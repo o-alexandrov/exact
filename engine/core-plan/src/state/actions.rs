@@ -186,6 +186,7 @@ impl<'a, const DATA: bool> Image<'a, DATA> {
         }
         Ok(ActionIntents {
             writes: self.writes,
+            local_writes: self.local_writes,
             journal: self.journal,
             demands: self.demands,
             sends: self.sends,
