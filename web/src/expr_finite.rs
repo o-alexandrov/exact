@@ -10,12 +10,14 @@ use exact_plan::bytecode::instructions;
 use exact_plan::{Code, Opcode, TypeKind, Value};
 use std::collections::{BTreeMap, HashMap};
 
-pub(super) fn concat_choices(left: &Entry, right: &Entry) -> Option<Entry> {
+pub(super) fn concat_choices(left: &Entry, right: &Entry, scope: &Scope) -> Checked<Option<Entry>> {
     fn join<'a>(
         left: &'a Entry,
         right: &'a Entry,
         path: &mut BTreeMap<&'a str, bool>,
-    ) -> Option<Entry> {
+        scope: &Scope,
+    ) -> Checked<Option<Entry>> {
+        scope.spend(64)?;
         let selected = |mut entry: &'a Entry| {
             while let Some((condition, yes, no)) = entry.choice.as_deref() {
                 entry = match path.get(condition.key()) {
@@ -31,27 +33,148 @@ pub(super) fn concat_choices(left: &Entry, right: &Entry) -> Option<Entry> {
         if let Some((condition, ..)) = choice {
             let mut branch = |taken| {
                 if condition.taken.is_some_and(|known| known != taken) {
-                    return Some(Entry::default());
+                    return Ok(Some(Entry::default()));
                 }
                 path.insert(condition.key(), taken);
-                let joined = join(left, right, path);
+                let joined = join(left, right, path, scope);
                 path.remove(condition.key());
                 joined
             };
-            let (yes, no) = (branch(true)?, branch(false)?);
+            let (Some(yes), Some(no)) = (branch(true)?, branch(false)?) else {
+                return Ok(None);
+            };
+            scope.spend(condition.js.len() + yes.js.len() + no.js.len())?;
             let mut result = entry(
                 Condition::select(&condition.js, condition.taken, &yes.js, &no.js),
                 true,
             );
             result.choice = Some(std::rc::Rc::new((condition.clone(), yes, no)));
-            Some(result)
+            Ok(Some(result))
         } else {
-            let left = left.value.as_ref()?.as_str()?;
-            let right = right.value.as_ref()?.as_str()?;
-            known(Value::str(&format!("{left}{right}")))
+            let Some(left) = left.value.as_ref().and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            let Some(right) = right.value.as_ref().and_then(Value::as_str) else {
+                return Ok(None);
+            };
+            Ok(known(Value::str(&format!("{left}{right}"))))
         }
     }
-    join(left, right, &mut BTreeMap::new())
+    join(left, right, &mut BTreeMap::new(), scope)
+}
+
+pub(super) fn eq_choices(
+    left: &Entry,
+    right: &Entry,
+    eq: bool,
+    scope: &Scope,
+) -> Checked<Option<Entry>> {
+    fn join<'a>(
+        left: &'a Entry,
+        right: &'a Entry,
+        eq: bool,
+        path: &mut BTreeMap<&'a str, bool>,
+        scope: &Scope,
+    ) -> Checked<Option<Entry>> {
+        scope.spend(64)?;
+        let selected = |mut entry: &'a Entry| {
+            while let Some((condition, yes, no)) = entry.choice.as_deref() {
+                entry = match path.get(condition.key()) {
+                    Some(true) => yes,
+                    Some(false) => no,
+                    None => break,
+                };
+            }
+            entry
+        };
+        let (left, right) = (selected(left), selected(right));
+        let choice = left.choice.as_deref().or(right.choice.as_deref());
+        if let Some((condition, ..)) = choice {
+            let mut branch = |taken| {
+                if condition.taken.is_some_and(|known| known != taken) {
+                    return Ok(Some(Entry::default()));
+                }
+                path.insert(condition.key(), taken);
+                let joined = join(left, right, eq, path, scope);
+                path.remove(condition.key());
+                joined
+            };
+            let (Some(yes), Some(no)) = (branch(true)?, branch(false)?) else {
+                return Ok(None);
+            };
+            if let (Some(yv), Some(nv)) = (&yes.value, &no.value) {
+                if yv == nv {
+                    return Ok(Some(yes));
+                }
+            }
+            let mut result = entry(
+                Condition::select(&condition.js, condition.taken, &yes.js, &no.js),
+                true,
+            );
+            result.choice = Some(std::rc::Rc::new((condition.clone(), yes, no)));
+            Ok(Some(result))
+        } else {
+            let (Some(lv), Some(rv)) = (&left.value, &right.value) else {
+                return Ok(None);
+            };
+            let same = lv == rv;
+            Ok(known(Value::Bool(if eq { same } else { !same })))
+        }
+    }
+    join(left, right, eq, &mut BTreeMap::new(), scope)
+}
+
+pub(super) fn select_choices(
+    test: &Entry,
+    yes_val: &Entry,
+    no_val: &Entry,
+    scope: &Scope,
+) -> Checked<Option<Entry>> {
+    fn join<'a>(
+        test: &'a Entry,
+        yes_val: &'a Entry,
+        no_val: &'a Entry,
+        path: &mut BTreeMap<&'a str, bool>,
+        scope: &Scope,
+    ) -> Checked<Option<Entry>> {
+        scope.spend(64)?;
+        let selected = |mut entry: &'a Entry| {
+            while let Some((condition, yes, no)) = entry.choice.as_deref() {
+                entry = match path.get(condition.key()) {
+                    Some(true) => yes,
+                    Some(false) => no,
+                    None => break,
+                };
+            }
+            entry
+        };
+        let test = selected(test);
+        if let Some((condition, ..)) = test.choice.as_deref() {
+            let mut branch = |taken| {
+                if condition.taken.is_some_and(|known| known != taken) {
+                    return Ok(Some(Entry::default()));
+                }
+                path.insert(condition.key(), taken);
+                let joined = join(test, yes_val, no_val, path, scope);
+                path.remove(condition.key());
+                joined
+            };
+            let (Some(yes), Some(no)) = (branch(true)?, branch(false)?) else {
+                return Ok(None);
+            };
+            let mut result = entry(
+                Condition::select(&condition.js, condition.taken, &yes.js, &no.js),
+                true,
+            );
+            result.choice = Some(std::rc::Rc::new((condition.clone(), yes, no)));
+            Ok(Some(result))
+        } else if let Some(Value::Bool(taken)) = &test.value {
+            Ok(Some(selected(if *taken { yes_val } else { no_val }).clone()))
+        } else {
+            Ok(None)
+        }
+    }
+    join(test, yes_val, no_val, &mut BTreeMap::new(), scope)
 }
 
 /// Preserve the literal parts of interpolations. Only numeric holes may reach CSS.
@@ -392,6 +515,7 @@ pub(super) fn finite_lower(
         cx: &mut VisitCx<'_, '_>,
         map: &mut impl FnMut(&Value) -> Checked<String>,
     ) -> Checked<String> {
+        cx.scope.spend(64)?;
         if let Some((condition, yes, no)) = value.choice.as_deref() {
             let cond_key = condition.key().to_owned();
             if let Some(taken) = condition.taken {
@@ -412,7 +536,9 @@ pub(super) fn finite_lower(
             if dimension {
                 path.remove(&cond_key);
             }
-            Ok(format!("({}?{yes}:{no})", condition.js))
+            let out = format!("({}?{yes}:{no})", condition.js);
+            cx.scope.spend(out.len())?;
+            Ok(out)
         } else if let Some(value) = &value.value {
             map(value)
         } else if let Some((id, owner)) = value.lazy_derive {

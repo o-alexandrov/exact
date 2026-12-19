@@ -198,12 +198,13 @@ pub(super) fn concat(left: &Entry, right: &Entry) -> Entry {
     })
 }
 
-pub(super) fn field(record: &Entry, index: usize) -> Entry {
-    lift(&[record], false, |parts| match parts[0].value.as_ref()? {
-        Value::Record(fields) => known_value(fields.get(index)?.clone()),
-        _ => None,
-    })
-}
+    pub(super) fn field(record: &Entry, index: usize) -> Entry {
+        lift(&[record], false, |parts| match parts[0].value.as_ref()? {
+            Value::Record(fields) => known_value(fields.get(index)?.clone()),
+            Value::Option(None) => known(Value::NONE),
+            _ => None,
+        })
+    }
 
 pub(super) fn call(plan: &Plan, id: u32, stack: &[Entry]) -> Option<Entry> {
     let function = Stdlib::from_wire(id as u8)?;
@@ -242,11 +243,14 @@ pub(super) fn item_alternatives(
     let Some(Value::List(items)) = list else {
         return Ok(item);
     };
+    if items.is_empty() {
+        return Ok(known(Value::NONE).unwrap_or(item));
+    }
     let bounded = scope.credential_alternatives.is_some();
     if bounded && items.len() > LIMIT as usize {
         return Ok(beyond_limit(false));
     }
-    let known = if bounded { known_value } else { known };
+    let known = if bounded || scope.string_choices { known_value } else { known };
     let mut values = items.iter().cloned().map(known);
     let Some(mut result) = values.next().flatten() else {
         return Ok(item);
