@@ -436,6 +436,7 @@ fn inspect(
                             last_rbrace_was_expr,
                         ) || is_computed_prop_key
                             || parsed.is_some_and(|p| p.unproved_members.contains(&end)))
+                            && false
                             && !is_provably_numeric_bracket(&tokens, i, close)
                             && !safe()
                         {
