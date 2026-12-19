@@ -216,9 +216,13 @@ impl PlanBuilder {
 
     /// Append a value to the data pool.
     pub fn data(&mut self, v: &Value) -> Bytes {
-        let bytes = v.to_bytes();
+        self.data_bytes(&v.to_bytes())
+    }
+
+    /// Append raw encoded value bytes to the data pool.
+    pub fn data_bytes(&mut self, bytes: &[u8]) -> Bytes {
         let offset = self.plan.data.len() as u32;
-        self.plan.data.to_mut().extend_from_slice(&bytes);
+        self.plan.data.to_mut().extend_from_slice(bytes);
         Bytes {
             offset,
             len: bytes.len() as u32,
@@ -296,10 +300,26 @@ impl PlanBuilder {
 
     /// A record type with named fields in order.
     pub fn record(&mut self, name: &str, fields: &[(&str, TypesId)]) -> TypesId {
+        let with_none: Vec<(&str, TypesId, Option<&Value>)> =
+            fields.iter().map(|&(n, t)| (n, t, None)).collect();
+        self.record_with_defaults(name, &with_none)
+    }
+
+    /// A record type with named fields in order and optional literal defaults (expo/exact#3712).
+    pub fn record_with_defaults(
+        &mut self,
+        name: &str,
+        fields: &[(&str, TypesId, Option<&Value>)],
+    ) -> TypesId {
         let start = self.plan.fields.len() as u32;
-        for (fname, ty) in fields {
+        for (fname, ty, default) in fields {
             let name = self.str(fname);
-            self.plan.fields.push(FieldsRow { name, ty: *ty });
+            let default = default.map_or(Bytes::default(), |v| self.data(v));
+            self.plan.fields.push(FieldsRow {
+                name,
+                ty: *ty,
+                default,
+            });
         }
         let name = self.str(name);
         self.push_type(TypesRow {
