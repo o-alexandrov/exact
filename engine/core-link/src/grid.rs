@@ -192,6 +192,7 @@ fn configure_with(
         std::collections::BTreeMap<u32, Vec<Track>>,
     ) -> Result<Box<dyn LayoutDriver>, String>,
 ) -> Result<Box<dyn LayoutDriver>, String> {
+    let permissive = cfg!(target_os = "ios") || std::env::var_os("EXACT_IOS_PERMISSIVE").is_some();
     let mut rows = std::collections::BTreeMap::new();
     for b in plan.bindings.iter().filter(|b| {
         b.kind == exact_plan::BindingKind::Style
@@ -199,7 +200,12 @@ fn configure_with(
     }) {
         for (id, word) in super::grid_templates::<true>(plan, &b) {
             if let std::collections::btree_map::Entry::Vacant(slot) = rows.entry(id) {
-                slot.insert(tracks(word).ok_or("unsupported grid-template-columns value")?);
+                let tracks = match tracks(word) {
+                    Some(tracks) => tracks,
+                    None if permissive => vec![Track::Size(Breadth::Fr(1.0))],
+                    None => return Err("unsupported grid-template-columns value".into()),
+                };
+                slot.insert(tracks);
             }
         }
     }
