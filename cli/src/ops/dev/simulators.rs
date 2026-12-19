@@ -13,13 +13,13 @@ use std::{
 // Without `term`, there is no terminal to ask.
 pub(super) fn resolve_simulator(
     app: &Path,
-    host: &InteractiveHost,
+    host: Option<&InteractiveHost>,
     sim_arg: Option<&str>,
     force_pick: bool,
     term: Option<&mut Option<TerminalGuard>>,
 ) -> Result<Option<(HumanSimulator, bool)>, String> {
     let candidates = interactive::list_available().map_err(|e| e.to_string())?;
-    let installed = installed_for_app(app, host, &candidates);
+    let installed = host.map_or_else(BTreeSet::new, |host| installed_for_app(app, host, &candidates));
     let remembered = interactive::read_remembered(app);
     let remembered = remembered.as_deref();
     let choices = if force_pick {

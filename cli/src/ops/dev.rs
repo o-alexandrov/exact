@@ -404,7 +404,7 @@ fn run_once(request: &Request) -> Outcome {
             Ok(host) => host,
             Err(error) => return Outcome::refused(ios_refusals(request, error)),
         };
-        let choice = resolve_simulator(app, &host, sim_arg, false, None)
+        let choice = resolve_simulator(app, Some(&host), sim_arg, false, None)
             .and_then(|sim| sim.ok_or_else(|| "no iOS Simulator selected".into()));
         let (sim, remember) = match choice {
             Ok(choice) => choice,
@@ -624,8 +624,8 @@ impl IosRunner {
         force_pick: bool,
         term: Option<&mut Option<TerminalGuard>>,
     ) -> exact_apple_tool::Result<Option<InteractiveHost>> {
-        let host = self.preflight(io::stderr())?;
-        let choice = resolve_simulator(&self.app, &host, sim_arg, force_pick, term)?;
+        let host = self.preflight(io::stderr()).ok();
+        let choice = resolve_simulator(&self.app, host.as_ref(), sim_arg, force_pick, term)?;
         let Some((chosen, remember)) = choice else {
             eprintln!("exact dev: simulator selection cancelled");
             return Ok(None);
@@ -641,7 +641,7 @@ impl IosRunner {
             (self.launched_pid, self.listener) = (None, None);
         }
         self.active_sim = Some(chosen);
-        Ok(Some(host))
+        Ok(host)
     }
 
     fn reload(&mut self, changed: Option<&BTreeSet<PathBuf>>) -> exact_apple_tool::Result<()> {
@@ -651,12 +651,54 @@ impl IosRunner {
         if let Some(result) = self.reload_app_code(changed) {
             return result;
         }
-        let host = self.preflight(io::stderr());
-        if host.is_err() {
+        let host = self.preflight(io::stderr()).ok();
+        if host.is_none() {
             self.installed = None;
         }
-        let host = host?;
-        self.stamp(Some(host), self.running.is_some())
+        self.stamp(host, self.running.is_some())
+    }
+
+    fn build_and_launch_standalone(&mut self) -> exact_apple_tool::Result<()> {
+        let Some(sim) = self.active_sim.clone() else {
+            return Err("no iOS Simulator selected".into());
+        };
+        let app_name = self
+            .app
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("app");
+        let source = self.app.join("app.contract");
+        interactive::boot_and_raise(&sim)?;
+        eprintln!(
+            "exact dev (iOS): building standalone simulator app for {} ({})...",
+            sim.name,
+            sim.os_label()
+        );
+        unsafe {
+            std::env::set_var("EXACT_IOS_PERMISSIVE", "1");
+        }
+        let product = exact_apple_tool::build::build_app_from(
+            exact_apple_tool::build::Options {
+                simulator: true,
+                development: false,
+                reference: false,
+            },
+            app_name,
+            &source,
+        )?;
+        let pid = interactive::launch_bundle(&sim, &product.bundle, &product.identifier, None)?;
+        self.launched_pid = pid;
+        if self.logs_enabled {
+            self.restart_logs()?;
+        }
+        eprintln!(
+            "exact dev (iOS): running on {} ({}){}",
+            sim.name,
+            sim.os_label(),
+            pid.map_or_else(String::new, |p| format!(" [pid {p}]"))
+        );
+        Ok(())
     }
 
     /// Compiles `app.rs` alone if nothing else changed, puts the library into the installed app
@@ -738,10 +780,13 @@ impl IosRunner {
         host: Option<InteractiveHost>,
         saving: bool,
     ) -> exact_apple_tool::Result<()> {
-        let (Some(sim), Some(host)) = (self.active_sim.clone(), host) else {
+        let Some(sim) = self.active_sim.clone() else {
             return Ok(());
         };
         let installed = self.installed.take();
+        let Some(host) = host else {
+            return self.build_and_launch_standalone();
+        };
         prune_stale_runs(self.run_root.parent().unwrap());
         fs::create_dir_all(&self.run_root)
             .map_err(|e| format!("create {}: {e}", self.run_root.display()))?;
