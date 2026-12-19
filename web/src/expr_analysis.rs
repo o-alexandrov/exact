@@ -129,6 +129,7 @@ pub(crate) fn constant(plan: &Plan, code: Code, scope: &Scope) -> Option<Value> 
     let mut scope = scope.clone();
     scope.alternatives = true;
     scope.finite_items = true;
+    scope.lazy_conditions = false;
     // A row subject shares its caller’s budget. An unproved guard keeps both arms.
     scope.budget.get_or_insert_default();
     let lowered = lower_checked(plan, code, &scope, None, &mut false, None).ok()?;

@@ -264,7 +264,30 @@ impl Site<'_> {
         let mut color_scope = scope.clone();
         color_scope.numeric_style = numeric(b);
         let length = crate::bindings::length(b);
-        color_scope.string_choices = length || style == StyleId::BackgroundColor;
+        color_scope.string_choices = length
+            || matches!(
+                style,
+                StyleId::BackgroundColor
+                    | StyleId::TextColor
+                    | StyleId::Fill
+                    | StyleId::Stroke
+                    | StyleId::Transition
+                    | StyleId::Animation
+                    | StyleId::LineHeight
+                    | StyleId::AspectRatio
+                    | StyleId::TransformOrigin
+                    | StyleId::GridTemplateColumns
+                    | StyleId::GridTemplateRows
+                    | StyleId::TextAlign
+                    | StyleId::FillRule
+                    | StyleId::Rotate
+                    | StyleId::BorderColorTop
+                    | StyleId::BorderColorRight
+                    | StyleId::BorderColorBottom
+                    | StyleId::BorderColorLeft
+                    | StyleId::Filter
+            );
+        color_scope.budget.get_or_insert_default();
         color_scope.optional_style = true;
         color_scope.root_background = root_background && style == StyleId::BackgroundColor;
         let icon_tint =
@@ -353,6 +376,25 @@ impl Site<'_> {
                 Ok((css, _)) => css,
                 Err(_) if is_link_color => {
                     return link_color_fallback(census, styles, link_ink);
+                }
+                Err(err)
+                    if err.contains("value needs finite constant alternatives")
+                        || err.contains("credential alternatives exceeded their work budget") =>
+                {
+                    let js = crate::expr::lower(plan, b.expr, scope)?;
+                    crate::expr::Helper::DynCss.require(plan);
+                    let prop = crate::projection::styles::css_name(style);
+                    let kind = match crate::projection::styles::disposition(style) {
+                        crate::projection::styles::Disposition::Print(
+                            crate::projection::styles::Printer::Color,
+                        ) => 1u8,
+                        crate::projection::styles::Disposition::Print(
+                            crate::projection::styles::Printer::Length
+                            | crate::projection::styles::Printer::Px,
+                        ) => 2u8,
+                        _ => 0u8,
+                    };
+                    format!("$css({},{js},{kind})", quote(prop))
                 }
                 Err(err) => return Err(err),
             }

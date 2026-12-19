@@ -589,6 +589,20 @@ fn lower_checked(
                             ) {
                                 (true, Some(Value::Bool(true))) => yes,
                                 (true, Some(Value::Bool(false))) => no,
+                                (true, None) if test.choice.is_some() => {
+                                    finite_eval::select_choices(&test, &yes, &no, scope)?
+                                        .unwrap_or_else(|| {
+                                            let choice = match test.negates.clone() {
+                                                Some(positive) => (positive, no, yes),
+                                                None => (test.condition(), yes, no),
+                                            };
+                                            alternatives::choice(
+                                                result,
+                                                choice,
+                                                scope.credential_alternatives.is_some(),
+                                            )
+                                        })
+                                }
                                 _ => {
                                     let choice = match test.negates.clone() {
                                         Some(positive) => (positive, no, yes),
@@ -721,6 +735,17 @@ fn lower_checked(
                     None
                 }
                 Opcode::JumpIfNone => {
+                    if scope.string_choices {
+                        if let Some(top) = stack.last_mut() {
+                            if top.lazy_derive.is_some() {
+                                if let Some(unfolded) =
+                                    finite_eval::unfold_lazy_entry(plan, top, scope, traps)?
+                                {
+                                    *top = unfolded;
+                                }
+                            }
+                        }
+                    }
                     let top = stack.last().ok_or("option match")?;
                     let mut test = entry(format!("({}!==null)", top.js), true);
                     if scope.string_choices {
@@ -910,6 +935,7 @@ fn lower_checked(
                         value.condition_key = Some(value.js.clone());
                     }
                     if !capture_thunk(plan, d)
+                        && !scope.alternatives
                         && crate::active::numeric(plan, d.ty)
                         && guarded(plan, None)
                     {
@@ -1042,7 +1068,7 @@ fn lower_checked(
                     let js = scope.row_item(plan, i.args[0]).ok_or_else(unlowered)?;
                     let scalar = crate::derive::scalar_page_item(plan, scope, i.args[0]);
                     let item = entry(js, scalar || scope.fixed_fields && id == 0);
-                    Some(if scope.finite_items {
+                    Some(if scope.finite_items || scope.string_choices {
                         alternatives::item_alternatives(plan, scope, i.args[0], item)?
                     } else {
                         item
@@ -1092,14 +1118,40 @@ fn lower_checked(
                     if !scalar {
                         Helper::Equal.require(plan);
                     }
-                    let args = [a, b];
-                    Some(Entry {
+                    let mut args = [a, b];
+                    let mut result = Entry {
                         condition_key: scope.string_choices.then(|| {
                             let condition_args = args.each_ref().map(Entry::condition_identity);
                             primitive(i.op, &condition_args, scalar)
                         }),
                         ..entry(primitive(i.op, &args, scalar), true)
-                    })
+                    };
+                    if scope.string_choices {
+                        if let (Some(av), Some(bv)) = (&args[0].value, &args[1].value) {
+                            let eq = av == bv;
+                            result.value = Some(Value::Bool(if i.op == Opcode::Eq { eq } else { !eq }));
+                        } else if args[0].value.is_some() ^ args[1].value.is_some() {
+                            for arg in &mut args {
+                                if arg.lazy_derive.is_some() {
+                                    if let Some(unfolded) =
+                                        finite_eval::unfold_lazy_entry(plan, arg, scope, traps)?
+                                    {
+                                        *arg = unfolded;
+                                    }
+                                }
+                            }
+                            if let (Some(av), Some(bv)) = (&args[0].value, &args[1].value) {
+                                let eq = av == bv;
+                                result.value = Some(Value::Bool(if i.op == Opcode::Eq { eq } else { !eq }));
+                            } else if args[0].choice.is_some() || args[1].choice.is_some() {
+                                if let Some(folded) = finite_eval::eq_choices(&args[0], &args[1], i.op == Opcode::Eq, scope)? {
+                                    result.choice = folded.choice;
+                                    result.value = folded.value;
+                                }
+                            }
+                        }
+                    }
+                    Some(result)
                 }
                 Opcode::Add
                 | Opcode::Concat
@@ -1128,7 +1180,7 @@ fn lower_checked(
                         }
                     }
                     let mut value = if join_choices {
-                        finite_eval::concat_choices(&args[0], &args[1])
+                        finite_eval::concat_choices(&args[0], &args[1], scope)?
                             .unwrap_or_else(|| entry(primitive(i.op, &args, true), true))
                     } else if scope.string_choices && i.op == Opcode::Not {
                         match &args[0].negates {
@@ -1187,7 +1239,7 @@ fn lower_checked(
                         projection: Some((record.js.clone(), id)),
                         ..entry(format!("{}[{id}]", record.js), false)
                     };
-                    Some(if scope.credential_alternatives.is_some() {
+                    Some(if scope.credential_alternatives.is_some() || scope.string_choices {
                         alternatives::attach(printed, alternatives::field(&record, id as usize))
                     } else {
                         printed
@@ -1244,9 +1296,8 @@ fn lower_checked(
                             }
                         }
                     }
-                    let known = scope
-                        .credential_alternatives
-                        .is_some()
+                    let known = (scope.credential_alternatives.is_some()
+                        || scope.string_choices)
                         .then(|| alternatives::call(plan, id, &stack))
                         .flatten();
                     let mut printed = Entry {
