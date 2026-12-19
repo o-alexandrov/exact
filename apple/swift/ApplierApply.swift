@@ -1054,6 +1054,7 @@ extension SessionView {
       bindSpringLink(self, view, n)
       bindDragLink(self, view, n)
       bindLinkMenu(self, view, n)
+      bindButtonMenu(self, view, n)
       if !skipAccess { syncAccess(view, id, n, snapshot) }
     }
     style(id)

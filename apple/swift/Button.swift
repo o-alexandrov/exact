@@ -10,6 +10,22 @@ final class SceneButton: SceneButtonBase {
   override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
     bounds.inset(by: slop).contains(point)
   }
+  override func contextMenuInteraction(
+    _ interaction: UIContextMenuInteraction,
+    previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
+  ) -> UITargetedPreview? {
+    menu == nil
+      ? super.contextMenuInteraction(interaction, previewForHighlightingMenuWithConfiguration: configuration)
+      : invokerPreview()
+  }
+  override func contextMenuInteraction(
+    _ interaction: UIContextMenuInteraction,
+    previewForDismissingMenuWithConfiguration configuration: UIContextMenuConfiguration
+  ) -> UITargetedPreview? {
+    menu == nil
+      ? super.contextMenuInteraction(interaction, previewForDismissingMenuWithConfiguration: configuration)
+      : invokerPreview()
+  }
 }
 extension SessionView {
   func resetRecycledButton(_ view: UIView) {

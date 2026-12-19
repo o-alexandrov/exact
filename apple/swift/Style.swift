@@ -77,11 +77,50 @@ final class SceneControl: SceneControlBase {
     refreshGradient(self as UIView)
   }
   var slop = UIEdgeInsets.zero
+  // A role="menu" popover this control opens as the platform's menu (BarMenu.swift bindButtonMenu).
+  var menuProvider: (() -> UIMenu)?
+  override func contextMenuInteraction(
+    _ interaction: UIContextMenuInteraction, configurationForMenuAtLocation location: CGPoint
+  ) -> UIContextMenuConfiguration? {
+    guard let menuProvider else {
+      return super.contextMenuInteraction(interaction, configurationForMenuAtLocation: location)
+    }
+    return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menuProvider() }
+  }
+  override func contextMenuInteraction(
+    _ interaction: UIContextMenuInteraction,
+    previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration
+  ) -> UITargetedPreview? {
+    menuProvider == nil
+      ? super.contextMenuInteraction(interaction, previewForHighlightingMenuWithConfiguration: configuration)
+      : invokerPreview()
+  }
+  override func contextMenuInteraction(
+    _ interaction: UIContextMenuInteraction,
+    previewForDismissingMenuWithConfiguration configuration: UIContextMenuConfiguration
+  ) -> UITargetedPreview? {
+    menuProvider == nil
+      ? super.contextMenuInteraction(interaction, previewForDismissingMenuWithConfiguration: configuration)
+      : invokerPreview()
+  }
   override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
     sceneHit(self, point, event)
   }
   override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
     bounds.inset(by: slop).contains(point)
+  }
+}
+extension UIView {
+  // A page button's menu grows out of the button and back into it, as UIKit's own pull-down does (exact v2's
+  // LiftTarget.preview): the button is its own preview, so UIKit hides it while the menu shows. Without one UIKit lifts
+  // a snapshot on a platter and fades the menu in.
+  func invokerPreview() -> UITargetedPreview? {
+    guard window != nil, !isHidden, let parent = superview else { return nil }
+    let parameters = UIPreviewParameters()
+    parameters.visiblePath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius)
+    parameters.backgroundColor = .clear
+    let target = UIPreviewTarget(container: parent, center: center, transform: transform)
+    return UITargetedPreview(view: self, parameters: parameters, target: target)
   }
 }
 class SceneBox: UIView {

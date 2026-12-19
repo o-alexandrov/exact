@@ -738,12 +738,18 @@ impl Dialogs {
             let (closes, detents, grabber) = links
                 .and_then(|l| l.dialog)
                 .map_or_else(|| Ok((1, String::new(), 0)), |read| read(props))?;
+            let is_menu_popover = has_popover
+                && props
+                    .string(StringProperty::RoleTokens)
+                    .is_some_and(|s| s == "menu");
             let kind = if alert {
                 if closes == 2 {
                     2
                 } else {
                     0
                 }
+            } else if is_menu_popover && !cfg!(exact_host_appkit) {
+                2
             } else if has_popover {
                 3
             } else {
@@ -976,7 +982,11 @@ impl Dialogs {
         };
         for (&node, (props, _)) in &self.parts {
             let context = if UIKIT_BAR_MENUS {
-                menus.resolve(reader, self, node, props)?
+                match menus.resolve(reader, self, node, props) {
+                    Ok(c) => c,
+                    Err(_) if permissive_ios => self.context_menu(node, props),
+                    Err(e) => return Err(e),
+                }
             } else {
                 self.context_menu(node, props)
             };
@@ -1077,7 +1087,10 @@ impl Dialogs {
                 let (part, destructive) = authored
                     .zip(links.and_then(|l| l.dialog_part))
                     .map_or(Ok((None, false)), |((props, _), read)| read(props))?;
-                if item.node.kind == Kind::Button as u32 || menus.openers.contains_key(&child) {
+                if item.node.kind == Kind::Button as u32
+                    || (root.popover && item.node.kind == Kind::Pressable as u32)
+                    || menus.openers.contains_key(&child)
+                {
                     let closes = if root.popover {
                         authored.and_then(|(props, _)| popover_close_of(props)) == Some(node)
                     } else {
