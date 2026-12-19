@@ -225,3 +225,74 @@ pub fn bundle_app_sources(
     }
     Ok(files)
 }
+
+pub(crate) fn public_keys(manifest: &serde_json::Value) -> Result<BTreeSet<String>, BuildError> {
+    let Some(env) = manifest.get("env") else {
+        return Ok(BTreeSet::new());
+    };
+    let entries = env
+        .as_array()
+        .ok_or_else(|| bundle_error("List public settings in app.json env"))?;
+    let mut keys = BTreeSet::new();
+    for entry in entries {
+        let name = entry
+            .as_str()
+            .or_else(|| entry["name"].as_str())
+            .ok_or_else(|| bundle_error("Give each app.json env entry a name"))?;
+        if !name.starts_with(|c: char| c.is_ascii_uppercase())
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            || (entry["launch"] == true && name.starts_with("EXACT_"))
+            || !keys.insert(name.to_owned())
+        {
+            return Err(bundle_error(format!(
+                "Invalid or duplicate app.json env name {name:?}"
+            )));
+        }
+    }
+    Ok(keys)
+}
+
+pub(crate) fn public_env(app: &Path, keys: BTreeSet<String>) -> Result<Vec<String>, BuildError> {
+    let mut values = BTreeMap::new();
+    for key in &keys {
+        if let Ok(value) = std::env::var(key) {
+            values.insert(key.as_str(), value);
+        }
+    }
+    for name in [".env.local", ".env"] {
+        if values.len() == keys.len() {
+            break;
+        }
+        let path = app.join(name);
+        if !path.try_exists()? {
+            continue;
+        }
+        let path = path.canonicalize()?;
+        if !path.starts_with(app) || !path.is_file() {
+            return Err(bundle_error(format!(
+                "Keep {name} inside the app directory"
+            )));
+        }
+        for line in fs::read_to_string(path)?.lines() {
+            let Some((name, value)) = line.split_once('=') else {
+                continue;
+            };
+            if let Some(key) = keys.get(name.trim()) {
+                values
+                    .entry(key)
+                    .or_insert_with(|| value.trim().trim_matches(['"', '\'']).to_owned());
+            }
+        }
+    }
+    Ok(keys
+        .iter()
+        .map(|key| {
+            let literal = values
+                .get(key.as_str())
+                .map_or_else(|| "undefined".into(), |v| serde_json::json!(v).to_string());
+            format!("--define:import.meta.env.{key}={literal}")
+        })
+        .collect())
+}
