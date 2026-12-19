@@ -403,20 +403,27 @@ pub fn launch_interactive(
     publication: &Publication,
     url: &str,
 ) -> Result<Option<u32>> {
-    let bundle = publication
-        .bundle
+    launch_bundle(sim, &publication.bundle, &publication.identifier, Some(url))
+}
+
+/// Install a built `.app` bundle onto `sim` and launch it, returning the PID.
+pub fn launch_bundle(
+    sim: &HumanSimulator,
+    bundle_path: &std::path::Path,
+    identifier: &str,
+    url: Option<&str>,
+) -> Result<Option<u32>> {
+    let bundle = bundle_path
         .to_str()
-        .ok_or("stamped bundle path is not UTF-8")?;
+        .ok_or("bundle path is not UTF-8")?;
     simulator::simctl(&["install", &sim.udid, bundle])?;
-    let stdout = simulator::simctl(&[
-        "launch",
-        "--terminate-running-process",
-        &sim.udid,
-        &publication.identifier,
-        "--interactive",
-        "--url",
-        url,
-    ])?;
+    let mut args = vec!["launch", "--terminate-running-process", &sim.udid, identifier];
+    if let Some(u) = url {
+        args.push("--interactive");
+        args.push("--url");
+        args.push(u);
+    }
+    let stdout = simulator::simctl(&args)?;
     Ok(parse_launch_pid(&stdout))
 }
 
