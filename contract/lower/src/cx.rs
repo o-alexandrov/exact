@@ -41,6 +41,9 @@ pub struct LowerOptions {
     pub observe_icon_paths: bool,
     /// Capture the per-component framing admission census (`LLP 1191` S4a, `LLP 1243.002` D4).
     pub capture_framing_census: bool,
+    /// Optional concrete target platform (`"web"`, `"ios"`, `"macos"`, `"android"`) for
+    /// compile-time platform constant folding and dead-branch elimination.
+    pub target_platform: Option<String>,
 }
 
 /// Lowering outputs requested by design tools and live previews.
@@ -118,6 +121,8 @@ pub(crate) struct LowerCx {
     pub capture_framing_census: bool,
     /// Collected opt-in framing admission census, populated only when requested.
     pub framing_census: Option<crate::FramingCensus>,
+    /// Concrete target platform (`"web"`, `"ios"`, `"macos"`, `"android"`) when known.
+    pub target_platform: Option<String>,
 }
 
 impl LowerCx {
@@ -130,6 +135,7 @@ impl LowerCx {
             keep_design_scan: options.keep_design_scan,
             design_scan: options.offered_design_scan,
             capture_framing_census: options.capture_framing_census,
+            target_platform: options.target_platform,
             ..Self::default()
         }
     }
