@@ -315,22 +315,47 @@ pub(crate) fn session_asset(activation: &str) -> Option<(String, String, &[u8])>
     Some((file, tag, script.as_bytes()))
 }
 
-/// Hash the final script after CSS expansion.
+/// Hash the final script after CSS expansion. Keep its position and execution order.
+/// A script of 2 MiB or more is split into lazy `assets/chunk.<hash>.js` scripts, and its
+/// per-locale texts and live Markdown WASM move to their own assets (`session_split`).
 pub(crate) fn cache_session(
     files: &mut BTreeMap<String, Vec<u8>>,
     activations: &BTreeMap<String, std::ops::Range<usize>>,
+    lang: &str,
 ) {
+    // Documents of one shell usually share one script: split it once.
+    let mut split = BTreeMap::<String, (String, Option<String>)>::new();
     for (document, range) in activations {
         let html = files
             .get_mut(document)
             .expect("a published document exists");
         let activation = std::str::from_utf8(&html[range.clone()]).expect("generated script");
-        let Some((file, tag, script)) = session_asset(activation) else {
+        let Some((_orig_file, _orig_tag, script_bytes)) = session_asset(activation) else {
             continue;
         };
-        let bytes = script.to_vec();
+        let script = std::str::from_utf8(script_bytes).expect("generated script");
+        let raw = format!("{:x}", Sha256::digest(script_bytes));
+        let mut emitted = BTreeMap::new();
+        let (file, texts) = match split.get(&raw) {
+            Some(known) => known.clone(),
+            None => {
+                let result = crate::session_split::split_session(script, &mut emitted);
+                let body = result.as_ref().map_or(script, |r| r.core.as_str());
+                let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+                let file = format!("assets/session.{}.js", &digest[..12]);
+                emitted.insert(file.clone(), body.as_bytes().to_vec());
+                let texts = result
+                    .as_ref()
+                    .and_then(|r| pick_locale_url(lang, &r.text_urls))
+                    .map(str::to_owned);
+                split.insert(raw, (file.clone(), texts.clone()));
+                (file, texts)
+            }
+        };
+        let texts = texts.map_or_else(String::new, |url| format!(r#"<script src="{url}"></script>"#));
+        let tag = format!(r#"{texts}<script src="/{file}"></script>"#);
         html.splice(range.clone(), tag.bytes());
-        files.insert(file, bytes);
+        files.extend(emitted);
     }
 }
 
@@ -343,6 +368,20 @@ pub(crate) fn image_preloads(page: &Page) -> String {
         )
     };
     page.hero_preloads.iter().map(|href| link(href)).collect()
+}
+
+fn pick_locale_url<'a>(lang: &str, urls: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    if urls.is_empty() {
+        return None;
+    }
+    if let Some(u) = urls.get(lang) {
+        return Some(u.as_str());
+    }
+    let prefix = lang.split('-').next().unwrap_or(lang);
+    if let Some((_, u)) = urls.iter().find(|(k, _)| k.eq_ignore_ascii_case(lang) || k.split('-').next().is_some_and(|p| p.eq_ignore_ascii_case(prefix))) {
+        return Some(u.as_str());
+    }
+    urls.get("en-US").or_else(|| urls.values().next()).map(String::as_str)
 }
 
 pub(crate) fn open_document(

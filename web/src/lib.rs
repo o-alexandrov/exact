@@ -131,6 +131,7 @@ mod scroll_clip;
 mod scroll_start;
 mod scroll_zoom;
 pub mod sdui;
+pub(crate) mod session_split;
 pub mod ssr;
 mod shapes;
 pub(crate) mod snapshot;
@@ -895,7 +896,8 @@ fn prepare_inner(
     let can_split = !matches!(cold_entries, ColdEntries::Full)
         && !client_shell
         && !plan.facts.replies.enabled();
-    let cache_session = client_shell && standalone && !options.development;
+    let cache_session =
+        client_shell && standalone && !options.development && !plan.facts.replies.has_streams();
     // The one script of a client shell is a file already.
     let shares_reader = plan.facts.replies.reads()
         && standalone
@@ -1103,7 +1105,7 @@ fn prepare_inner(
         cache.clear_entries();
     }
     if cache_session && census.shell_codec.is_none() {
-        output::cache_session(&mut files, &activations);
+        output::cache_session(&mut files, &activations, lang);
     }
     let document_statuses = head::apply_statuses(&mut files, statuses)
         .map_err(input_error("Restore the route table"))?;

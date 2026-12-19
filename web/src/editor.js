@@ -7,7 +7,7 @@ function editorFacts(node,command='',arg=''/*atoms{*/,tokens/*}else{*//*}atoms*/
       if(node._atoms.plain||token)return tokenSelection(node,token);
     }
   }
-/*}else{*//*}atoms*/  if(!liveReader?.edit/*atoms{*/&&!tokens/*}else{*//*}atoms*/)return;
+/*}else{*//*}atoms*/  if(!liveReader?.edit/*atoms{*/&&!tokens/*}else{*//*}atoms*/){if(typeof ensureLiveReader==='function')ensureLiveReader();return;}
   const encode=new TextEncoder(),source=encode.encode(node.value),name=encode.encode(command),value=encode.encode(arg);
   const split=source.length+name.length,total=split+value.length;
   const at=liveReader.prepare(total);
