@@ -74,10 +74,119 @@ impl Host {
     }
 }
 
+fn storage_file_path() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("EXACT_STORAGE_DIR") {
+        return std::path::PathBuf::from(dir).join("exact-local-storage.tsv");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let app_support = std::path::PathBuf::from(home).join("Library/Application Support");
+        if app_support.is_dir() {
+            return app_support.join("exact-local-storage.tsv");
+        }
+    }
+    std::env::temp_dir().join("exact-local-storage.tsv")
+}
+
+fn escape_tsv(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape_tsv(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn load_storage() -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    if let Ok(raw) = std::fs::read_to_string(storage_file_path()) {
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once('\t') {
+                map.insert(unescape_tsv(k), unescape_tsv(v));
+            }
+        }
+    }
+    map
+}
+
+fn persist_storage(map: &BTreeMap<String, String>) {
+    let path = storage_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut out = String::new();
+    for (k, v) in map {
+        out.push_str(&escape_tsv(k));
+        out.push('\t');
+        out.push_str(&escape_tsv(v));
+        out.push('\n');
+    }
+    let _ = std::fs::write(path, out);
+}
+
+static NATIVE_STORAGE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn native_storage() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
+    NATIVE_STORAGE.get_or_init(|| std::sync::Mutex::new(load_storage()))
+}
+
 impl TurnHost for Host {
     fn request(&mut self, op: &str, text: &str) -> Result<String, String> {
         if op == "poll" {
             return Ok(self.response.take().unwrap_or_default());
+        }
+        if op == "storage_get" {
+            let map = native_storage().lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(map.get(text).map_or_else(String::new, |v| format!("+{v}")));
+        }
+        if op == "storage_set" {
+            if let Some((k, v)) = text.split_once('\0') {
+                let mut map = native_storage().lock().unwrap_or_else(|e| e.into_inner());
+                map.insert(k.to_owned(), v.to_owned());
+                persist_storage(&map);
+            }
+            return Ok(String::new());
+        }
+        if op == "storage_remove" {
+            let mut map = native_storage().lock().unwrap_or_else(|e| e.into_inner());
+            if map.remove(text).is_some() {
+                persist_storage(&map);
+            }
+            return Ok(String::new());
+        }
+        if op == "exact/http#fetch" || op == "exact/timer#sleep" {
+            let (package, operation) = op.split_once('#').unwrap();
+            self.next += 1;
+            let id = self.next;
+            self.pending.insert(id, None);
+            self.requests.push(LocalRequest {
+                id,
+                package: package.into(),
+                operation: operation.into(),
+                args: text.as_bytes().to_vec(),
+            });
+            return Ok(id.to_string());
         }
         let (options, result) = self
             .allowed

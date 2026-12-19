@@ -352,7 +352,20 @@ fn build_staged(
     let source = fs::read_to_string(&entry)?;
     let (mut source, grants) = exact_js_admit::entry_source(&entry, &source, req.grants)
         .map_err(|message| BuildError::new("contract-ts-grants", message))?;
+    if std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() {
+        local::ensure_bridge(&stage)?;
+    }
     if local::enabled(&stage) {
+        let mut pos = 0;
+        for line in source.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("///") || trimmed.starts_with("//") || trimmed.is_empty() {
+                pos += line.len();
+            } else {
+                break;
+            }
+        }
+        source.insert_str(pos, "import 'local/_bridge';\n");
         source.push_str(local::REEXPORT);
     }
     fs::write(&entry, &source)?;
