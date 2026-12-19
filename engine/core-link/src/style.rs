@@ -439,7 +439,10 @@ fn set(
         return None;
     }
     let resolved;
-    let value = if id == K::TextColor {
+    let value = if matches!(
+        id,
+        K::TextColor | K::BackgroundColor | K::BorderColorTop | K::BorderColorRight | K::BorderColorBottom | K::BorderColorLeft | K::OutlineColor
+    ) {
         if let Some(ink) = value
             .as_str()
             .and_then(|name| (super::THEME.colour)(plan, name))

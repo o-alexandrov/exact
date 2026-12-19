@@ -1167,6 +1167,7 @@ fn prepare<const BOUND: bool, const DYNAMIC: bool, const ROWS: u32>(
                             .zip(column)
                             .and_then(|(m, col)| m(p, &b, effective, col))
                             .or_else(|| parse(p, &b, effective))
+                            .or_else(|| parse(p, &b, &v))
                             .and_then(Op::from)?;
                         let index = u32::try_from(ops.len()).ok()?;
                         ops.push(op);
