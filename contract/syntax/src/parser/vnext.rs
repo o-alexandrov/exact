@@ -226,6 +226,14 @@ impl Parser<'_> {
         self.expect_punct("=")?;
         let mut values = Vec::new();
         let mut default = None;
+        let mut indents = 0usize;
+        while matches!(self.peek_kind(), TokenKind::Newline | TokenKind::Indent) {
+            if matches!(self.peek_kind(), TokenKind::Indent) {
+                indents += 1;
+            }
+            self.next();
+        }
+        let _ = self.eat_punct("|");
         loop {
             let is_default = self.eat_punct("*");
             let tok = self.next();
@@ -255,11 +263,32 @@ impl Parser<'_> {
                 default = Some(val.clone());
             }
             values.push(val);
+            while matches!(self.peek_kind(), TokenKind::Newline) {
+                if matches!(self.peek2(), TokenKind::Indent | TokenKind::Punct("|")) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+            while matches!(self.peek_kind(), TokenKind::Indent) {
+                indents += 1;
+                self.next();
+            }
             if !self.eat_punct("|") {
                 break;
             }
+            while matches!(self.peek_kind(), TokenKind::Newline | TokenKind::Indent) {
+                if matches!(self.peek_kind(), TokenKind::Indent) {
+                    indents += 1;
+                }
+                self.next();
+            }
         }
         self.newline()?;
+        while indents > 0 && matches!(self.peek_kind(), TokenKind::Dedent) {
+            self.next();
+            indents -= 1;
+        }
         self.names.vnext_mut().enum_vocabs.insert(
             name,
             EnumVocab {
