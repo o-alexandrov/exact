@@ -58,7 +58,8 @@ pub use canonical::{CanonicalCore, CanonicalCoreOptions};
 pub mod style_snapshot;
 #[cfg(all(feature = "ssr", not(exact_core_no_std), not(exact_core_product)))]
 pub use style_snapshot::{
-    project_static_snapshot, project_static_snapshot_at, project_static_snapshot_indexed,
+    project_request_snapshot_indexed, project_static_snapshot, project_static_snapshot_at,
+    project_static_snapshot_indexed,
     DevStyleSnapshot, IndexTables, PlanIndex, SsrCollection, SsrCollectionRow, SsrEvalOutcome,
     SsrInstanceStep, SsrNode, SsrViewId,
 };
