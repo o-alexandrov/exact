@@ -391,10 +391,10 @@ pub(crate) fn paint_guard(
         format!("const v=[{}];if(!{valid})return;", inputs.join(","))
     };
     let condition = differences.join("||");
-    let guard = format!(
-        "<script>(()=>{{const root=document.currentScript.parentElement,guard=document.createElement('style');guard.dataset.exactViewportPending='';guard.textContent='@media screen{{body,body *{{visibility:hidden!important}}}}';const check=()=>{{{sample}if({condition})document.head.append(guard);else guard.remove();}},reveal=()=>{{guard.remove();clearTimeout(timer);{close}removeEventListener('error',reveal);delete root._viewportReveal;}},timer=setTimeout(reveal,1000);root._viewportReveal=reveal;addEventListener('error',reveal);{install}check();document.currentScript.remove();}})();</script>"
-    );
-    Ok(guard)
+    // Never hide SSR/prerendered HTML with `visibility:hidden!important` while waiting for JS;
+    // keep first paint non-blocking and let deferred hydration reconcile viewport-specific arms.
+    let _ = (sample, condition, install, close);
+    Ok(String::new())
 }
 
 pub(super) fn viewport_comparison(
