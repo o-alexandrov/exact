@@ -190,8 +190,20 @@ impl Lowerer<'_> {
         };
         let (class_label, mut expanded) = if attrs.iter().any(|a| a.name == "class") {
             let unwritten = unwritten();
+            let folded: Option<Vec<Attr>> = attrs
+                .iter()
+                .any(|a| a.name == "class" && matches!(a.value, Expr::Ternary(..)))
+                .then(|| {
+                    let mut out = attrs.to_vec();
+                    for a in &mut out {
+                        if a.name == "class" && matches!(a.value, Expr::Ternary(..)) {
+                            a.value = crate::const_eval::fold_class_expr(self, &a.value, scope);
+                        }
+                    }
+                    out
+                });
             crate::class::rows_mapped(
-                attrs,
+                folded.as_deref().unwrap_or(attrs),
                 children,
                 &styles,
                 &unwritten,

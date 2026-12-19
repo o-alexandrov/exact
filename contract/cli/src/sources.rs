@@ -64,6 +64,7 @@ pub(crate) struct Sources {
     pub(crate) hostless: bool,
     /// The target of a session that runs as a platform without its host.
     pub(crate) tested: Option<String>,
+    pub(crate) target_platform: Option<String>,
     /// Watch plans share GUI lowering but have their own root and tools.
     pub(crate) watch_entry: bool,
     paths: Vec<PathBuf>,
@@ -816,6 +817,7 @@ impl<'a, 'b> Loader<'a, 'b> {
                 allow_web_options: false,
                 hostless,
                 tested,
+                target_platform: None,
                 watch_entry: false,
                 paths: vec![first],
                 origins: vec![Origin::App],
