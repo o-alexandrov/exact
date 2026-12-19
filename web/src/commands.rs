@@ -428,7 +428,12 @@ pub(crate) fn lower(
             if handler.is_some_and(|site| {
                 matches!(
                     site.event,
-                    EventKind::Wheel | EventKind::Cancel | EventKind::Beforeunload
+                    EventKind::Wheel
+                        | EventKind::Cancel
+                        | EventKind::Beforeunload
+                        | EventKind::Drop
+                        | EventKind::Dragenter
+                        | EventKind::Dragleave
                 )
             }) =>
         {
