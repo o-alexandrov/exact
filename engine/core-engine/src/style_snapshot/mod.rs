@@ -772,11 +772,20 @@ impl DevStyleSnapshot {
             .derives
             .iter()
             .position(|d| d.owner.is_none() && self.plan.str(d.name) == name)?;
+        self.derive_by_id(exact_plan::DerivesId(idx as u32))
+    }
+
+    /// Root derive value by table id (safe even when debug names are stripped).
+    pub fn derive_by_id(&self, id: exact_plan::DerivesId) -> Option<Value> {
+        let idx = id.0 as usize;
+        let row = self.plan.derives.get(idx)?;
+        if row.owner.is_some() {
+            return None;
+        }
         if let Some(Some(v)) = self.eval.cached_derives.borrow().get(idx) {
             return Some(v.clone());
         }
-        let body = self.plan.derives[idx].body;
-        self.eval.eval_in(&self.plan, body, &[]).ok()
+        self.eval.eval_in(&self.plan, row.body, &[]).ok()
     }
 
     /// Resource value by authored name.
