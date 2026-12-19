@@ -1109,9 +1109,9 @@ pub(crate) fn runtime(plan: &Plan) -> String {
         ("", "", "settle(true,v)", "", "", "")
     };
     let call = if owned {
-        "$sourceCall(fn,args)"
+        "(globalThis.__exactSourceCall?globalThis.__exactSourceCall(fnName,args,()=>$sourceCall(fn,args)):$sourceCall(fn,args))"
     } else {
-        "fn(...args)"
+        "(globalThis.__exactSourceCall?globalThis.__exactSourceCall(fnName,args,()=>fn(...args)):fn(...args))"
     };
     let immediate = landed.replace("cur.", "row.");
     // A local call can change native state. Release these jobs only after the
