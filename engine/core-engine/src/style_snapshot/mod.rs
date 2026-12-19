@@ -1264,3 +1264,97 @@ pub fn project_static_snapshot(
 ) -> Result<DevStyleSnapshot, String> {
     project_static_snapshot_at(plan, "/", None, slot_overrides)
 }
+
+/// Project a [`Plan`] at `url` with per-request resource answers from `source` (`exact_data_seam::DataSource`).
+/// Each resource whose gate evaluates true (or has no gate) is queried against `source` with its evaluated arguments;
+/// resources that return `Err` or `UnknownSource` keep their static/placeholder value so partial SSR still renders.
+pub fn project_request_snapshot_indexed<F>(
+    index: &Rc<PlanIndex>,
+    url: &str,
+    cached_routes: Option<Rc<Routes>>,
+    slot_overrides: &[(&str, Value)],
+    mut query: F,
+) -> Result<(DevStyleSnapshot, Vec<(String, Value)>), String>
+where
+    F: FnMut(&str, &[Value]) -> Result<Value, String>,
+{
+    let plan = &index.plan;
+    let routes = cached_routes
+        .map(Ok)
+        .or_else(|| plan.router.map(|_| Routes::new(plan).map(Rc::new)))
+        .transpose()?;
+    let mut eval = EvalState::new(index, routes, 0.0);
+    eval.load_static_resources(true);
+    if let (Some(router_slot), Some(r)) = (plan.router, eval.routes.as_deref()) {
+        let initial = r.launch(url).or_else(|_| r.launch("/"))?;
+        eval.slots[router_slot.0 as usize] = initial;
+    }
+    eval.init_slots(|i, _| Some(SlotsId(i as u32)) != plan.router);
+    for &(name, ref val) in slot_overrides {
+        for (i, s) in plan.slots.iter().enumerate() {
+            if s.owner.is_none() && plan.str(s.name) == name {
+                eval.slots[i] = val.clone();
+            }
+        }
+    }
+    // Settle per-request resources in up to 4 passes so dependent resources see earlier answers.
+    let mut settled_answers: Vec<(String, Value)> = Vec::new();
+    let mut resolved = vec![false; plan.resources.len()];
+    for _pass in 0..4 {
+        let mut progress = false;
+        for (i, row) in plan.resources.iter().enumerate() {
+            if resolved[i] {
+                continue;
+            }
+            let src_name = plan.str(row.source);
+            if exact_plan::host_owned_source(src_name) {
+                resolved[i] = true;
+                continue;
+            }
+            if row.gate.len > 0 {
+                let mut gated_on = true;
+                for g in row.gate.iter() {
+                    match eval.eval_in(plan, plan.arg(g).expr, &[]) {
+                        Ok(Value::Bool(true)) => {}
+                        _ => {
+                            gated_on = false;
+                            break;
+                        }
+                    }
+                }
+                if !gated_on {
+                    continue;
+                }
+            }
+            let mut args = Vec::new();
+            let mut ok_args = true;
+            for code in row.args.iter() {
+                match eval.eval_in(plan, plan.arg(code).expr, &[]) {
+                    Ok(v) => args.push(v),
+                    Err(_) => {
+                        ok_args = false;
+                        break;
+                    }
+                }
+            }
+            if !ok_args {
+                continue;
+            }
+            if let Ok(answer) = query(src_name, &args) {
+                eval.resources[i] = Some(answer.clone()).into();
+                eval.resource_is_placeholder[i] = false;
+                eval.pending_resources[i] = false;
+                eval.current_resources[i] = true;
+                eval.cached_derives.borrow_mut().fill(None);
+                settled_answers.push((plan.str(row.name).to_owned(), answer));
+                resolved[i] = true;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    let snapshot = build_snapshot(Arc::clone(plan), index, eval, &[], None)?;
+    Ok((snapshot, settled_answers))
+}
