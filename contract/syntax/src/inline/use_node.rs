@@ -804,6 +804,9 @@ fn prepare_use<'a>(
             instance,
         ));
     }
+    // A lifted timer runs only while its use is shown, as a lifted resource asks only then (owned::lift). A `change`
+    // task keeps its own gate: it fires on its key, which the caller drives, and its action may write what shows it.
+    let shown = super::owned::placement(ctx, *span).flatten();
     for t in &c.tasks {
         let act_name = match child_subst.get(&t.timer.1) {
             Some(Expr::Call(f, held, _)) if !held.is_empty() => {
@@ -833,7 +836,10 @@ fn prepare_use<'a>(
         };
         ctx.extra_tasks.push(crate::ast::Task {
             name: lifted(&t.name, n),
-            gate: t.gate.as_ref().map(|e| subst_expr(e, &mut child)),
+            gate: match (shown.clone().filter(|_| t.kind != crate::ast::TaskKind::Change), t.gate.as_ref().map(|e| subst_expr(e, &mut child))) {
+                (Some(s), Some(g)) => Some(Expr::Binary(crate::ast::BinOp::And, Box::new(s), Box::new(g), t.span)),
+                (s, g) => s.or(g),
+            },
             key: t.key.as_ref().map(|e| subst_expr(e, &mut child)),
             timer: (subst_expr(&t.timer.0, &mut child), act_name, t.timer.2),
             ..t.clone()
