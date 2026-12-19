@@ -213,7 +213,7 @@ pub(crate) fn document(
         return Ok(Launch::default());
     }
 
-    let helpers = draft.facts.expr_helpers.get().definitions(false, false)?;
+    let helpers = draft.facts.expr_helpers.get().definitions(Some(&draft), None, false, false)?;
     let eager = !plan.facts.development && mutation::large_view(plan);
     let boot = launch_template(
         include_str!("route-request-launch.js"),

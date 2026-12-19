@@ -67,6 +67,7 @@ pub(super) fn stores_live(
                 )
             }
             O::LoadSlot => (0, Some(if id == router { Live } else { Other })),
+            O::CallFn => (plan.functions.get(id as usize).map_or(0, |f| u64::from(f.arity)), Some(Other)),
             O::Number | O::Bool | O::Str | O::None | O::Unit | O::LoadDerive | O::LoadResource
             | O::LoadParam | O::LoadItem | O::LoadIndex | O::LoadBound | O::LoadLocal
             | O::PendingResource | O::FailedResource | O::CurrentResource

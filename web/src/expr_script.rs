@@ -19,14 +19,12 @@ pub(crate) fn script(
     census: &crate::census::Census,
 ) -> Checked<String> {
     let mut definitions = crate::head::helper(plan, census);
-    definitions.push_str(&super::helpers::texts_helper(plan));
-    definitions.push_str(&super::helpers::dyn_css_helper(plan));
     definitions.push_str(
         &plan
             .facts
             .expr_helpers
             .get()
-            .definitions(plan.facts.development, has_equality)?,
+            .definitions(Some(plan), Some(census), plan.facts.development, has_equality)?,
     );
     definitions.push_str(crate::routes::encoder(plan, encodes));
     script.insert_str(SCRIPT_START.len(), &definitions);

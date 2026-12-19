@@ -728,6 +728,7 @@ impl Graph {
                     locals.extend([list, if self.carried { self.clean } else { list }]);
                     continue;
                 }
+                CallFn => plan.functions.get(id).map_or(0, |f| usize::from(f.arity)),
             };
             let start = stack.len().checked_sub(arity).ok_or_else(shape)?;
             let value = if carries {

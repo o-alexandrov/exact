@@ -773,6 +773,35 @@ pub mod op {
         f.stack.push(value);
         Ok(())
     }
+    pub fn call_fn(f: &mut Frame<'_>, s: &Step) -> Result<(), Trap> {
+        let id = f.index(s, f.plan.functions.len())?;
+        let row = &f.plan.functions[id as usize];
+        let arity = usize::from(row.arity);
+        let base = f
+            .stack
+            .len()
+            .checked_sub(arity)
+            .ok_or(Trap::Malformed { pc: s.pc })?;
+        let args: Vec<Value> = f.stack.drain(base..).collect();
+        if f.depth >= 64 {
+            return Err(Trap::CallDepth { pc: s.pc });
+        }
+        f.fuel.calls += 1;
+        if f.fuel.calls > 65_536 {
+            return Err(Trap::CallLimit { pc: s.pc });
+        }
+        let steps = lower(&f.plan.code_at(row.body)).map_err(|_| Trap::Malformed { pc: s.pc })?;
+        let mut callee = Frame {
+            stack: Vec::with_capacity(16),
+            locals: args,
+            depth: f.depth + 1,
+            cut: f.cut,
+            ..Frame::new(&steps, f.plan, f.scope, f.fuel)
+        };
+        let value = execute(&mut callee)?;
+        f.stack.push(value);
+        Ok(())
+    }
     fn resource(f: &mut Frame<'_>, s: &Step, part: ResourcePart) -> Result<(), Trap> {
         let index = f.index(s, f.plan.resources.len())?;
         f.stack.push(f.scope.resource(index, part, s.pc)?);
@@ -947,7 +976,7 @@ handlers! {
     Lt => less, Le => at_most, Gt => greater, Ge => at_least, Not => not, JumpIfNone => if_none, Pop => pop, Unwrap => unwrap,
     Jump => jump, JumpIfFalse => conditional, LoadItem => item, LoadBound => bound, LoadIndex => index, LoadParam => param,
     BindLocal => bind, LoadLocal => local, DropLocal => drop_local, Map => map, Filter => filter,
-    Record => record, List => list, NativeProps => native_props, Some => some, None => none,
+    Record => record, List => list, NativeProps => native_props, Some => some, None => none, CallFn => call_fn,
 }
 
 /// Decode one validated wire instruction using the format's operand table.

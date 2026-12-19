@@ -155,6 +155,11 @@ impl Asm {
         self.op(Opcode::Call, &[Arg::Enum(f as u8)])
     }
 
+    /// Call a compiled-once Contract `fn` (`functions[id]`); its `arity` arguments are on the stack.
+    pub fn call_fn(&mut self, id: crate::FunctionsId) -> &mut Self {
+        self.op(Opcode::CallFn, &[Arg::Idx(id.0)])
+    }
+
     /// Pop into a slot.
     pub fn store_slot(&mut self, s: SlotsId) -> &mut Self {
         self.op(Opcode::StoreSlot, &[Arg::Idx(s.0)])

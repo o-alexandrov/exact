@@ -86,6 +86,7 @@ pub(crate) const fn opcode(op: Opcode) -> Disposition {
         O::Unwrap | O::Pop | O::BindLocal | O::DropLocal | O::Return => Lowered("the stack discipline it states"),
         O::LoadLocal => Lowered("the local, by its index from the first"),
         O::Call => Lowered("by the function's own disposition"),
+        O::CallFn => Lowered("_fn<id>(args...)"),
         O::Map => Lowered("{0}.map((x,i)=>body)"),
         O::Filter => Lowered("{0}.filter((x,i)=>body)"),
         O::PendingResource => Lowered("resources[i].pending"),
@@ -208,6 +209,9 @@ pub(crate) struct Scope {
     pub(crate) component_def_has_actions: bool,
     pub(crate) component_def_has_slot: bool,
     pub(crate) enclosing_kept: Option<String>,
+    pub(crate) fn_arity: usize,
+    fn_args: Option<Vec<Entry>>,
+    fn_depth: u8,
     frames: Vec<Frame>,
     // The innermost frames still exist where an owner's expression runs.
     shift: u32,
@@ -481,7 +485,14 @@ fn lower_checked(
     traps: &mut bool,
     mut navigation: Option<&mut Navigation<'_>>,
 ) -> Checked<Entry> {
-    let (mut stack, mut locals, mut choices) = (Vec::<Entry>::new(), Vec::<Entry>::new(), vec![]);
+    let mut locals: Vec<Entry> = if let Some(args) = &scope.fn_args {
+        args.clone()
+    } else {
+        (0..scope.fn_arity)
+            .map(|i| entry(format!("a{i}"), false))
+            .collect()
+    };
+    let (mut stack, mut choices) = (Vec::<Entry>::new(), vec![]);
     let mut statements = String::new();
     let mut callback_reads = std::collections::BTreeSet::new();
     let mut projected_record = false;
@@ -1084,6 +1095,7 @@ fn lower_checked(
                     frame.and_then(|f| f.1.clone()).ok_or_else(unlowered)?,
                     true,
                 )),
+
                 Opcode::LoadParam => Some(Entry {
                     carried: navigation.as_ref().is_some_and(|nav| nav.carried == id),
                     id_text: prove_id_text
@@ -1250,6 +1262,23 @@ fn lower_checked(
                     } else {
                         printed
                     })
+                }
+                Opcode::CallFn => {
+                    let row = plan.functions.get(id as usize).ok_or("function index")?;
+                    let arity = usize::from(row.arity);
+                    let base = stack.len().checked_sub(arity).ok_or("call_fn arguments")?;
+                    let arg_entries: Vec<Entry> = stack.drain(base..).collect();
+                    if navigation.is_none() && scope.fn_depth < 16 && (scope.numeric_style.is_some() || scope.alternatives || scope.string_choices) {
+                        let mut inner = scope.clone();
+                        inner.fn_args = Some(arg_entries);
+                        inner.fn_arity = 0;
+                        inner.fn_depth = scope.fn_depth + 1;
+                        Some(lower_checked(plan, row.body, &inner, errors.as_deref_mut(), traps, navigation.as_deref_mut())?)
+                    } else {
+                        let args: Vec<String> = arg_entries.into_iter().map(|a| a.js).collect();
+                        Helper::Functions.require(plan);
+                        Some(entry(format!("_fn{id}({})", args.join(",")), false))
+                    }
                 }
                 Opcode::Call if id == Stdlib::RangeFrame as u32 => {
                     let end = pop(&mut stack)?.js;

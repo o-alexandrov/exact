@@ -672,7 +672,7 @@ pub(crate) fn split_tx(
                 .facts
                 .expr_helpers
                 .get()
-                .definitions(false, false)?;
+                .definitions(Some(&selected_plan), Some(&local), false, false)?;
             let derives = selected_plan
                 .facts
                 .derive_functions

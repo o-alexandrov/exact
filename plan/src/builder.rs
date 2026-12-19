@@ -1501,6 +1501,19 @@ impl PlanBuilder {
         ComponentUseFramesId(self.plan.component_use_frames.len() as u32 - 1)
     }
 
+    /// Declare a compiled-once pure Contract `fn` entry invoked via `Opcode::CallFn`.
+    pub fn function(&mut self, name: &str, arity: u16, body: Code) -> FunctionsId {
+        let name = self.str(name);
+        let id = FunctionsId(self.plan.functions.len() as u32);
+        self.plan.functions.push(FunctionsRow { name, arity, body });
+        id
+    }
+
+    /// Replace a compiled-once `fn` body after declaration.
+    pub fn set_function_body(&mut self, id: FunctionsId, body: Code) {
+        self.plan.functions[id.0 as usize].body = body;
+    }
+
     /// One slot yield site inside a compiled component body (`LLP 1243.002` D1).
     pub fn component_slot(&mut self, row: ComponentSlotsRow) -> ComponentSlotsId {
         self.plan.component_slots.push(row);

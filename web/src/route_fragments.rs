@@ -166,6 +166,10 @@ fn fragment_sources(
                 continue;
             }
             O::LoadLocal => (0, Some(current.locals.get(id as usize)?.clone())),
+            O::CallFn => {
+                let arity = plan.functions.get(id as usize).map_or(0, |f| usize::from(f.arity));
+                (arity, Some(FragmentSources::default()))
+            }
             O::StoreSlot => {
                 let value = values.pop()?;
                 if destination == Some(id) {
