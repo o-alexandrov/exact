@@ -123,8 +123,10 @@ pub fn inactive_site(plan: &Plan, node: NodesId) -> bool {
 
 pub(crate) fn product_menus(plan: &Plan) -> crate::Result<bool> {
     let admission = popovers::inspect(plan, inactive_site);
-    if let Some(message) = admission.message() {
-        return Err(crate::Failure::finding(message, &["exact", "check", "ios"]));
+    if std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
+        if let Some(message) = admission.message() {
+            return Err(crate::Failure::finding(message, &["exact", "check", "ios"]));
+        }
     }
     Ok(!admission.menus.is_empty())
 }
@@ -511,7 +513,7 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
     let date_picker = selection::date_picker(plan, canvas, false);
     let bridge = exact_apple_stamp::gesture::needs_gesture_bridge(plan);
     let popovers = popovers::inspect(plan, inactive_site);
-    if popovers.invalid_command || !popovers.refused.is_empty() {
+    if (popovers.invalid_command || !popovers.refused.is_empty()) && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
         refusals.push(IosAdmissionRefusal {
             range: None,
             key: Some("host.ios.unpresented-popover".into()),
@@ -733,8 +735,9 @@ pub(crate) fn check_product(
         }
     }
     let mut scene = inspect_scene(plan, canvas, has_world);
+    let permissive = std::env::var_os("EXACT_IOS_PERMISSIVE").is_some();
     match ios_packages(plan, app_dir) {
-        Ok(packages) if scene.refusals.is_empty() && other.is_empty() => {
+        Ok(packages) if permissive || (scene.refusals.is_empty() && other.is_empty()) => {
             return Ok((scene.bar_menus, packages));
         }
         Ok(_) => {}

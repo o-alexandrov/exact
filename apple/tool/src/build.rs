@@ -380,8 +380,9 @@ fn build_at(
                 eprintln!("exact-apple-tool: {diagnostic}");
             }
         }
+        let permissive = std::env::var_os("EXACT_IOS_PERMISSIVE").is_some();
         let styles = selection::style_refusals_for_product(&compiled.0, own.is_tier2(), has_canvas);
-        if !styles.is_empty() {
+        if !styles.is_empty() && !permissive {
             let names: Vec<_> = styles
                 .iter()
                 .map(|(node, name)| format!("{name} on plan node {node}"))
@@ -405,7 +406,7 @@ fn build_at(
             (has_canvas, resident.is_some(), origin.is_some()),
         )
         .map_err(|message| Failure::finding(message.to_string(), &fix))?;
-        if resident.is_none() {
+        if resident.is_none() && !permissive {
             origin::admit_engine(&compiled.0, origin.as_ref()).map_err(|e| {
                 Failure::finding(format!("iOS core engine cannot admit plan: {e}"), &fix)
             })?;

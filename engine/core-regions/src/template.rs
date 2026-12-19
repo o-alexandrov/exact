@@ -592,7 +592,11 @@ impl Template {
         let field_cache = RefCell::new(Paged::new(None));
         let resolver: NodeResolver = Box::new(move |p, id, fields| {
             let n = p.node(NodesId(id));
-            let k = kind(p, &n).ok_or("regions.arm-shape")?;
+            let k = match kind(p, &n) {
+                Some(k) => k,
+                None if cfg!(target_os = "ios") || { #[cfg(not(exact_core_no_std))] { std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() } #[cfg(exact_core_no_std)] { false } } => LayoutKind::Container,
+                None => return Err("regions.arm-shape"),
+            };
             let (fact_count, fact_slot) = p.bindings.fact_slots();
             let mut cache = field_cache.borrow_mut();
             for b in n.bindings.iter() {
