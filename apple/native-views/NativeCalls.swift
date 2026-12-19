@@ -127,12 +127,16 @@ func completeModuleCommands(_ view: SessionView, _ accepted: Bool) {
   }
 }
 
+private func isLocalDevHost(_ host: String) -> Bool {
+  host == "127.0.0.1" || host == "localhost" || host.hasSuffix(".local")
+    || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("172.")
+}
+
 private final class LocalDevTrustDelegate: NSObject, URLSessionDelegate {
   func urlSession(
     _ session: URLSession, didReceive challenge: URLAuthenticationChallenge
   ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
-    if challenge.protectionSpace.host == "127.0.0.1"
-      || challenge.protectionSpace.host == "localhost",
+    if isLocalDevHost(challenge.protectionSpace.host),
       let trust = challenge.protectionSpace.serverTrust
     {
       return (.useCredential, URLCredential(trust: trust))
@@ -148,6 +152,28 @@ private let localDevSession: URLSession = {
   return URLSession(configuration: cfg, delegate: LocalDevTrustDelegate(), delegateQueue: nil)
 }()
 
+private func configuredLocalApiHostAndPort() -> (String, Int)? {
+  if let configured = Bundle.main.object(forInfoDictionaryKey: "ExactLocalApiHost") as? String,
+    !configured.isEmpty
+  {
+    let parts = configured.split(separator: ":", maxSplits: 1)
+    let port = parts.count > 1 ? (Int(parts[1]) ?? 1111) : 1111
+    return (String(parts[0]), port)
+  }
+  return nil
+}
+
+private func localApiHostAndPort() -> (String, Int) {
+  if let configured = configuredLocalApiHostAndPort() {
+    return configured
+  }
+  #if targetEnvironment(simulator)
+    return ("127.0.0.1", 1111)
+  #else
+    return ("o-max.local", 1111)
+  #endif
+}
+
 private func performNativeHttpFetch(_ arguments: Data) async -> Data? {
   guard let obj = (try? JSONSerialization.jsonObject(with: arguments)) as? [String: Any],
     let urlStr = obj["url"] as? String,
@@ -155,18 +181,33 @@ private func performNativeHttpFetch(_ arguments: Data) async -> Data? {
   else { return nil }
   var effectiveUrl = url
   var session = URLSession.shared
-  if (url.path == "/v1/session/login-as" || url.path == "/v1/session")
-    && url.host != "127.0.0.1" && url.host != "localhost"
-  {
+  let host = url.host ?? ""
+  let isLoopbackOnDevice: Bool = {
+    #if targetEnvironment(simulator)
+      return false
+    #else
+      return host == "localhost" || host == "127.0.0.1"
+    #endif
+  }()
+  let isSearchHost = host.hasPrefix("search.")
+  let shouldRouteToLocalApi =
+    isLoopbackOnDevice
+    || (!isSearchHost && url.path.hasPrefix("/v1/")
+      && (configuredLocalApiHostAndPort() != nil
+        || url.path == "/v1/session/login-as" || url.path == "/v1/session"))
+  if shouldRouteToLocalApi {
     if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+      let (localHost, localPort) = localApiHostAndPort()
       comps.scheme = "https"
-      comps.host = "127.0.0.1"
-      comps.port = 1111
+      comps.host = localHost
+      comps.port = localPort
       if let local = comps.url {
         effectiveUrl = local
         session = localDevSession
       }
     }
+  } else if isLocalDevHost(host) {
+    session = localDevSession
   }
   var req = URLRequest(url: effectiveUrl)
   req.httpMethod = (obj["method"] as? String) ?? "GET"
