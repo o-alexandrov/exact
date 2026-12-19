@@ -113,8 +113,20 @@ impl Lowerer<'_> {
                         .map(|e| (exact_kernel_style::StyleId::TextColor, e)),
                 )
                 .collect();
+            let folded: Option<Vec<Attr>> = attrs
+                .iter()
+                .any(|a| a.name == "class" && matches!(a.value, Expr::Ternary(..)))
+                .then(|| {
+                    let mut out = attrs.to_vec();
+                    for a in &mut out {
+                        if a.name == "class" && matches!(a.value, Expr::Ternary(..)) {
+                            a.value = crate::const_eval::fold_class_expr(self, &a.value, scope);
+                        }
+                    }
+                    out
+                });
             crate::class::rows_mapped(
-                attrs,
+                folded.as_deref().unwrap_or(attrs),
                 &styles,
                 &unwritten,
                 cover.then_some((&*self, tag.as_str())),

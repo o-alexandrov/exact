@@ -29,6 +29,8 @@ pub(crate) struct LoweredKey {
     pub(crate) profile: contract_lower::Profile,
     pub(crate) tier: contract_lower::ComponentTier,
     pub(crate) declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
+    // contract-const-eval folds platform constants for this target.
+    pub(crate) target_platform: Option<String>,
 }
 
 /// Compare the program by reference so a hit never clones the syntax tree.
