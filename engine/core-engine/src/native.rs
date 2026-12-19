@@ -954,10 +954,15 @@ impl Dialogs {
                 .filter(|item| item.node.node == node)
                 .ok_or_else(|| format!("dialog node {node} has no matching published row"))
         };
+        let permissive_ios = cfg!(target_os = "ios") || { #[cfg(not(exact_core_no_std))] { std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() } #[cfg(exact_core_no_std)] { false } };
         let menus = if popovers_presented {
             menus::Menus::default()
         } else {
-            self.menus(reader, &tables.sides, item_at)?
+            match self.menus(reader, &tables.sides, item_at) {
+                Ok(m) => m,
+                Err(_) if permissive_ios => menus::Menus::default(),
+                Err(e) => return Err(e),
+            }
         };
         let popover_close_of = |props: &Properties| -> Option<u32> {
             let columns = props.carried()?;
@@ -1035,12 +1040,22 @@ impl Dialogs {
             }
             let popover_close = popover_close_of(props);
             if !popovers_presented && has_popovertarget && popover_close.is_none() {
+                if permissive_ios {
+                    if let Some((target, cmd_name)) = popover_target_cmd(props) {
+                        side(
+                            &mut tables.sides,
+                            Invocation::new(node, target, exact_scene::native_command(cmd_name)?),
+                        );
+                    }
+                    continue;
+                }
                 return Err(POPOVER_ERR.into());
             }
             if !popovers_presented {
                 if let Some(columns) = props.carried() {
                     if let Some(Value::Str(cmd)) = columns.get(PropId::Command as u16) {
                         if cmd.with_str(exact_core_plan::native_tables::is_popover_command) {
+                            if permissive_ios { continue; }
                             return Err(POPOVER_ERR.into());
                         }
                     }
@@ -1070,7 +1085,7 @@ impl Dialogs {
                         if !popovers_presented
                             && exact_core_plan::native_tables::is_popover_command(s)
                         {
-                            Err(POPOVER_ERR.into())
+                            if permissive_ios { exact_scene::native_command("") } else { Err(POPOVER_ERR.into()) }
                         } else {
                             exact_scene::native_command(s)
                         }

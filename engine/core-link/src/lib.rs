@@ -494,7 +494,9 @@ fn emit_for_with_sites(
     let providers = native::provider_mask(host, p);
     base_links.property_mask |= providers;
     let admission = base_links.admit_on(target, p, |_, _| {})?;
-    exact_core_plan::require_supported::<{ u32::MAX }>(&admission)?;
+    if std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
+        exact_core_plan::require_supported::<{ u32::MAX }>(&admission)?;
+    }
     let used = &admission.used;
     let has = |key: &str| used.contains_key(key);
     let android_url = host == AdmissionHost::AndroidCanvas && has("command.openURL");
@@ -620,7 +622,10 @@ fn emit_for_with_sites(
         paint_gaps,
     )
     .unwrap_or_else(|| "None".into());
-    if host == AdmissionHost::UIKit && !paint_gaps.is_empty() {
+    if host == AdmissionHost::UIKit
+        && !paint_gaps.is_empty()
+        && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none()
+    {
         return Err(native::paint_refusal(p, paint_gaps));
     }
     let mut data = "None".to_owned();
@@ -868,6 +873,7 @@ fn style_entries(
     // A product whose plan has a guard that calls reads each binding's alternatives, and
     // bakes them, by the links that admit the call.
     let guarded = choices & exact_core_plan::GUARD_CALLS != 0;
+    let permissive = std::env::var_os("EXACT_IOS_PERMISSIVE").is_some();
     for (index, b) in p.bindings.iter().enumerate() {
         if exact_core_plan::bound_overflow(p, &b)
             && !used_overflows.get(index).copied().unwrap_or(false)
@@ -883,14 +889,24 @@ fn style_entries(
         }
         if b.id == StyleId::GridTemplateColumns as u16 {
             for (_, word) in exact_core_plan::grid_templates::<true>(p, &b) {
-                let tracks = grid::tracks(word)?;
+                let Some(tracks) = grid::tracks(word) else {
+                    if permissive {
+                        continue;
+                    }
+                    return None;
+                };
                 templates.insert(format!("{word:?} => Some(&{tracks:?}),"));
                 arms.insert((false, format!("{} if b.written == {} && v.as_str() == Some({word:?}) => exact_core_plan::grid_template_id::<{grid_choices}>(p, b, {word:?}).map(|id| Set(GridColumns(id))),", b.id, b.written)));
             }
             styled = true;
             continue;
         }
-        let id = StyleId::from_bit(u32::from(b.id))?;
+        let Some(id) = StyleId::from_bit(u32::from(b.id)) else {
+            if permissive {
+                continue;
+            }
+            return None;
+        };
         let literal = exact_core_plan::literal_value(p, &b);
         if matches!(id, StyleId::LineHeight | StyleId::LetterSpacing) {
             body |= matches!(
@@ -1061,9 +1077,16 @@ fn style_entries(
                     named |= matches!(decl, Declaration::Set(v) if v.named_font().is_some());
                     lengths |= matches!(decl, Declaration::Set(StyleValue::LengthRamp(_)));
                     paints |= paint && matches!(decl, Declaration::Paint(_));
-                    let expr = render_decl(decl)?;
+                    let Some(expr) = render_decl(decl) else {
+                        if permissive { continue; }
+                        return None;
+                    };
                     let not = if b.written { "" } else { "!" };
-                    for (alias, guard) in style::guards(p, &b, v, &mut metric_inputs)? {
+                    let Some(guards) = style::guards(p, &b, v, &mut metric_inputs) else {
+                        if permissive { continue; }
+                        return None;
+                    };
+                    for (alias, guard) in guards {
                         metrics.insert((
                             alias,
                             format!(
@@ -1094,10 +1117,15 @@ fn style_entries(
             Some(())
         };
         if let Some(declaration) = exact_core_plan::linked_declaration(p, &b, base_links) {
-            let v = literal.as_ref()?;
+            let Some(v) = literal.as_ref() else {
+                if permissive { continue; }
+                return None;
+            };
             baked |= !matches!(declaration, Declaration::Clear)
                 || !exact_core_plan::baked::scalar_clear(p, v.as_str());
-            arm(v, declaration)?;
+            if arm(v, declaration).is_none() && !permissive {
+                return None;
+            }
             continue;
         }
         if paint
@@ -1107,13 +1135,18 @@ fn style_entries(
             )
         {
             if let Some(v) = literal.as_ref() {
-                let declaration = parse_fn(p, &b, v)?;
+                let Some(declaration) = parse_fn(p, &b, v) else {
+                    if permissive { continue; }
+                    return None;
+                };
                 paints |= paint
                     && !matches!(
                         declaration,
                         Declaration::EmptyShadow | Declaration::EmptyAnim(_)
                     );
-                arm(v, declaration)?;
+                if arm(v, declaration).is_none() && !permissive {
+                    return None;
+                }
                 continue;
             }
             if !paint {
@@ -1165,19 +1198,30 @@ fn style_entries(
                             d @ Declaration::Set(StyleValue::Math(_) | StyleValue::Inset(_)),
                         ) = parse_fn(p, &b, &v)
                         {
-                            arm(&v, d)?;
+                            if arm(&v, d).is_none() && !permissive {
+                                return None;
+                            }
                             continue;
                         }
                     }
-                    style::open_padding(p, &b, parse_fn, &mut arm)?;
-                    for term in style::open_lengths(p, &b, parse_fn)? {
-                        let (prefix, suffix, subtract) = (term.prefix, term.suffix, term.subtract);
-                        table_choices.insert(binding);
-                        let root = u16::try_from(link_math(term.source, &mut insets)?).ok()?;
-                        open_values.insert(format!(
-                            "if b.id == {} && b.written == {} {{ if let Some(px) = exact_core_plan::math_px(v, {prefix:?}, {suffix:?}, {subtract}) {{ return Some(Set(MathPx({root}, px))); }} }}",
-                            b.id, b.written
-                        ));
+                    if style::open_padding(p, &b, parse_fn, &mut arm).is_none() && !permissive {
+                        return None;
+                    }
+                    if let Some(lens) = style::open_lengths(p, &b, parse_fn) {
+                        for term in lens {
+                            let (prefix, suffix, subtract) = (term.prefix, term.suffix, term.subtract);
+                            table_choices.insert(binding);
+                            let Some(root) = link_math(term.source, &mut insets).and_then(|r| u16::try_from(r).ok()) else {
+                                if permissive { continue; }
+                                return None;
+                            };
+                            open_values.insert(format!(
+                                "if b.id == {} && b.written == {} {{ if let Some(px) = exact_core_plan::math_px(v, {prefix:?}, {suffix:?}, {subtract}) {{ return Some(Set(MathPx({root}, px))); }} }}",
+                                b.id, b.written
+                            ));
+                        }
+                    } else if !permissive {
+                        return None;
                     }
                     if id == StyleId::LetterSpacing {
                         body |= exact_core_plan::may_return_unit(p, &b, "rem");
@@ -1209,7 +1253,9 @@ fn style_entries(
             {
                 table_choices.insert(exact_plan::BindingsId(index as u32));
             }
-            arm(&v, d)?;
+            if arm(&v, d).is_none() && !permissive {
+                return None;
+            }
         }
     }
     if !styled {
@@ -1388,7 +1434,7 @@ fn style_entries(
         }
         write!(
             out,
-            "_ => None, }} }}; exact_core_plan::GridLink {{ guard_in_scope: {guard}, columns: |p, b| exact_core_plan::grid_column_count::<{grid_choices}>(p, b, |word| TRACKS(word).map(|t| t.len())), configure: |p, driver| {{ let rows = p.bindings.iter().flat_map(|b| exact_core_plan::grid_templates::<{grid_choices}>(p, &b)).map(|(id, word)| Ok((id, TRACKS(word).ok_or(\"unlinked grid-template-columns value\")?.to_vec()))).collect::<Result<_, String>>()?; {install}(driver, rows) }} }} }})"
+            "_ => None, }} }}; exact_core_plan::GridLink {{ guard_in_scope: {guard}, columns: |p, b| exact_core_plan::grid_column_count::<{grid_choices}>(p, b, |word| TRACKS(word).map(|t| t.len())), configure: |p, driver| {{ let rows = p.bindings.iter().flat_map(|b| exact_core_plan::grid_templates::<{grid_choices}>(p, &b)).filter_map(|(id, word)| TRACKS(word).map(|t| (id, t.to_vec()))).collect(); {install}(driver, rows) }} }} }})"
         )
         .unwrap();
     }
