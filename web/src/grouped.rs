@@ -359,28 +359,29 @@ pub(crate) fn document_sheet(
     runner: &exact_core_engine::DevStyleSnapshot,
     changes_route: bool,
 ) -> String {
-    let mut document = Plan::new(plan);
+    let mut document = plan.selection();
     let mut arms = if plan.router.is_some() && !changes_route {
         crate::regions::selection(plan, runner)
     } else {
         BTreeMap::new()
     };
+    crate::expr::constant_guards(&document, &mut arms, true);
+    let mut failures = vec![None; plan.regions.len()];
     for (id, region) in plan.regions.iter().enumerate() {
-        if !matches!(region.kind, RegionKind::When | RegionKind::Match)
-            || arms.contains_key(&(id as u32))
-        {
+        if region.kind != RegionKind::Match || arms.contains_key(&(id as u32)) {
             continue;
         }
-        let scope = crate::projection::props::site_scope(&document, region.parent, region.arm);
-        let selected = match (
-            region.kind,
-            crate::expr::constant(&document, region.subject, &scope),
-        ) {
-            (RegionKind::When, Some(Value::Bool(on))) => usize::from(!on),
-            (RegionKind::Match, Some(Value::Option(value))) => usize::from(value.is_none()),
-            _ => continue,
+        let scope = crate::projection::props::site_scope_cached(
+            &document,
+            region.parent,
+            region.arm,
+            &mut failures,
+        );
+        let Some(Value::Option(value)) = crate::expr::constant(&document, region.subject, &scope)
+        else {
+            continue;
         };
-        arms.insert(id as u32, selected);
+        arms.insert(id as u32, usize::from(value.is_none()));
     }
     document.facts.route_arms = (!arms.is_empty()).then_some(arms);
     stylesheet(&document)

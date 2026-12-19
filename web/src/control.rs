@@ -42,16 +42,17 @@ pub(crate) fn textarea_markup(html: &mut String, value: Option<&str>) {
 }
 
 pub(crate) fn retain_focus(plan: &Plan) -> bool {
+    let mut selection = plan.unselected();
+    selection
+        .facts
+        .route_arms
+        .clone_from(&plan.facts.route_arms);
+    let mut failures = vec![None; selection.regions.len()];
     plan.nodes.iter().enumerate().any(|(site, node)| {
         let Some(binding) = props::binding(plan, site, PropId::RetainFocus) else {
             return false;
         };
-        let mut selection = Plan::new(plan);
-        selection
-            .facts
-            .route_arms
-            .clone_from(&plan.facts.route_arms);
-        let scope = props::site_scope(&selection, node.parent, node.arm);
+        let scope = props::site_scope_cached(&selection, node.parent, node.arm, &mut failures);
         crate::focus::reachable(&selection, site)
             && crate::expr::constant(&selection, binding.expr, &scope)
                 != Some(exact_plan::Value::Bool(false))

@@ -441,8 +441,11 @@ pub(crate) fn constant_derives(
     }
     let mut serialized: BTreeMap<u32, String> = BTreeMap::new();
     for &id in &pure {
-        let name = plan.str(plan.derives[id as usize].name);
-        if let Some(val) = runner.derive(name).as_ref().and_then(js_value) {
+        if let Some(val) = runner
+            .derive_by_id(exact_plan::DerivesId(id))
+            .as_ref()
+            .and_then(js_value)
+        {
             serialized.insert(id, val);
         }
     }

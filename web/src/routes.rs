@@ -558,9 +558,9 @@ pub(crate) fn encoder(plan: &Plan, encodes: bool) -> &'static str {
 /// Whether a document's URL can differ from the one the build settled: a pattern with a parameter,
 /// the not-found page, a declared query or a location read. Any other stateless document ships no script.
 pub(crate) fn varies(plan: &Plan, sample: &str) -> bool {
-    stateful(plan)
-        || sample.contains("__exact_")
+    sample.contains("__exact_")
         || !plan.query_params.is_empty()
+        || stateful(plan)
         || crate::url_inputs::needed(plan)
 }
 pub(crate) fn stateful(plan: &Plan) -> bool {

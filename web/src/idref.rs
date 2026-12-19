@@ -148,38 +148,58 @@ fn keyed_template(plan: &Plan, site: usize, id: PropId) -> Option<(String, Strin
     }
     None
 }
-fn possible_id(plan: &crate::plan::Plan, site: usize, name: &str) -> bool {
-    if literal(plan, site, PropId::Id).as_deref() == Some(name) {
-        return true;
-    }
+enum OpenId {
+    Keyed(String, String),
+    Finite(std::collections::BTreeSet<String>),
+    Unresolved,
+}
+
+fn open_id(plan: &Plan, site: usize, scope: &Scope) -> OpenId {
     if let Some((prefix, suffix)) = keyed_template(plan, site, PropId::Id) {
-        return name
-            .strip_prefix(&prefix)
-            .and_then(|s| s.strip_suffix(&suffix))
-            .is_some();
+        return OpenId::Keyed(prefix, suffix);
     }
     let Some(binding) = binding(plan, site, PropId::Id) else {
-        return false;
+        return OpenId::Unresolved;
     };
-    let mut found = false;
-    crate::expr::finite(plan, binding.expr, &id_scope(plan, site), &mut |v| {
-        found |= v.text() == name;
+    let mut values = std::collections::BTreeSet::new();
+    let mut scope = scope.clone();
+    scope.budget.get_or_insert_default();
+    if crate::expr::finite(plan, binding.expr, &scope, &mut |v| {
+        values.insert(v.text().to_owned());
         Ok(crate::resource::quote(v.text()))
     })
     .is_ok()
-        && found
+    {
+        OpenId::Finite(values)
+    } else {
+        OpenId::Unresolved
+    }
 }
+
 fn existing_target(
     plan: &crate::plan::Plan,
     from: Option<usize>,
     name: &str,
 ) -> Result<usize, String> {
-    let ids = declarations(plan);
-    let mut candidates = ids.constants.get(name).cloned().unwrap_or_default();
-    candidates.extend(&ids.dynamic);
+    let decls = declarations(plan);
+    let mut candidates: Vec<usize> = decls
+        .constants
+        .get(name)
+        .map_or_else(Vec::new, |sites| sites.clone());
+    if let Some(sites) = decls.finite_values.get(name) {
+        candidates.extend(sites.iter().copied());
+    }
+    for (site, prefix, suffix) in &decls.keyed {
+        if name
+            .strip_prefix(prefix)
+            .and_then(|s| s.strip_suffix(suffix))
+            .is_some()
+        {
+            candidates.push(*site);
+        }
+    }
     candidates.sort_unstable();
     candidates.dedup();
-    candidates.retain(|&i| possible_id(plan, i, name));
     let context = from.map(|i| arms(plan, i)).unwrap_or_default();
     let visible: Vec<_> = candidates
         .iter()
@@ -187,7 +207,7 @@ fn existing_target(
         .filter(|&i| {
             let target = arms(plan, i);
             (target.is_empty()
-                || keyed_template(plan, i, PropId::Id).is_some()
+                || decls.keyed.iter().any(|(site, _, _)| *site == i)
                 || (from.is_some() && context.starts_with(&target)))
                 && from.is_none_or(|source| {
                     route_owner(plan, i).is_none()
@@ -199,6 +219,7 @@ fn existing_target(
         [only] => Ok(*only),
         [] if candidates.iter().any(|&site| conditional(plan, site)) => Err(conditional_target(name)),
         [] => Err(format!("id reference {name:?} from site {from:?} matches target sites {candidates:?}; give exactly one target in the same row or one unconditional target")),
+        matches if pairwise_exclusive(plan, matches) => Ok(matches[0]),
         matches => Err(duplicate(plan, name, matches)),
     }
 }
@@ -240,12 +261,16 @@ pub(crate) struct Declarations {
     dynamic: Vec<usize>,
     constants: BTreeMap<String, Vec<usize>>,
     open: Vec<(usize, IdText)>,
+    keyed: Vec<(usize, String, String)>,
+    finite_values: BTreeMap<String, Vec<usize>>,
 }
 
 fn declarations<'a>(plan: &'a Plan) -> &'a Declarations {
-    plan.facts.id_declarations.get_or_init(|| {
+    plan.facts.id_declarations.get_or_init(|| std::rc::Rc::new({
         let proof = plan.unselected();
+        proof.facts.derive_cache.set(true);
         let mut declarations = Declarations::default();
+        let mut failures = vec![None; proof.regions.len()];
         for site in 0..plan.nodes.len() {
             let Some(id) = binding(plan, site, PropId::Id) else {
                 continue;
@@ -256,21 +281,40 @@ fn declarations<'a>(plan: &'a Plan) -> &'a Declarations {
             {
                 declarations.dynamic.push(site);
             }
-            match crate::expr::id_text(&proof, id.expr, &id_scope(&proof, site)) {
+            let scope = {
+                let n = proof.node(NodesId(site as u32));
+                site_scope_cached(&proof, n.parent, n.arm, &mut failures)
+            };
+            match crate::expr::id_text(&proof, id.expr, &scope) {
                 Some(IdText::Constant(text)) => {
                     declarations.constants.entry(text).or_default().push(site);
                 }
-                proof => declarations.open.push((
-                    site,
-                    proof.unwrap_or(IdText::Edges {
+                id_text => {
+                    let text = id_text.unwrap_or(IdText::Edges {
                         prefix: String::new(),
                         suffix: String::new(),
-                    }),
-                )),
+                    });
+                    declarations.open.push((site, text));
+                    match open_id(&proof, site, &scope) {
+                        OpenId::Keyed(prefix, suffix) => {
+                            declarations.keyed.push((site, prefix, suffix));
+                        }
+                        OpenId::Finite(values) => {
+                            for value in values {
+                                declarations
+                                    .finite_values
+                                    .entry(value)
+                                    .or_default()
+                                    .push(site);
+                            }
+                        }
+                        OpenId::Unresolved => {}
+                    }
+                }
             }
         }
         declarations
-    })
+    }))
 }
 
 // Two unconditional walks of the router's tabs have the same unique names.

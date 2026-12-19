@@ -148,6 +148,7 @@ pub(crate) fn id_text(plan: &Plan, code: Code, scope: &Scope) -> Option<super::I
     scope.prove_id_text = true;
     scope.string_choices = false;
     scope.finite_items = false;
+    scope.budget.get_or_insert_default();
     lower_checked(plan, code, &scope, None, &mut false, None)
         .ok()?
         .id_text()
@@ -156,18 +157,54 @@ pub(crate) fn id_text(plan: &Plan, code: Code, scope: &Scope) -> Option<super::I
 /// Classify each enclosing match once. The cache lives only until the caller
 /// selects route arms, so a script emitter never skips effects of lowering.
 pub(crate) fn constant_guards(plan: &Plan, arms: &mut BTreeMap<u32, usize>, preserve: bool) {
-    let mut failures = vec![None; plan.regions.len()];
-    for (id, region) in plan.regions.iter().enumerate() {
-        if region.kind != exact_plan::RegionKind::When
-            || (preserve && arms.contains_key(&(id as u32)))
-        {
-            continue;
+    let computed = plan.facts.constant_guards.get_or_init(|| {
+        let mut out = BTreeMap::new();
+        let mut failures = vec![None; plan.regions.len()];
+        for (id, region) in plan.regions.iter().enumerate() {
+            if region.kind != exact_plan::RegionKind::When {
+                continue;
+            }
+            let scope = crate::projection::enclosing_region_arm(plan, &region)
+                .map(|a| Scope::with_arm_cache(plan, a, &mut failures))
+                .unwrap_or_default();
+            if let Some(Value::Bool(yes)) = constant(plan, region.subject, &scope) {
+                out.insert(id as u32, usize::from(!yes));
+            }
         }
-        let scope = crate::projection::enclosing_region_arm(plan, &region)
-            .map(|a| Scope::with_arm_cache(plan, a, &mut failures))
-            .unwrap_or_default();
-        if let Some(Value::Bool(yes)) = constant(plan, region.subject, &scope) {
-            arms.insert(id as u32, usize::from(!yes));
+        out
+    });
+    for (&id, &arm) in computed {
+        if !preserve || !arms.contains_key(&id) {
+            arms.insert(id, arm);
+        }
+    }
+}
+
+/// Whether `code` evaluates directly to a resource or mutation failure record
+/// (possibly through a chain of simple derives), without lowering arbitrary JS.
+fn is_failure_subject(plan: &Plan, mut code: Code) -> bool {
+    let mut seen = BTreeSet::new();
+    loop {
+        let mut ops = exact_plan::bytecode::instructions(plan.code(code));
+        let Some(Ok(first)) = ops.next() else {
+            return false;
+        };
+        if ops.next().is_some() {
+            return false;
+        }
+        match first.op {
+            Opcode::FailureResource | Opcode::FailureMutation => return true,
+            Opcode::LoadDerive => {
+                let id = first.args[0] as usize;
+                if !seen.insert(id) {
+                    return false;
+                }
+                let Some(d) = plan.derives.get(id) else {
+                    return false;
+                };
+                code = d.body;
+            }
+            _ => return false,
         }
     }
 }
@@ -242,9 +279,11 @@ impl Scope {
                 }
                 exact_plan::RegionKind::Match if region.arms.iter().next() == Some(arm) => {
                     let v = self.next(self.uses_route_frames(plan));
+                    // The bytecode check answers the common direct read without lowering the subject.
                     let classify = || {
-                        super::lower(plan, region.subject, &self)
-                            .is_ok_and(|v| v.ends_with(".failure"))
+                        is_failure_subject(plan, region.subject)
+                            || super::lower(plan, region.subject, &self)
+                                .is_ok_and(|v| v.ends_with(".failure"))
                     };
                     let failure = match failures.get_mut(id.0 as usize) {
                         Some(entry) => *entry.get_or_insert_with(classify),

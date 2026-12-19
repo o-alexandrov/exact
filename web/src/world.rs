@@ -26,6 +26,7 @@ pub(crate) struct Worlds {
     bundles: BTreeMap<String, bundle::Delivery>,
     options: BTreeMap<usize, String>,
     scales: BTreeMap<String, exact_plan::Code>,
+    nodes: Vec<exact_plan::NodesId>,
 }
 
 impl Worlds {
@@ -49,10 +50,33 @@ impl Worlds {
                 names.insert(name.clone());
             }
         }
+        let nodes = Self::collect_nodes(plan, &names);
         Ok(Self {
             names,
+            nodes,
             ..Self::default()
         })
+    }
+
+    fn collect_nodes(
+        plan: &exact_plan::Plan,
+        names: &BTreeSet<String>,
+    ) -> Vec<exact_plan::NodesId> {
+        if names.is_empty() {
+            return Vec::new();
+        }
+        plan.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.node_type == NodeType::Canvas as u8
+                    && node.surface.is_some_and(|id| {
+                        let surface = &plan.surfaces[id.0 as usize];
+                        names.contains(plan.str(surface.name))
+                    })
+            })
+            .map(|(site, _)| exact_plan::NodesId(site as u32))
+            .collect()
     }
 
     pub(crate) fn init(
@@ -106,7 +130,9 @@ impl Worlds {
                 if let Some(expr) = bundle.scale {
                     plan.facts.worlds.scales.insert(name.clone(), expr);
                 }
-                plan.facts.worlds.names.insert(name.clone());
+                if plan.facts.worlds.names.insert(name.clone()) {
+                    plan.facts.worlds.nodes = Self::collect_nodes(plan, &plan.facts.worlds.names);
+                }
                 plan.facts
                     .worlds
                     .bundles
@@ -155,13 +181,14 @@ impl Worlds {
         plan: &Plan,
         runner: &exact_core_engine::DevStyleSnapshot,
     ) -> bool {
-        if !self.enabled() {
+        if !self.enabled() || self.nodes.is_empty() {
             return false;
         }
-        let mut route = Plan::new(plan);
+        let mut route = plan.selection();
         route.facts.route_arms = Some(crate::regions::selection(plan, runner));
-        route.nodes.iter().any(|node| {
-            self.admits(plan, &node) && crate::regions::included(&route, node.parent, node.arm)
+        self.nodes.iter().any(|&id| {
+            let node = plan.node(id);
+            crate::regions::included(&route, node.parent, node.arm)
         })
     }
 }

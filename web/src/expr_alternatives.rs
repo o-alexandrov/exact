@@ -198,13 +198,13 @@ pub(super) fn concat(left: &Entry, right: &Entry) -> Entry {
     })
 }
 
-    pub(super) fn field(record: &Entry, index: usize) -> Entry {
-        lift(&[record], false, |parts| match parts[0].value.as_ref()? {
-            Value::Record(fields) => known_value(fields.get(index)?.clone()),
-            Value::Option(None) => known(Value::NONE),
-            _ => None,
-        })
-    }
+pub(super) fn field(record: &Entry, index: usize) -> Entry {
+    lift(&[record], false, |parts| match parts[0].value.as_ref()? {
+        Value::Record(fields) => known_value(fields.get(index)?.clone()),
+        Value::Option(None) => known(Value::NONE),
+        _ => None,
+    })
+}
 
 pub(super) fn call(plan: &Plan, id: u32, stack: &[Entry]) -> Option<Entry> {
     let function = Stdlib::from_wire(id as u8)?;
@@ -241,6 +241,8 @@ pub(super) fn item_alternatives(
         .frame_region(depth)
         .and_then(|id| constant(plan, plan.region(id).subject, &outer));
     let Some(Value::List(items)) = list else {
+        // `constant` hides an exhausted budget as None; surface it to the probe.
+        scope.spend(0)?;
         return Ok(item);
     };
     if items.is_empty() {
