@@ -173,12 +173,18 @@ impl Lowerer<'_> {
         parent_tag: Option<&str>,
         svg_limit: Option<keyframes::Limit>,
     ) -> Result<(), LowerError> {
+        let const_cond = crate::const_eval::eval_bool(self, cond, scope);
         let (arm0, arm1, inner, prev_arm) = self.prepare_when(
             tag, cond, span, parent, arm, order, scope, locals, svg_limit,
         )?;
-        self.nodes_ordered(then, None, Some(arm0), &mut 0, &inner, locals, parent_tag);
+        if const_cond != Some(false) {
+            self.nodes_ordered(then, None, Some(arm0), &mut 0, &inner, locals, parent_tag);
+        }
         if let Some(old) = prev_arm {
             self.route_arm_name = old;
+        }
+        if const_cond == Some(true) {
+            return Ok(());
         }
         self.nodes_ordered(
             otherwise,

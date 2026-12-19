@@ -282,6 +282,25 @@ impl Lowerer<'_> {
         if self.cx.stops_at_refusal() && !self.errors.is_empty() {
             return Placed::Stop;
         }
+        if let Node::When {
+            tag,
+            cond,
+            then,
+            otherwise,
+            ..
+        } = n
+        {
+            let owns_slot = self.declaration_arms.iter().any(|&(t, _)| t == *tag);
+            if !owns_slot {
+                if let Some(const_cond) = crate::const_eval::eval_bool(self, cond, scope) {
+                    let live = if const_cond { then } else { otherwise };
+                    self.nodes_ordered(
+                        live, parent, arm, next_order, scope, locals, parent_tag,
+                    );
+                    return Placed::Done;
+                }
+            }
+        }
         let lowered = match n {
             Node::Let {
                 name,
