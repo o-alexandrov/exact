@@ -33,6 +33,8 @@ pub(crate) enum Carried {
     Mouse,
     Focus,
     Message,
+    Drag,
+    ScrollDrag,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Attachment {
@@ -50,6 +52,8 @@ pub(crate) enum Attachment {
     LayoutPan,
     Gesture,
     Reorder,
+    Window,
+    Inert,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Lowered {
@@ -105,7 +109,7 @@ pub(crate) const fn disposition(kind: EventKind) -> Disposition {
         E::Pancancel => Disposition::Lowered(Lowered { dom: "pancancel", inline: false, carried: Carried::None, attachment: Attachment::LayoutPan }),
         E::Pan => Disposition::Lowered(Lowered { dom: "pan", inline: false, carried: Carried::PanRelease, attachment: Attachment::LayoutPan }),
         E::Select => Disposition::Lowered(Lowered { dom: "select", inline: false, carried: Carried::Select, attachment: Attachment::Listener }),
-        E::Refresh => Disposition::Refused("refresh needs its own web delivery mechanism"),
+        E::Refresh => Disposition::Lowered(Lowered { dom: "refresh", inline: false, carried: Carried::None, attachment: Attachment::Inert }),
         E::Input => Disposition::Lowered(Lowered { dom: "input", inline: true, carried: Carried::Text, attachment: Attachment::Listener }),
         E::Cancel => Disposition::Lowered(Lowered { dom: "cancel", inline: false, carried: Carried::None, attachment: Attachment::Listener }),
         E::Panrelease => Disposition::Lowered(Lowered { dom: "panrelease", inline: false, carried: Carried::PanRelease, attachment: Attachment::LayoutPan }),
@@ -116,9 +120,9 @@ pub(crate) const fn disposition(kind: EventKind) -> Disposition {
         E::Cut => Disposition::Refused("cut needs its own web delivery mechanism"),
         E::Paste => Disposition::Refused("paste needs its own web delivery mechanism"),
         E::Selectionchange => Disposition::Lowered(Lowered { dom: "selectionchange", inline: false, carried: Carried::Selection, attachment: Attachment::Listener }),
-        E::Beforeunload => Disposition::Refused("beforeunload needs its own web delivery mechanism"),
+        E::Beforeunload => Disposition::Lowered(Lowered { dom: "beforeunload", inline: false, carried: Carried::None, attachment: Attachment::Window }),
         E::Wheel => Disposition::Lowered(Lowered { dom: "wheel", inline: false, carried: Carried::Wheel, attachment: Attachment::Listener }),
-        E::Drop => Disposition::Refused("drop needs its own web delivery mechanism"),
+        E::Drop => Disposition::Lowered(Lowered { dom: "drop", inline: false, carried: Carried::Drag, attachment: Attachment::Listener }),
         E::Resize => Disposition::Lowered(Lowered { dom: "resize", inline: false, carried: Carried::Resize, attachment: Attachment::Resize }),
         E::Seekbackward => Disposition::Refused("seekbackward needs its own web delivery mechanism"),
         E::Seekforward => Disposition::Refused("seekforward needs its own web delivery mechanism"),
@@ -139,9 +143,9 @@ pub(crate) const fn disposition(kind: EventKind) -> Disposition {
         E::Beforeinput => Disposition::Refused("beforeinput needs its own web delivery mechanism"),
         E::Midimessage => Disposition::Refused("midimessage needs its own web delivery mechanism"),
         E::Dragstart | E::Dragend => Disposition::Refused("dragstart and dragend need a web transfer source"),
-        E::Dragenter => Disposition::Refused("dragenter needs its own web delivery mechanism"),
+        E::Dragenter => Disposition::Lowered(Lowered { dom: "dragenter", inline: false, carried: Carried::Drag, attachment: Attachment::Listener }),
         E::Dragover => Disposition::Refused("dragover needs a web drag source"),
-        E::Dragleave => Disposition::Refused("dragleave needs its own web delivery mechanism"),
+        E::Dragleave => Disposition::Lowered(Lowered { dom: "dragleave", inline: false, carried: Carried::Drag, attachment: Attachment::Listener }),
         E::Currententrychange => Disposition::Refused("currententrychange needs its own web delivery mechanism"),
         E::Navigatesuccess => Disposition::Refused("navigatesuccess needs its own web delivery mechanism"),
         E::Navigateerror => Disposition::Refused("navigateerror needs its own web delivery mechanism"),
@@ -155,8 +159,8 @@ pub(crate) const fn disposition(kind: EventKind) -> Disposition {
         E::Pictureinpictureerror => Disposition::Refused("pictureinpictureerror needs its own web delivery mechanism"),
         E::Historyswipe => Disposition::Refused("historyswipe needs its own web delivery mechanism"),
         E::Swipeleft => Disposition::Lowered(Lowered { dom: "swipeleft", inline: false, carried: Carried::None, attachment: Attachment::Gesture }),
-        E::Scrolldragstart => Disposition::Refused("scrolldragstart needs its own web delivery mechanism"),
-        E::Scrolldragend => Disposition::Refused("scrolldragend needs its own web delivery mechanism"),
+        E::Scrolldragstart => Disposition::Lowered(Lowered { dom: "scrolldragstart", inline: false, carried: Carried::None, attachment: Attachment::Inert }),
+        E::Scrolldragend => Disposition::Lowered(Lowered { dom: "scrolldragend", inline: false, carried: Carried::ScrollDrag, attachment: Attachment::Inert }),
         E::Detentrelease => Disposition::Lowered(Lowered { dom: "detentrelease", inline: false, carried: Carried::DetentRelease, attachment: Attachment::Gesture }),
         E::Longpress => Disposition::Lowered(Lowered { dom: "longpress", inline: false, carried: Carried::None, attachment: Attachment::Gesture }),
     }
@@ -170,9 +174,7 @@ pub(crate) fn admit_for(kind: EventKind, window: bool) -> Result<Lowered, String
             EventKind::Reachstart => {
                 return Err("reachstart needs an admitted windowed list with keyed rows".into())
             }
-            EventKind::Intersect => {
-                return Err("intersect needs a row inside an admitted windowed list".into())
-            }
+            EventKind::Intersect => {}
             _ => {}
         }
     }
@@ -258,6 +260,8 @@ pub(crate) fn arguments(
         Carried::Focus => &["[e.target.id??'',e.relatedTarget?.id||null]"],
         Carried::Toggle => &["[e.oldState,e.newState]"],
         Carried::Message => &["e.data==null?'':String(e.data)"],
+        Carried::Drag => &["[e.offsetX??0,e.offsetY??0,[],!!e.shiftKey,!!e.ctrlKey,!!e.altKey,!!e.metaKey,e.clientX??0,e.clientY??0,Array.from(e.dataTransfer?.types??[]),[]]"],
+        Carried::ScrollDrag => &["[0,0,null,null]"],
         Carried::Pointer => &["pointerPayload(e)"],
         Carried::Wheel => &["wheelPayload(e)"],
         Carried::Resize => &["e.width", "e.height"],
@@ -692,10 +696,19 @@ fn runtime_for(
         if window_scroll {
             out.push_str("const state=windowLists.get(n);if(state?.scrollRecord){state.reportScroll=run;return;}");
         }
-        out.push_str("let pending=false;n.addEventListener('scroll',()=>{if(pending)return;pending=true;requestAnimationFrame(()=>{pending=false;run({target:n,stopPropagation(){}})})},{passive:true});return;}");
+        out.push_str("let pending=false;if(n.hasAttribute('data-exact-scroll-document')){const h=()=>{if(!r.contains(n)){window.removeEventListener('scroll',h);return;}if(pending)return;pending=true;requestAnimationFrame(()=>{pending=false;const s=document.scrollingElement||document.documentElement;run({target:s,stopPropagation(){}})})};window.addEventListener('scroll',h,{passive:true});return;}n.addEventListener('scroll',()=>{if(pending)return;pending=true;requestAnimationFrame(()=>{pending=false;run({target:n,stopPropagation(){}})})},{passive:true});return;}");
     }
     if pointers {
         out.push_str("if(row.event[1]==='Pointer'){attachPointer(n,row.event[0],run);return;}");
+    }
+    if rows.iter().any(|r| r.attachment == Attachment::Inert) {
+        out.push_str("if(row.event[1]==='Inert'){return;}");
+    }
+    if rows.iter().any(|r| r.attachment == Attachment::Window) {
+        out.push_str("if(row.event[1]==='Window'){const h=e=>{if(!r.contains(n)){window.removeEventListener(row.event[0],h);return;}run(e);};window.addEventListener(row.event[0],h);return;}");
+    }
+    if kinds.contains(&EventKind::Drop) {
+        out.push_str("if(row.event[0]==='drop'){n.addEventListener('dragover',e=>e.preventDefault());n.addEventListener('drop',e=>{e.preventDefault();run(e)});return;}");
     }
     if kinds.contains(&EventKind::Intersect) {
         out.push_str("if(row.event[1]==='Intersection'){windowObserveIntersection(n,run);return;}");

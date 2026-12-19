@@ -287,10 +287,15 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::KeyboardDismissMode => Inert("the browser controls software keyboard dismissal during scroll"),
         P::ShowsScrollIndicator | P::Selectable | P::Focusable | P::ScrollLocked | P::NativeViewModuleName |
         P::NativeViewProps | P::ScrollTop | P::ScrollFollowEnd | P::SwipeIndicator |
-        P::ScrollLeft | P::EmojiPicker | P::NavigationSource | P::ListItemKey |
+        P::ScrollDocument => Attribute("data-exact-scroll-document", Printer::Presence, Target::Any),
+        P::NavigationSource | P::ScrollRestoration | P::Refreshing |
+        P::GlassGroup | P::Atoms | P::AtomStyles | P::AtomFaces => {
+            Inert("native host-shell property has no HTML attribute equivalent on the web")
+        }
+        P::ScrollLeft | P::EmojiPicker | P::ListItemKey |
         P::EstimatedItemWidth | P::InitialItemCount |
-        P::NavigationSplit | P::ScrollRestoration | P::ScrollStart | P::Action | P::ScrollDocument |
-        P::Refreshing | P::BitmapWidth | P::BitmapHeight | P::Fe | P::In | P::In2 | P::Result |
+        P::NavigationSplit | P::ScrollStart | P::Action |
+        P::BitmapWidth | P::BitmapHeight | P::Fe | P::In | P::In2 | P::Result |
         P::StdDeviation | P::FeDx | P::FeDy | P::Operator | P::K1 | P::K2 | P::K3 | P::K4 |
         P::Mode | P::Values | P::EdgeMode | P::FeRadius | P::TableValues |
         P::Slope | P::Intercept | P::Amplitude | P::Exponent | P::BaseFrequency |

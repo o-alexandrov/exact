@@ -413,7 +413,12 @@ pub(crate) fn lower(
             if handler.is_some_and(|site| {
                 matches!(
                     site.event,
-                    exact_plan::EventKind::Wheel | exact_plan::EventKind::Cancel
+                    exact_plan::EventKind::Wheel
+                        | exact_plan::EventKind::Cancel
+                        | exact_plan::EventKind::Beforeunload
+                        | exact_plan::EventKind::Drop
+                        | exact_plan::EventKind::Dragenter
+                        | exact_plan::EventKind::Dragleave
                 )
             }) =>
         {
