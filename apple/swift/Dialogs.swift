@@ -420,9 +420,10 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
       let message = parts(id).filter {
         $0.part == 2 && s.node($0.node)?.kind == SceneKind.text.rawValue
       }.map { s.text($0.node) }.filter { !$0.isEmpty }.joined(separator: "\n")
+      let rawTitle = text(id)
       let alert = UIAlertController(
-        title: text(id),
-        message: message,
+        title: rawTitle.isEmpty ? nil : rawTitle,
+        message: message.isEmpty ? nil : message,
         preferredStyle: r.kind == 0 ? .alert : .actionSheet)
       for part in parts(id) where part.part == 4 {
         let style = UIAlertAction.Style(rawValue: Int(part.style)) ?? .default
@@ -474,6 +475,12 @@ final class DialogHost: NSObject, UIAdaptivePresentationControllerDelegate {
         }
       #endif
       if r.kind == 2 {
+        if !alert.actions.contains(where: { $0.style == .cancel }) {
+          alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { [weak self, weak alert] _ in
+            guard let self, let alert, self.controllers[id] === alert else { return }
+            self.close(id, timing: .immediate)
+          })
+        }
         configurePopoverAnchor(for: alert, invoker: nil, invokerGen: nil, in: host, container: host)
       }
       return alert
