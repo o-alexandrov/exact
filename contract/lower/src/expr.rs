@@ -333,6 +333,13 @@ fn emit(
             }
         },
         Expr::Member(obj, field, span) => {
+            if let Some(cv) = crate::const_eval::eval(l, e, scope) {
+                return Ok(match cv {
+                    crate::const_eval::ConstVal::Bool(b) => { asm.bool(b); Ty::Bool }
+                    crate::const_eval::ConstVal::Number(n) => { asm.number(n); Ty::Number }
+                    crate::const_eval::ConstVal::Str(s) => { let id = l.b.str(&s); asm.str(id); Ty::String }
+                });
+            }
             if let Some(site) = l.types.shapes.write_id_site(e) {
                 let Some(local) = scope.write_id(site) else {
                     return err(
@@ -369,21 +376,44 @@ fn emit(
             return compile_record_update(l, asm, base, fields, *span, scope, locals)
         }
         Expr::Unary(op, inner, _) => {
-            compile(l, asm, inner, scope, locals)?;
-            match op {
-                UnOp::Neg => {
-                    asm.simple(Opcode::Neg);
-                    Ty::Number
+            if let Some(cv) = crate::const_eval::eval(l, e, scope) {
+                match cv {
+                    crate::const_eval::ConstVal::Bool(b) => { asm.bool(b); Ty::Bool }
+                    crate::const_eval::ConstVal::Number(n) => { asm.number(n); Ty::Number }
+                    crate::const_eval::ConstVal::Str(s) => { let id = l.b.str(&s); asm.str(id); Ty::String }
                 }
-                UnOp::Not => {
-                    asm.simple(Opcode::Not);
-                    Ty::Bool
+            } else {
+                compile(l, asm, inner, scope, locals)?;
+                match op {
+                    UnOp::Neg => {
+                        asm.simple(Opcode::Neg);
+                        Ty::Number
+                    }
+                    UnOp::Not => {
+                        asm.simple(Opcode::Not);
+                        Ty::Bool
+                    }
                 }
             }
         }
-        Expr::Binary(op, a, b, _) => compile_binary(l, asm, *op, a, b, ValueScope(scope, locals, motion))?,
+        Expr::Binary(op, a, b, _) => {
+            if let Some(cv) = crate::const_eval::eval(l, e, scope) {
+                match cv {
+                    crate::const_eval::ConstVal::Bool(b) => { asm.bool(b); Ty::Bool }
+                    crate::const_eval::ConstVal::Number(n) => { asm.number(n); Ty::Number }
+                    crate::const_eval::ConstVal::Str(s) => { let id = l.b.str(&s); asm.str(id); Ty::String }
+                }
+            } else {
+                compile_binary(l, asm, *op, a, b, ValueScope(scope, locals, motion))?
+            }
+        }
         Expr::Ternary(c, a, b, _) => {
-            compile_ternary(l, asm, e, c, a, b, ValueScope(scope, locals, motion))?
+            if let Some(const_cond) = crate::const_eval::eval_bool(l, c, scope) {
+                let live = if const_cond { a } else { b };
+                compile_value(l, asm, live, scope, locals, motion)?
+            } else {
+                compile_ternary(l, asm, e, c, a, b, ValueScope(scope, locals, motion))?
+            }
         }
         Expr::ParseId {
             entity,
