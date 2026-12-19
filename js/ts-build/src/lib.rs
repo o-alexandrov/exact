@@ -881,39 +881,6 @@ fn bundle(
             ),
         ));
     }
-    let undeclared = actual.difference(&expected).map(|name| name.as_str());
-    let (web, other): (Vec<_>, Vec<_>) =
-        undeclared.partition(|name| req.entry_file == "app.ts" && WEB_EXPORTS.contains(name));
-    for (names, hint) in [
-        (other, match req.entry_file {
-            "app.ts" => "remove `export` from internal helpers not declared as a Contract `resource`, or declare matching `resource` calls in app.contract",
-            _ => "export only the declared functions",
-        }),
-        (web, "only the web calls these by name, so only a web build can have them"),
-    ] {
-        if names.is_empty() {
-            continue;
-        }
-        let source = fs::read_to_string(snapshot::input(stage, req.entry_file)?)?;
-        let places = names.iter().map(|name| check::export_position(&source, Some(name)));
-        let places: Vec<_> = places.collect();
-        let listed = names.iter().zip(&places);
-        let listed = listed.map(|(name, (line, _))| format!("{name} ({}:{line})", req.entry_file));
-        let mut refusal = BuildError::new(
-            "contract-ts-exports",
-            format!(
-                "{} exports undeclared export(s): {} ({hint})",
-                req.entry_file,
-                listed.collect::<Vec<_>>().join(", ")
-            ),
-        );
-        refusal.location = Some(Location {
-            file: req.app_dir.join(req.entry_file),
-            line: places[0].0,
-            col: places[0].1,
-        });
-        reasons.push(refusal);
-    }
     let limit = exact_js_ibex_compile::max_bundle_source_bytes();
     let raw = out.read_source(stage, limit)?;
     let map = fs::read_to_string(stage.join(MAP))?;
