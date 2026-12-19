@@ -112,14 +112,24 @@ fn numeric_css(
     let mut css = format!("'{prop}:'");
     let comparison = length
         && value.template.as_ref().is_some_and(|t| {
-            ["min(", "max(", "clamp("]
+            ["min(", "max(", "clamp(", "calc("]
                 .iter()
                 .any(|prefix| t.shape.starts_with(prefix))
         });
-    if comparison || matches!(id, Translate | GridTemplateColumns | GridTemplateRows) {
+    if comparison
+        || matches!(
+            id,
+            Translate
+                | TransformOrigin
+                | AspectRatio
+                | Transition
+                | GridTemplateColumns
+                | GridTemplateRows
+        )
+    {
         let error = || format!("{prop} needs numeric slots in a fixed template");
         let template = value.template.as_ref().ok_or_else(error)?;
-        let signed = id == Translate;
+        let signed = matches!(id, Translate | TransformOrigin);
         let valid = |number: &str| {
             number == "#"
                 || number
@@ -130,7 +140,11 @@ fn numeric_css(
         let shape = template.shape.as_str();
         let parts = shape.split_ascii_whitespace().collect::<Vec<_>>();
         let accepted = match id {
-            Translate => (1..=2).contains(&parts.len()) && parts.iter().all(|s| px(s)),
+            Translate | TransformOrigin => {
+                (1..=2).contains(&parts.len()) && parts.iter().all(|s| px(s))
+            }
+            AspectRatio => parts.as_slice() == ["#", "/", "#"],
+            Transition => false,
             _ => {
                 (1..=16).contains(&parts.len())
                     && parts
@@ -139,17 +153,30 @@ fn numeric_css(
             }
         };
         if !accepted {
-            // The style parser checks named tracks and comparisons. Only
-            // finite pixel counts may replace the probe in the same grammar.
+            // The style parser checks named tracks, comparisons, and transitions.
+            // Only finite numeric counts may replace the probe in the same grammar.
+            let suffix_ok = |suffix: &str| {
+                suffix.starts_with("px")
+                    || (comparison && suffix.starts_with('%'))
+                    || (matches!(id, GridTemplateColumns | GridTemplateRows)
+                        && suffix.starts_with(','))
+                    || (id == Transition && (suffix.starts_with("ms") || suffix.starts_with('s')))
+            };
             if signed
                 || template.slots.is_empty()
                 || !shape
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b" #,%.[]()+-".contains(&b))
-                || !shape
-                    .split('#')
-                    .skip(1)
-                    .all(|suffix| suffix.starts_with("px"))
+                    .all(|b| b.is_ascii_alphanumeric() || b" #,%.[]()+-/*".contains(&b))
+                || !shape.split('#').skip(1).all(|suffix| {
+                    suffix_ok(suffix)
+                        || (comparison
+                            && (suffix.starts_with(' ')
+                                || suffix.starts_with(')')
+                                || suffix.starts_with('*')
+                                || suffix.starts_with('/')
+                                || suffix.starts_with('+')
+                                || suffix.starts_with('-')))
+                })
             {
                 return Err(error());
             }
@@ -184,13 +211,22 @@ fn numeric_css(
                     let percent = checked(&format!("{n}/({divisor})"), false);
                     return Ok(format!("({css}+{percent}+'%;')"));
                 }
-                let unit = match template.shape.as_str() {
-                    "#%" => {
+                let unit = match (id, template.shape.as_str()) {
+                    (Rotate, "#deg") => "deg",
+                    (Rotate, "#rad") => "rad",
+                    (Rotate, "#turn") => "turn",
+                    (_, "#%") => {
                         // A percent alternative on the document root selects its viewport basis.
                         map(&Value::str("1%"))?;
                         "%"
                     }
-                    "#px" => "px",
+                    (_, "#px") => "px",
+                    (_, "#ch") => "ch",
+                    (_, "#em") => "em",
+                    (_, "#rem") => "rem",
+                    (_, "#vw") => "vw",
+                    (_, "#vh") => "vh",
+                    (_, "#dvh") => "dvh",
                     _ => {
                         return Err(format!(
                             "{prop} needs a number or a numeric slot followed by px or %"
@@ -199,6 +235,10 @@ fn numeric_css(
                 };
                 (template.slots[0].as_str(), unit)
             }
+            Some(template) if id == LineHeight && template.shape == "#px" => {
+                (template.slots[0].as_str(), "px")
+            }
+            _ if id == LineHeight => (value.js.as_str(), ""),
             _ if matches!(id, FlexGrow | FlexShrink | Scale | Order) => (value.js.as_str(), ""),
             _ if id == Rotate => (value.js.as_str(), "deg"),
             _ => (value.js.as_str(), "px"),
