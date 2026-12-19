@@ -229,9 +229,14 @@ pub(crate) fn runtime(plan: &Plan) -> String {
             .borrow_mut()
             .insert(":where([data-transformdragfor]){touch-action:none}".into());
     }
-    "let $motion,$motionClosed=false;function retireMotion(){$motionClosed=true;$motion?.close();$motion=null;r.removeEventListener('exact-retire',retireMotion);removeEventListener('pagehide',motionHide);}function motionHide(e){if(!e.persisted)retireMotion();}\
+    "let $motion,$motionClosed=false,$motionBooted=false,$motionTimer=0,$motionIdle=0;\
+    const $motionEvs=['pointerdown','touchstart','keydown'];\
+    const $bootMotion=()=>{if($motionBooted||$motionClosed||hidden||!r.isConnected)return;$motionBooted=true;$motionCleanup();import('/exact-motion.mjs').then(m=>m.mountMotion(r)).then(h=>{if($motionClosed||hidden||!r.isConnected)h.close();else $motion=h;}).catch(e=>{if(!$motionClosed)console.error('Exact motion startup failed',e);});};\
+    function $motionCleanup(){for(const ev of $motionEvs)r.removeEventListener(ev,$bootMotion,{capture:true});if($motionIdle&&typeof cancelIdleCallback==='function'){cancelIdleCallback($motionIdle);$motionIdle=0;}if($motionTimer){clearTimeout($motionTimer);$motionTimer=0;}}\
+    function retireMotion(){$motionClosed=true;$motionCleanup();$motion?.close();$motion=null;r.removeEventListener('exact-retire',retireMotion);removeEventListener('pagehide',motionHide);}function motionHide(e){if(!e.persisted)retireMotion();}\
     r.addEventListener('exact-retire',retireMotion);addEventListener('pagehide',motionHide);\
-    import('/exact-motion.mjs').then(m=>m.mountMotion(r)).then(h=>{if($motionClosed||hidden||!r.isConnected)h.close();else $motion=h;}).catch(e=>{if(!$motionClosed)console.error('Exact motion startup failed',e);});"
+    for(const ev of $motionEvs)r.addEventListener(ev,$bootMotion,{once:true,passive:true,capture:true});\
+    if(typeof requestIdleCallback==='function')$motionIdle=requestIdleCallback($bootMotion,{timeout:2500});else $motionTimer=setTimeout($bootMotion,1500);"
         .into()
 }
 
