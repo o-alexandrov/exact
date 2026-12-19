@@ -218,6 +218,7 @@ impl CompileSession {
             target_warnings: Vec::new(),
             diagnostic_sources: None,
             observed_paths: self.observed_paths.as_mut(),
+            target_platform: None,
         };
         let result = f(&mut cx);
         self.design_overlay = cx.design_overlay;

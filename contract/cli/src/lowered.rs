@@ -288,6 +288,8 @@ pub(crate) fn compile_publication_in(
             );
         }
         sources.allow_web_options = target == Some("web");
+        sources.target_platform = target.map(str::to_owned);
+        cx.target_platform = sources.target_platform.clone();
         // All shipping targets (`CoreEngine` on Apple/Android/Desktop and `exact-static-web`)
         // execute Format-6 `FRAMES_FORMAT_DIGEST` framed components natively (`LLP 1243.002` D2/D3).
         // Collection-port builds still keep components inline inside `CollectionPlan` (via
@@ -1170,6 +1172,7 @@ fn compile_file_as_shared<'a>(
         host: host.map(str::to_owned),
         web_target,
         declared_views: declared_views.clone(),
+        target_platform: cx.target_platform.clone(),
     });
     if let Some(key) = &cache_key {
         if let Some(last) = cx
@@ -1266,6 +1269,7 @@ fn compile_file_as_shared<'a>(
         capture_framing_census: false,
         record_reads: cache_key.is_some(),
         in_canvas: Default::default(),
+        target_platform: cx.target_platform.clone(),
     };
     let mut captured = contract_lower::LowerCapture::default();
     let result = match analysis {
