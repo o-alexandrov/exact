@@ -1,6 +1,6 @@
 // Send UTF-8 text to the shared Markdown engine. Its ranges are UTF-16.
 function editorFacts(node,command='',arg=''){
-  if(!liveReader?.edit)return;
+  if(!liveReader?.edit){if(typeof ensureLiveReader==='function')ensureLiveReader();return;}
   const encode=new TextEncoder(),source=encode.encode(node.value),name=encode.encode(command),value=encode.encode(arg);
   const split=source.length+name.length,total=split+value.length;
   const at=liveReader.prepare(total);

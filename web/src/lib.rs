@@ -89,6 +89,7 @@ pub(crate) mod route_window;
 pub(crate) mod routes;
 pub mod sanitize;
 pub mod sdui;
+pub(crate) mod session_split;
 pub mod ssr;
 mod shapes;
 pub(crate) mod snapshot;
@@ -861,7 +862,7 @@ fn prepare_inner(
     let mut document_files = std::collections::BTreeSet::new();
     let client_shell = plan.facts.route_options.client_shell;
     // Live readers use a per-document policy. Split regions require a separate module policy.
-    let can_split = !client_shell && !plan.facts.replies.enabled();
+    let can_split = !client_shell && !plan.facts.replies.has_streams();
     let full_documents = can_split
         && options.fragment.is_none()
         && census.embed.is_none()
@@ -1271,9 +1272,16 @@ fn prepare_inner(
         } else if let Some(root) = &options.fragment {
             embed_build::fragment_document(root, scheme, &mode_css, &layout_css, &page.html)
         } else {
-            // Keep the reader inline so the published policy includes its script digest.
-            if client_shell && !options.development && !plan.facts.replies.enabled() {
-                output::cache_session(&mut page, &mut files);
+            // Externalize large non-split activation scripts into assets/session.<hash>.js
+            // so multi-route publications share one cached script and skip redundant Brotli-11 passes.
+            let externalize_session = !plan.facts.replies.has_streams()
+                && !census.split_regions
+                && !tx_split
+                && !census.data_regions
+                && ((client_shell && !options.development)
+                    || (routed && page.activation.len() >= 64 * 1024));
+            if externalize_session {
+                output::cache_session(&mut page, lang, options.development, &mut files);
             }
             output::open_document(
                 title,

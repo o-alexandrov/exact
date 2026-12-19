@@ -127,7 +127,23 @@ pub(crate) fn document_sheet(css: &str) -> String {
 }
 
 /// The shell runs the same classic script at the same position for every visit.
-pub(crate) fn cache_session(page: &mut Page, files: &mut BTreeMap<String, Vec<u8>>) {
+/// When the activation is large enough, automatically splits conditional route/section arms
+/// into lazy `assets/chunk.<hash>.js` scripts loaded on demand.
+fn pick_locale_url<'a>(lang: &str, urls: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    if urls.is_empty() {
+        return None;
+    }
+    if let Some(u) = urls.get(lang) {
+        return Some(u.as_str());
+    }
+    let prefix = lang.split('-').next().unwrap_or(lang);
+    if let Some((_, u)) = urls.iter().find(|(k, _)| k.eq_ignore_ascii_case(lang) || k.split('-').next().is_some_and(|p| p.eq_ignore_ascii_case(prefix))) {
+        return Some(u.as_str());
+    }
+    urls.get("en-US").or_else(|| urls.values().next()).map(String::as_str)
+}
+
+pub(crate) fn cache_session(page: &mut Page, lang: &str, development: bool, files: &mut BTreeMap<String, Vec<u8>>) {
     let Some(script) = page
         .activation
         .strip_prefix("<script>")
@@ -136,11 +152,49 @@ pub(crate) fn cache_session(page: &mut Page, files: &mut BTreeMap<String, Vec<u8
     else {
         return;
     };
-    let digest = format!("{:x}", Sha256::digest(script.as_bytes()));
-    let file = format!("assets/session.{}.js", &digest[..12]);
-    files.insert(file.clone(), script.as_bytes().to_vec());
+    let raw_digest = format!("{:x}", Sha256::digest(script.as_bytes()));
+    // Cache split result (entry filename + locale text URLs + emitted files) by raw script hash
+    // so multi-route and parallel builds split only once.
+    type SplitEntry = (String, BTreeMap<String, String>, BTreeMap<String, Vec<u8>>);
+    static SPLIT_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, bool), SplitEntry>>,
+    > = std::sync::OnceLock::new();
+    let cache = SPLIT_CACHE.get_or_init(Default::default);
+    let cache_key = (raw_digest, development);
+    let (file, text_urls) = if let Some((existing, urls, cached_files)) =
+        cache.lock().ok().and_then(|m| m.get(&cache_key).cloned())
+    {
+        for (k, v) in cached_files {
+            files.entry(k).or_insert(v);
+        }
+        (existing, urls)
+    } else {
+        let mut emitted_files = BTreeMap::new();
+        let emitted = if std::env::var_os("EXACT_DEV_NO_SPLIT").is_some() { None } else { crate::session_split::split_session(script, &mut emitted_files) };
+        let (body, text_urls) = match &emitted {
+            Some(res) => (res.core.as_str(), res.text_urls.clone()),
+            None => (script, BTreeMap::new()),
+        };
+        let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+        let file = format!("assets/session.{}.js", &digest[..12]);
+        emitted_files.insert(file.clone(), body.as_bytes().to_vec());
+        for (k, v) in &emitted_files {
+            files.insert(k.clone(), v.clone());
+        }
+        if let Ok(mut m) = cache.lock() {
+            if m.len() >= 4 {
+                m.clear();
+            }
+            m.insert(cache_key, (file.clone(), text_urls.clone(), emitted_files));
+        }
+        (file, text_urls)
+    };
     page.html.truncate(page.html.len() - page.activation.len());
-    page.activation = format!(r#"<script src="/{file}"></script>"#);
+    page.activation = if let Some(text_url) = pick_locale_url(lang, &text_urls) {
+        format!(r#"<script defer src="{text_url}"></script><script defer src="/{file}"></script>"#)
+    } else {
+        format!(r#"<script defer src="/{file}"></script>"#)
+    };
     page.html.push_str(&page.activation);
 }
 

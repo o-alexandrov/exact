@@ -848,6 +848,49 @@ impl Sheet {
         if self.entries.is_empty() && !files.values().any(|b| b.contains(&(Self::MARK as u8))) {
             return;
         }
+        // Externalized `assets/session.*.js` and `assets/chunk.*.js` files can also contain
+        // hoisted `.e*` class tokens (`MARK`) that are rendered into HTML documents which
+        // don't themselves contain those tokens inline (e.g. `client_shell` `index.html`).
+        // Resolve JS files first so we collect every `.e*` class ID they reference and
+        // install those rules into every HTML document's `SHEET_SLOT`.
+        let mut external_js_used = BTreeSet::new();
+        if self.enabled {
+            let mut js_counts = BTreeMap::new();
+            for (file, bytes) in files.iter() {
+                if file.ends_with(".js") && bytes.contains(&(Self::MARK as u8)) {
+                    if let Ok(src) = std::str::from_utf8(bytes) {
+                        self.count_tokens(src, &mut js_counts);
+                    }
+                }
+            }
+            let mut js_allowed = BTreeSet::new();
+            for (id, uses) in js_counts {
+                if uses < 2 {
+                    continue;
+                }
+                let Some(entry) = self.entries.get(id) else {
+                    continue;
+                };
+                let Some(name) = &entry.class_name else {
+                    continue;
+                };
+                let inline_cost = uses * (entry.css.len() + 9);
+                let hoisted_cost = (entry.css.len() + 4 + name.len()) + uses * (9 + name.len());
+                if hoisted_cost + 32 < inline_cost {
+                    js_allowed.insert(id);
+                }
+            }
+            for (file, bytes) in files.iter_mut() {
+                if !file.ends_with(".js") || !bytes.contains(&(Self::MARK as u8)) {
+                    continue;
+                }
+                let Ok(src) = std::str::from_utf8(bytes) else {
+                    continue;
+                };
+                let resolved = self.resolve(src, &js_allowed, &mut external_js_used);
+                *bytes = resolved.into_bytes();
+            }
+        }
         for (file, bytes) in files.iter_mut() {
             if !bytes.contains(&(Self::MARK as u8)) {
                 continue;
@@ -856,7 +899,11 @@ impl Sheet {
                 continue;
             };
             let allowed = self.doc_allowed(html);
-            let mut used = BTreeSet::new();
+            let mut used = if file.ends_with(".html") {
+                external_js_used.clone()
+            } else {
+                BTreeSet::new()
+            };
             let resolved = if let Some(doc) = region_scripts.get_mut(file) {
                 let act_start = doc.activation.start.min(html.len());
                 let act_end = doc.activation.end.min(html.len());
