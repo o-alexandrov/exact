@@ -59,7 +59,10 @@ impl Runtime {
             ibex: crate::ibex_carrier::AppleIbexCarrier::open(
                 plan,
                 bytecode,
-                exact_js_api::EngineConfig::default(),
+                exact_js_api::EngineConfig {
+                    freeze_intrinsics: false,
+                    ..exact_js_api::EngineConfig::default()
+                },
             ),
             #[cfg(exact_mac_store)]
             store: app_store::Store::open(library.into()),
