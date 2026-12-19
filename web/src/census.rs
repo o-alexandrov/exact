@@ -17,6 +17,9 @@ pub(crate) struct Census {
     /// Optional session-owned compiler context (for overlays & Layer 1 incremental cache, `LLP 1243.003`).
     pub(crate) compile_session: Option<contract::CompileSession>,
     pub(crate) additional_refusals: Vec<exact_diag::Diagnostic>,
+    /// A server render projects live markup (links keep their `href`) without the activation
+    /// script: the browser loads the publication's prebuilt session script instead.
+    pub(crate) markup_only: bool,
     pub(crate) agent_manifest: bool,
     pub(crate) test_hooks: bool,
     pub(crate) drawings: crate::drawing::Drawings,
