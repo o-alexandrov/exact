@@ -118,6 +118,11 @@ pub(crate) fn compile_in(
             ..sources.resolve(e)
         }));
     }
+    let mut sources = sources;
+    if let Some(Some(t)) = publication {
+        sources.target_platform = Some(t.to_owned());
+        cx.target_platform = Some(t.to_owned());
+    }
     let compiled = crate::lowered::compile_loaded_lowered(
         cx,
         path,

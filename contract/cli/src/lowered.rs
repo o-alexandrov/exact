@@ -241,6 +241,8 @@ pub(crate) fn compile_publication_in(
             );
         }
         sources.allow_web_options = target == Some("web");
+        sources.target_platform = target.map(str::to_owned);
+        cx.target_platform = sources.target_platform.clone();
         // All shipping targets (`CoreEngine` on Apple/Android/Desktop and `exact-static-web`)
         // execute Format-6 `FRAMES_FORMAT_DIGEST` framed components natively (`LLP 1243.002` D2/D3).
         // Collection-port builds still keep components inline inside `CollectionPlan` (via
@@ -810,6 +812,7 @@ fn compile_file_lowered_with_holes<'a>(
         offered_design_scan: cx.retention.as_mut().and_then(|r| r.offered_scan.take()),
         observe_icon_paths: cx.observed_paths.is_some(),
         capture_framing_census: false,
+        target_platform: cx.target_platform.clone(),
     };
     let mut capture_slot = (cx.retention.is_some() || cx.observed_paths.is_some())
         .then(contract_lower::LowerCapture::default);

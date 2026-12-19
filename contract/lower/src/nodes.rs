@@ -105,8 +105,20 @@ impl Lowerer<'_> {
         let primary = tag == "scroll" && self.nav_place.primary_scroll(attrs);
         let cover = (tag == "list" || primary) && grouped::may_cover_viewport(&self.root.view);
         let mut class_choices = std::collections::BTreeMap::new();
+        let folded_attrs: Option<Vec<Attr>> = if attrs.iter().any(|a| a.name == "class" && matches!(a.value, Expr::Ternary(..))) {
+            let mut out = attrs.to_vec();
+            for a in &mut out {
+                if a.name == "class" && matches!(a.value, Expr::Ternary(..)) {
+                    a.value = crate::const_eval::fold_class_expr(self, &a.value, scope);
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+        let attrs_for_class = folded_attrs.as_deref().unwrap_or(attrs);
         let (class_label, mut expanded) = crate::class::rows_mapped(
-            attrs,
+            attrs_for_class,
             &styles,
             &unwritten,
             cover.then_some((&*self, tag.as_str())),

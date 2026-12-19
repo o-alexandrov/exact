@@ -181,6 +181,7 @@ impl CompileSession {
             verification_entry: None,
             diagnostic_sources: None,
             observed_paths: self.observed_paths.as_mut(),
+            target_platform: None,
         };
         let result = f(&mut cx);
         self.design_overlay = cx.design_overlay;

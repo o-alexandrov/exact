@@ -25,6 +25,7 @@ pub(crate) struct CompileCx<'a> {
     pub(crate) verification_entry: Option<PathBuf>,
     pub(crate) observed_paths: Option<&'a mut Vec<PathBuf>>,
     pub(crate) diagnostic_sources: Option<BTreeMap<PathBuf, Arc<str>>>,
+    pub(crate) target_platform: Option<String>,
 }
 
 impl<'a> CompileCx<'a> {
