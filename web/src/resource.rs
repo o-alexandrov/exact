@@ -776,6 +776,28 @@ fn nested(
                 mounted_action = Some(shapes.action(&h, &body, mode_arg));
                 "shapeDoor".into()
             } else {
+                if scope.flat && body.len() > 64 {
+                    let mut extras = Vec::with_capacity(3);
+                    extras.push("e");
+                    if !mode_arg.is_empty() {
+                        extras.push(mode_arg);
+                    }
+                    if captures_row {
+                        extras.push("$ids");
+                    }
+                    let param_count = if plan.view_event_name(&h).is_some() {
+                        plan.action(h.action).params.len as usize
+                    } else {
+                        h.args.len as usize
+                    };
+                    body = census.view_functions.hoist_action(
+                        plan,
+                        &action_scope,
+                        &body,
+                        &extras,
+                        param_count,
+                    );
+                }
                 body = crate::expr::event_arguments(plan, census, &action_scope, &h, &site, body);
                 if !(census.development || transactional(plan)) {
                     if scope.guarded_resource

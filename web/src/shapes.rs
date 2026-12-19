@@ -27,6 +27,7 @@ pub(crate) struct Shapes {
 #[derive(Default)]
 pub(crate) struct ViewFunctions {
     bodies: Vec<String>,
+    interned: std::collections::HashMap<(String, String), String>,
     retained: bool,
 }
 
@@ -43,14 +44,72 @@ impl ViewFunctions {
     }
 
     pub fn declare(&mut self, params: &str, body: &str) -> String {
+        let key = (params.to_owned(), body.to_owned());
+        if let Some(existing) = self.interned.get(&key) {
+            return existing.clone();
+        }
         let name = format!("j{}", self.bodies.len());
         self.declare_named(&name, params, body);
+        self.interned.insert(key, name.clone());
         name
     }
 
     pub fn declare_named(&mut self, name: &str, params: &str, body: &str) {
         self.bodies
             .push(format!("function {name}({params}){{{body}}}"));
+    }
+
+    /// Hoist an action body to an interned top-level `jN(...)` helper, forwarding only
+    /// the lexical variables (`k`, `mode_arg`, `$ids`, `e`, `p0..pN`, and `environment()`)
+    /// that the body can reference.
+    pub fn hoist_action(
+        &mut self,
+        plan: &Plan,
+        scope: &crate::expr::Scope,
+        body: &str,
+        extra_params: &[&str],
+        param_count: usize,
+    ) -> String {
+        let is_ident_char = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        let body_bytes = body.as_bytes();
+        let references_ident = |name: &str| {
+            if name.is_empty() {
+                return false;
+            }
+            let needle = name.as_bytes();
+            let mut offset = 0;
+            while let Some(rel) = body[offset..].find(name) {
+                let start = offset + rel;
+                let end = start + needle.len();
+                let before_ok = start == 0
+                    || (!is_ident_char(body_bytes[start - 1]) && body_bytes[start - 1] != b'.');
+                let after_ok = end == body_bytes.len() || !is_ident_char(body_bytes[end]);
+                if before_ok && after_ok {
+                    return true;
+                }
+                offset = start + 1;
+            }
+            false
+        };
+        let mut params: Vec<String> = Vec::new();
+        let mut push_if_used = |name: &str| {
+            if references_ident(name) && !params.iter().any(|p| p == name) {
+                params.push(name.to_owned());
+            }
+        };
+        for &name in extra_params {
+            push_if_used(name);
+        }
+        for i in 0..param_count {
+            push_if_used(&format!("p{i}"));
+        }
+        push_if_used("k");
+        for name in environment(plan, scope) {
+            push_if_used(&name);
+        }
+        let param_list = params.join(",");
+        let fn_name = self.declare(&param_list, body);
+        format!("{fn_name}({param_list});")
     }
 
     pub fn callback(&mut self, plan: &Plan, scope: &crate::expr::Scope, expr: &str) -> String {
