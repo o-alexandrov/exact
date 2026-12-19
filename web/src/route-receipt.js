@@ -103,3 +103,11 @@ published=nav;}finally{publishing--;}
 addEventListener('pageshow',({persisted})=>{
   if(persisted){record=null;/*startup{*/if(adoption)return;/*}else{*//*}startup*//*native-pop{*/pending=null;requests.clear();/*owner-kept{*//*}else{*//*recent-push{*/recentPush=null;/*}else{*//*}recent-push*//*}owner-kept*//*}else{*//*}native-pop*//*auth-fence{*/routeFencePoll();/*}else{*//*}auth-fence*//*route-scroll{*/routeScrollRestore(true);/*}else{*//*}route-scroll*/}
 });
+addEventListener('popstate',()=>{
+  if(writing||publishing)return;
+  const nextUrl=routeAddress();
+  if(routeTop()?.[2]===nextUrl)return;
+  traversing=true;
+  try{turn(()=>{nav=routeMove('go',nav,nextUrl,undefined,current().router);});}finally{traversing=false;}
+  routeRestore();
+});
