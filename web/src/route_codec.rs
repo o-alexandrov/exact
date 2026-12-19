@@ -187,7 +187,11 @@ impl CodecSpec {
         Self {
             routes,
             shared_queries,
-            options: plan.facts.route_options.clone(),
+            options: {
+                let mut opts = plan.facts.route_options.clone();
+                opts.reserve_literals = true;
+                opts
+            },
             redirects: plan.redirects.iter().filter_map(redirect).collect(),
             has_splits: !plan.route_splits.is_empty(),
             has_open_window: crate::route_window::enabled(plan),

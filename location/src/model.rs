@@ -720,9 +720,15 @@ fn index_patterns<'a, T>(
                 {
                     continue;
                 }
-                // The first unequal bit is the edge the trie tries first.
-                let literal_first = first.iter().map(captures).lt(pattern.iter().map(captures));
-                if !literal_first || first.iter().any(captures) && !*ordered {
+                // An earlier row reserves a shared path when it is a full literal, or has a literal opposite
+                // one of this row's captures (including tables with typed params or crossed captures).
+                let literal_first = !first.iter().any(captures)
+                    || (*ordered && first.iter().map(captures).lt(pattern.iter().map(captures)))
+                    || pattern
+                        .iter()
+                        .zip(&first)
+                        .any(|(sx, sy)| captures(sx) && !captures(sy));
+                if !literal_first {
                     return Err(invalid_table(row.name));
                 }
                 shared = true;
