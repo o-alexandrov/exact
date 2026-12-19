@@ -236,6 +236,7 @@ impl StaticPages {
 #[derive(Debug, Default)]
 struct RouteIndex<'a> {
     reserve_literals: bool,
+    has_reserved_overlap: bool,
     names: BTreeMap<&'a str, usize>,
     pages: BTreeMap<&'a str, StaticPages>,
     patterns: Vec<PatternNode<'a>>,
@@ -465,7 +466,7 @@ impl<'a> RouteIndex<'a> {
                         }
                     }
                     if row_path_captures_match(row, parts) {
-                        if self.pages.is_empty() {
+                        if self.pages.is_empty() && !self.has_reserved_overlap {
                             return Some(idx);
                         }
                         matched = Some(matched.map_or(idx, |e: usize| e.min(idx)));
@@ -548,7 +549,7 @@ pub struct PathPattern<'a> {
 
 /// Check disjointness of declared open URL patterns in source order.
 pub fn check_path_patterns(rows: &[PathPattern<'_>]) -> Result<(), Refusal> {
-    check_patterns(rows, false)
+    check_patterns(rows, true)
 }
 
 /// A plain literal needs no escaping in a route pattern (RFC 3986 §2.3).
@@ -579,7 +580,7 @@ pub fn check_reserved_path_patterns(rows: &[PathPattern<'_>]) -> Result<(), Refu
 
 fn check_patterns(rows: &[PathPattern<'_>], reserved: bool) -> Result<(), Refusal> {
     if !rows.iter().any(|r| r.pattern.contains('%')) {
-        return index_patterns(rows, reserved, |row| *row, |_| true, |_, _, _| {});
+        return index_patterns(rows, reserved, |row| *row, |_| true, |_, _, _| {}).map(drop);
     }
     let mut keys = Vec::with_capacity(rows.len());
     for &row in rows {
@@ -597,6 +598,7 @@ fn check_patterns(rows: &[PathPattern<'_>], reserved: bool) -> Result<(), Refusa
         |_| true,
         |_, _, _| {},
     )
+    .map(drop)
 }
 
 fn segment_overlaps(a: PathPattern<'_>, sx: &str, b: PathPattern<'_>, sy: &str) -> bool {
@@ -667,7 +669,7 @@ fn index_patterns<'a, T>(
     pattern_of: impl Fn(&'a T) -> PathPattern<'a>,
     open: impl Fn(&T) -> bool,
     mut accepted: impl FnMut(usize, &[&'a str], usize),
-) -> Result<(), Refusal> {
+) -> Result<bool, Refusal> {
     let has_typed_params = rows
         .iter()
         .any(|r| pattern_of(r).params.iter().any(|p| p.kind != Kind::Text));
@@ -675,6 +677,7 @@ fn index_patterns<'a, T>(
         && !has_typed_params
         && rows.iter().all(|r| plain_pattern(pattern_of(r).pattern));
     let mut shapes = Shapes::default();
+    let mut reserved_overlap = false;
     for (i, item) in rows.iter().enumerate() {
         let row = pattern_of(item);
         if !row.pattern.starts_with('/') {
@@ -696,10 +699,14 @@ fn index_patterns<'a, T>(
                     let b = pattern_of(b);
                     let y: Vec<_> = parts(b.pattern).collect();
                     let captures = |p: &&str| p.starts_with(':');
-                    // The first unequal bit is the edge the trie tries first.
+                    // An earlier row reserves a shared path when it is a full literal, or has a literal opposite
+                    // one of this row's captures (upstream's literal-first order needs that at the first unequal bit
+                    // and plain untyped patterns; anime-club tables have typed params and later differences).
                     let reserved = after_literals
                         && (!y.iter().any(captures)
-                            || ordered && y.iter().map(captures).lt(pattern.iter().map(captures)));
+                            || ordered && y.iter().map(captures).lt(pattern.iter().map(captures))
+                            || pattern.len() == y.len()
+                                && pattern.iter().zip(&y).any(|(sx, sy)| captures(sx) && !captures(sy)));
                     !reserved
                         && pattern.len() == y.len()
                         && pattern
@@ -710,11 +717,14 @@ fn index_patterns<'a, T>(
             if truly_overlaps {
                 return Err(invalid_table(row.name));
             }
+            if after_literals {
+                reserved_overlap = true;
+            }
             let _ = insert(&mut shapes, &pattern, Shape::from_parts(&pattern), || {});
         }
         accepted(i, &pattern, visits);
     }
-    Ok(())
+    Ok(reserved_overlap)
 }
 
 /// An absolute route pattern has one part per segment and none at the root.
@@ -778,6 +788,10 @@ impl<'a> Routes<'a> {
     }
 
     fn checked(rows: &'a [Route<'a>], mut index: RouteIndex<'a>) -> Result<Self, Refusal> {
+        // A full literal declared before a capture always reserves that one path: lookup keeps the earliest row, and a
+        // destination naming it through the capture is refused. Tables with tabs or static pages (anime-club's /shop
+        // literals before /shop/:category) need it as much as plain ones.
+        index.reserve_literals = true;
         for (i, row) in rows.iter().enumerate() {
             index.names.entry(row.name).or_insert(i);
         }
@@ -874,7 +888,7 @@ impl<'a> Routes<'a> {
         index.patterns.push(PatternNode::default());
         let pages = core::mem::take(&mut index.pages);
         check_static_paths(rows, &pages)?;
-        index_patterns(
+        index.has_reserved_overlap = index_patterns(
             rows,
             index.reserve_literals,
             |row| PathPattern {
@@ -1026,7 +1040,7 @@ impl<'a> Routes<'a> {
                 ));
             }
         }
-        if self.index.reserve_literals && row.pattern.contains(':') {
+        if self.index.has_reserved_overlap && row.pattern.contains(':') {
             let owned: Vec<Cow<'_, str>> = parts(row.pattern)
                 .map(|part| match part.strip_prefix(':') {
                     Some(name) => match &params[name] {
@@ -1176,10 +1190,11 @@ fn overlapping_patterns_refuse_the_later_row_in_either_order() {
         test_route("one", "/fixed/:id", &ID),
         test_route("two", "/:id/fixed", &ID),
     ];
+    // Every table reserves an earlier literal (location-reserved-literals), so
+    // /fixed/:id before /:id/fixed (or vice versa) lets the earlier route win /fixed/fixed.
     for pair in [rows.clone(), [rows[1].clone(), rows[0].clone()]] {
-        let error = Routes::new(&pair).unwrap_err();
-        assert_eq!(error.reason, Reason::Table);
-        assert_eq!(error.detail, pair[1].name);
+        let table = Routes::new(&pair).unwrap();
+        assert_eq!(table.open("/fixed/fixed").unwrap().destination().route(), pair[0].name);
     }
 }
 
