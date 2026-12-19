@@ -256,6 +256,8 @@ pub(crate) fn compile_publication_in(
         if matches!(target, Some("ios" | "macos")) && file.collections().is_empty() {
             exact_module_schema::local::bind_apple_calls(&mut file, target == Some("ios"));
         }
+        sources.target_platform = target.map(str::to_owned);
+        cx.target_platform = sources.target_platform.clone();
         // All shipping targets (`CoreEngine` on Apple/Android/Desktop and `exact-static-web`)
         // execute Format-6 `FRAMES_FORMAT_DIGEST` framed components natively (`LLP 1243.002` D2/D3).
         // Collection-port builds still keep components inline inside `CollectionPlan` (via
@@ -901,6 +903,7 @@ fn compile_file_lowered_with_holes<'a>(
         profile,
         tier,
         declared_views: declared_views.clone(),
+        target_platform: cx.target_platform.clone(),
     });
     if let Some(key) = &cache_key {
         if let Some(last) = cx
@@ -981,6 +984,7 @@ fn compile_file_lowered_with_holes<'a>(
         observe_icon_paths: cx.observed_paths.is_some() || cache_key.is_some(),
         capture_framing_census: false,
         record_reads: cache_key.is_some(),
+        target_platform: cx.target_platform.clone(),
     };
     let mut capture_slot = (cx.retention.is_some() || lower_options.observe_icon_paths)
         .then(contract_lower::LowerCapture::default);

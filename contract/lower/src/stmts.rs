@@ -374,15 +374,20 @@ impl Lowerer<'_> {
                 otherwise,
                 ..
             } => {
-                expr::compile(self, asm, cond, scope, locals)?;
-                let els = asm.label();
-                let end = asm.label();
-                asm.jump_if_false(els);
-                self.block(action, asm, then, scope, locals, 0)?;
-                asm.jump(end);
-                asm.place(els);
-                self.block(action, asm, otherwise, scope, locals, 0)?;
-                asm.place(end);
+                if let Some(const_cond) = crate::const_eval::eval_bool(self, cond, scope) {
+                    let live = if const_cond { then } else { otherwise };
+                    self.block(action, asm, live, scope, locals, 0)?;
+                } else {
+                    expr::compile(self, asm, cond, scope, locals)?;
+                    let els = asm.label();
+                    let end = asm.label();
+                    asm.jump_if_false(els);
+                    self.block(action, asm, then, scope, locals, 0)?;
+                    asm.jump(end);
+                    asm.place(els);
+                    self.block(action, asm, otherwise, scope, locals, 0)?;
+                    asm.place(end);
+                }
             }
             Stmt::Match {
                 subject,
