@@ -251,7 +251,7 @@ fn cases() -> Value {
                     "path" => (N::SvgPath, "path"),
                     _ => panic!("SVG scope needs a literal reference"),
                 },
-                props::Target::Button | props::Target::HtmlButton => (N::Control, "button"),
+                props::Target::Button | props::Target::HtmlButton | props::Target::RetainFocus => (N::Control, "button"),
                 props::Target::Dialog => (N::View, "dialog"),
                 props::Target::Html(tag) => (N::View, tag),
                 props::Target::Link => (N::SvgUse, "use"),
