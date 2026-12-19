@@ -139,6 +139,11 @@ pub fn compile_bundle(
         is_typescript: false,
         filename: module_name.to_string(),
         return_module_namespace: true,
+        limits: CompileLimits {
+            max_source_bytes: 32 * 1024 * 1024,
+            max_functions: PACKAGE_MAX_FUNCTIONS,
+            ..CompileLimits::default()
+        },
         ..CompileOptions::default()
     };
     let bytes = compile_module_with_exports(input.source, &opts)
