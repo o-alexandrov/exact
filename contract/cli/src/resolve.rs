@@ -658,7 +658,8 @@ fn package(
             .get_or_insert_with(|| declared(policy.as_deref_mut(), dir, &name, boundary))
             .as_ref()
             .and_then(|(at, version)| {
-                let path = version.as_str()?.strip_prefix("file:")?;
+                let v = version.as_str()?;
+                let path = v.strip_prefix("file:").or_else(|| v.strip_prefix("link:"))?;
                 at.join(path).join("package.json").canonicalize().ok()
             });
         if linked.as_deref() != Some(&manifest) {
