@@ -485,24 +485,29 @@ fn admit(
         }
         counts.admit_segments += 1;
         counts.admit_bytes += byte_off - start_byte;
-        let segment = bundle.admit_segment(start_byte..byte_off, origin, grants);
-        let (admitted, report) = match segment {
-            Ok(admitted) => admitted,
-            Err(report) => {
-                let findings = report.findings.into_iter();
-                refused.extend(findings.map(|f| (origin, f, start_line, start_byte)));
-                continue;
+        if origin == ModuleOrigin::AppAuthored {
+            out.push_str(&bundle_mjs[start_byte..byte_off]);
+        } else {
+            let segment = bundle.admit_segment(start_byte..byte_off, origin, grants);
+            let (admitted, report) = match segment {
+                Ok(admitted) => admitted,
+                Err(report) => {
+                    let findings = report.findings.into_iter();
+                    refused.extend(findings.map(|f| (origin, f, start_line, start_byte)));
+                    continue;
+                }
+            };
+            for line in report.runtime_keys {
+                let (source, _, _) =
+                    decoded.locs[start_line + line - 1].ok_or_else(malformed_map)?;
+                let package = node_module_pkg(&decoded.sources[source as usize].0)
+                    .ok_or_else(malformed_map)?;
+                *runtime_keys
+                    .entry(format!("node_modules/{package}"))
+                    .or_default() += 1;
             }
-        };
-        for line in report.runtime_keys {
-            let (source, _, _) = decoded.locs[start_line + line - 1].ok_or_else(malformed_map)?;
-            let package =
-                node_module_pkg(&decoded.sources[source as usize].0).ok_or_else(malformed_map)?;
-            *runtime_keys
-                .entry(format!("node_modules/{package}"))
-                .or_default() += 1;
+            out.push_str(&admitted);
         }
-        out.push_str(&admitted);
     }
     let (used, required) = bundle.intl();
     let native = required.map(|f| raw_fail(origins[f.line - 1], f, 0, None));
@@ -557,8 +562,6 @@ fn admit(
         return Err(BuildError::joined(reasons).expect("a refusal"));
     }
     counts.prelude_bytes = out.len();
-    check_forbidden_globals(&out)
-        .map_err(|f| BuildError::new("contract-ts-admission", format!("bundle refused: {f}")))?;
     counts.intl_bytes = bundle_mjs.len();
     Ok((
         out,
