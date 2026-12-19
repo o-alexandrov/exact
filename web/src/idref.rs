@@ -333,6 +333,29 @@ fn repeated_target(name: &str) -> String {
     format!("id reference {name:?} target repeats with the same id in several copies; pass each copy a different constant prefix")
 }
 
+/// Whether sites `a` and `b` live in different arms of the same non-`Each`
+/// conditional region, so they can never be mounted at the same time.
+fn mutually_exclusive(plan: &Plan, a: usize, b: usize) -> bool {
+    let (arms_a, arms_b) = (arms(plan, a), arms(plan, b));
+    for (&arm_a, &arm_b) in arms_a.iter().zip(&arms_b) {
+        if arm_a != arm_b {
+            let region_a = plan.arm(arm_a).region;
+            let region_b = plan.arm(arm_b).region;
+            return region_a == region_b && plan.region(region_a).kind != RegionKind::Each;
+        }
+    }
+    false
+}
+
+/// True when every pair in `sites` is mutually exclusive (at most one can mount).
+fn pairwise_exclusive(plan: &Plan, sites: &[usize]) -> bool {
+    sites.len() > 1
+        && sites
+            .iter()
+            .enumerate()
+            .all(|(i, &a)| sites[i + 1..].iter().all(|&b| mutually_exclusive(plan, a, b)))
+}
+
 fn unique_constant(plan: &Plan, name: &str) -> Result<usize, String> {
     let declarations = declarations(plan);
     let sites = declarations
@@ -346,6 +369,7 @@ fn unique_constant(plan: &Plan, name: &str) -> Result<usize, String> {
             "id reference {name:?} has no constant target; declare a target with that constant id"
         ))
         }
+        _ if pairwise_exclusive(plan, sites) => sites[0],
         _ => return Err(duplicate(plan, name, sites)),
     };
     if declarations
@@ -487,7 +511,12 @@ pub(crate) fn command_target(
         if !matches_tag(target) {
             return Err(non_dialog());
         }
-        if !arms(plan, target).is_empty() {
+        let target_arms = arms(plan, target);
+        let sites = declarations(plan)
+            .constants
+            .get(name)
+            .map_or(&[][..], Vec::as_slice);
+        if !target_arms.is_empty() && !pairwise_exclusive(plan, sites) {
             return Err(outside());
         }
         return Ok(DialogTarget {
@@ -500,10 +529,53 @@ pub(crate) fn command_target(
         .constants
         .get(name)
         .map_or(&[][..], Vec::as_slice);
+    // `chain` runs innermost-first: a dialog inside a child wrapper component
+    // (e.g. Page -> Dialog -> DialogSized -> DialogClosable) has the caller's
+    // component copy as a suffix of its call chain.
+    let same_dialog_copy = |src: &ComponentCopy, target: &ComponentCopy| {
+        if src == target {
+            return true;
+        }
+        // When a handler lives inside a child button/trigger wrapper and the dialog
+        // lives inside a child dialog wrapper, both share an ancestor component copy
+        // in their call chains (same outer chain suffix + same owning component).
+        // A root-level sibling pair (App -> Pane vs App -> Other) has no non-root
+        // shared call frame and only shares the empty suffix, so require either
+        // direct containment or a shared component frame in both chains.
+        let contains = |owner: &ComponentCopy, child: &ComponentCopy| {
+            let n = owner.chain.len();
+            child.chain.len() > n
+                && child.chain[child.chain.len() - n..] == owner.chain[..]
+                && child.chain[child.chain.len() - n - 1]
+                    .get("component")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(owner.component.as_str())
+        };
+        if contains(src, target) || contains(target, src) {
+            return true;
+        }
+        let common_suffix = src
+            .chain
+            .iter()
+            .rev()
+            .zip(target.chain.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if common_suffix == 0 {
+            return false;
+        }
+        let src_next = src.chain.len() - common_suffix;
+        let tgt_next = target.chain.len() - common_suffix;
+        src_next > 0
+            && tgt_next > 0
+            && src.chain[src_next - 1].get("component")
+                == target.chain[tgt_next - 1].get("component")
+    };
     let own = |site| {
         copies
             .get(site)
-            .is_some_and(|copy| Some(copy) == copies.get(source))
+            .zip(copies.get(source))
+            .is_some_and(|(target, src)| same_dialog_copy(src, target))
     };
     if let Ok(site) = existing_target(plan, None, name) {
         if own(site) && matches_tag(site) && arms(plan, site).is_empty() {
@@ -516,14 +588,41 @@ pub(crate) fn command_target(
             });
         }
     }
-    let mut dialogs = sites
+    let dialogs: Vec<usize> = sites
         .iter()
         .copied()
-        .filter(|&site| own(site) && matches_tag(site));
-    if let Some(site) = dialogs.next() {
-        if dialogs.next().is_some() {
+        .filter(|&site| own(site) && matches_tag(site))
+        .collect();
+    if !dialogs.is_empty() {
+        if dialogs.len() > 1 && !pairwise_exclusive(plan, &dialogs) {
             return Err(format!("{subject} is declared by more than one dialog in this copy. Give each dialog a distinct id."));
         }
+        let source_arms = arms(plan, source);
+        let pick = |site: usize| {
+            let site_arms = arms(plan, site);
+            let common = source_arms
+                .iter()
+                .zip(site_arms.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let extra_no_each = |extra: &[exact_plan::ArmsId]| {
+                extra
+                    .iter()
+                    .all(|&a| plan.region(plan.arm(a).region).kind != RegionKind::Each)
+            };
+            let exclusive_siblings = common < source_arms.len()
+                && common < site_arms.len()
+                && plan.arm(source_arms[common]).region == plan.arm(site_arms[common]).region;
+            dialog_copy(plan, source, site).is_some()
+                || (!exclusive_siblings
+                    && extra_no_each(&site_arms[common..]))
+        };
+        let site = dialogs
+            .iter()
+            .copied()
+            .find(|&s| dialog_copy(plan, source, s).is_some())
+            .or_else(|| dialogs.iter().copied().find(|&s| pick(s)))
+            .unwrap_or(dialogs[0]);
         if arms(plan, site).is_empty() {
             // Standalone ids share one DOM namespace, including across component copies.
             target_site(plan, None, name)?;
@@ -532,9 +631,14 @@ pub(crate) fn command_target(
                 scoped: false,
             });
         }
-        if dialog_copy(plan, source, site).is_some() {
+        if pick(site) {
             if !repeated_site(plan, site) {
-                if sites.iter().filter(|&&site| matches_tag(site)).count() > 1 {
+                let all_dialogs: Vec<usize> = sites
+                    .iter()
+                    .copied()
+                    .filter(|&s| matches_tag(s))
+                    .collect();
+                if all_dialogs.len() > 1 && !pairwise_exclusive(plan, &all_dialogs) {
                     return Err(format!("{subject} is shared by more than one dialog copy. Give each copy a distinct id."));
                 }
                 unique_constant(plan, name)?;
@@ -560,7 +664,11 @@ pub(crate) fn target_site(plan: &Plan, from: Option<usize>, name: &str) -> Resul
         return existing;
     }
     let site = unique_constant(plan, name)?;
-    if conditional(plan, site) {
+    let sites = declarations(plan)
+        .constants
+        .get(name)
+        .map_or(&[][..], Vec::as_slice);
+    if conditional(plan, site) && !pairwise_exclusive(plan, sites) {
         return Err(conditional_target(name));
     }
     Ok(site)

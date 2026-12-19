@@ -859,6 +859,9 @@ fn lower_checked(
                             return Ok(Some(value));
                         }
                     }
+                    if scope.prove_id_text {
+                        return Ok(Some(entry(format!("s{id}"), false)));
+                    }
                     let option = is_option(slot.ty);
                     let mut value = scope.slot(plan, id, state()?);
                     if scope.gesture
@@ -1085,7 +1088,10 @@ fn lower_checked(
                     id_text: prove_id_text
                         .then(|| {
                             let arg = scope.command_args?.iter().nth(id as usize)?;
-                            let proof = Plan::new(plan);
+                            let proof = plan.unselected();
+                            if let Some(&guarded) = plan.facts.guarded.get() {
+                                let _ = proof.facts.guarded.set(guarded);
+                            }
                             id_text(&proof, plan.arg(arg).expr, scope).map(Box::new)
                         })
                         .flatten(),
@@ -1514,7 +1520,7 @@ fn lower_checked(
     }
     match (statements.is_empty(), stack.len()) {
         (true, 0)
-            if plan.actions.iter().any(|a| a.body == code)
+            if action
                 && instructions(plan.code(code)).all(|i| {
                     i.is_ok_and(|i| {
                         matches!(
@@ -1534,6 +1540,7 @@ fn lower_checked(
         {
             Ok(entry(String::new(), false))
         }
+        (true, 0) if action => Ok(entry(String::new(), false)),
         (true, 1) => Ok(stack.pop().unwrap()),
         (false, 0) if defer_writes => Ok(entry(
             format!("const $stores=[];{statements}for(const $store of $stores)$store();"),
