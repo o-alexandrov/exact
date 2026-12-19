@@ -71,7 +71,7 @@ pub struct Fonts {
     /// Bundled font face sources keyed by declared family alias name (`Wave 5a B6`).
     bundled_families: HashMap<String, Vec<BundledFaceSpec>>,
     /// Lazily loaded bundled font files keyed by relative resource path.
-    bundled_face_ids: HashMap<String, Option<u32>>,
+    bundled_face_ids: HashMap<(String, u16), Option<u32>>,
     /// Lazily resolved `(stack_idx, italic, weight)` face indices for custom stacks.
     custom_resolved: HashMap<(u16, bool, u16), u32>,
     sized: HashMap<FontId, CtFont>,
@@ -168,25 +168,36 @@ impl Fonts {
             slant_penalty + dist
         })?;
         let source = best.source.clone();
-        if let Some(cached) = self.bundled_face_ids.get(&source) {
+        let variable = best.weight_max > best.weight;
+        let cache_key = (source.clone(), if variable { want_w } else { 0 });
+        if let Some(cached) = self.bundled_face_ids.get(&cache_key) {
             return cached.map(FontId);
         }
         let loaded = CtFont::main_bundle_resources_dir().and_then(|res| {
             let rel = source.trim_start_matches("./").trim_start_matches('/');
             let full = res.join(rel);
-            let ttf = full.with_extension("ttf");
-            let font = std::fs::read(&ttf)
-                .ok()
-                .and_then(|bytes| CtFont::from_bytes(&bytes, 16.))
-                .or_else(|| {
-                    let bytes = std::fs::read(&full).ok()?;
-                    CtFont::from_bytes(&bytes, 16.)
-                })?;
+            let is_woff2 = full
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("woff2"));
+            let chosen = if is_woff2 {
+                let ttf = full.with_extension("ttf");
+                if ttf.is_file() { ttf } else { full }
+            } else {
+                full
+            };
+            let bytes = std::fs::read(&chosen).ok()?;
+            let base = CtFont::from_bytes(&bytes, 16.)?;
+            let font = if variable {
+                base.with_weight_variation(want_w).unwrap_or(base)
+            } else {
+                base
+            };
             let ps = font.postscript_name();
             let id = self.push(if ps.is_empty() { source.clone() } else { ps }, font);
             Some(id.0)
         });
-        self.bundled_face_ids.insert(source, loaded);
+        self.bundled_face_ids.insert(cache_key, loaded);
         loaded.map(FontId)
     }
 

@@ -542,6 +542,40 @@ impl CtFont {
             font.expect("a styled system font")
         }
     }
+    /// Apply a CSS `wght` variation coordinate (100..=900) to a variable font.
+    pub(crate) fn with_weight_variation(&self, weight: u16) -> Option<Self> {
+        let axis: i32 = 0x7767_6874;
+        let coord: f64 = f64::from(weight.clamp(100, 900));
+        unsafe {
+            let key = CfNumber::own(CFNumberCreate(
+                std::ptr::null(),
+                kCFNumberSInt32Type,
+                (&raw const axis).cast(),
+            ))?;
+            let val = CfNumber::own(CFNumberCreate(
+                std::ptr::null(),
+                kCFNumberFloat64Type,
+                (&raw const coord).cast(),
+            ))?;
+            let variation = CfDictionary::new(&[(key.object(), val.object())]);
+            let attrs = CfDictionary::new(&[(
+                Ref::constant(kCTFontVariationAttribute),
+                variation.object(),
+            )]);
+            let desc = CTFontDescriptorCreateWithAttributes(attrs.0.as_ptr());
+            if desc.is_null() {
+                return None;
+            }
+            let font = Self::own(CTFontCreateCopyWithAttributes(
+                self.0.as_ptr(),
+                0.,
+                std::ptr::null(),
+                desc,
+            ));
+            CFRelease(desc);
+            font
+        }
+    }
     /// The system's emphasized interface font.
     pub fn system_emphasized(size: f64) -> Self {
         Self::ui_font(kCTFontUIFontEmphasizedSystem, size)

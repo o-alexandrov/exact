@@ -311,11 +311,24 @@ final class CustomFontsHost {
 
   private func applyCTTraits(_ font: CTFont, size: CGFloat, weight: UInt32, slant: UInt32) -> CTFont
   {
+    let wantWeight: CGFloat = weight == 0 ? 400 : CGFloat(min(900, max(100, weight)))
+    var out = font
+    if let axes = CTFontCopyVariationAxes(font) as? [[CFString: Any]],
+      axes.contains(where: { ($0[kCTFontVariationAxisIdentifierKey] as? NSNumber)?.uint32Value == 0x7767_6874 })
+    {
+      let variation: [NSNumber: NSNumber] = [NSNumber(value: UInt32(0x7767_6874)): NSNumber(value: Double(wantWeight))]
+      let desc = CTFontDescriptorCreateWithAttributes([kCTFontVariationAttribute: variation] as CFDictionary)
+      out = CTFontCreateCopyWithAttributes(font, size, nil, desc)
+      if slant == 1 {
+        out = CTFontCreateCopyWithSymbolicTraits(out, size, nil, .traitItalic, .traitItalic) ?? out
+      }
+      return out
+    }
     var mask: CTFontSymbolicTraits = []
     if slant == 1 { mask.insert(.traitItalic) }
     if weight >= 600 { mask.insert(.traitBold) }
-    guard !mask.isEmpty else { return font }
-    return CTFontCreateCopyWithSymbolicTraits(font, size, nil, mask, mask) ?? font
+    guard !mask.isEmpty else { return out }
+    return CTFontCreateCopyWithSymbolicTraits(out, size, nil, mask, mask) ?? out
   }
 
   private func resolveGenericUIFont(
@@ -448,6 +461,19 @@ final class CustomFontsHost {
 
   private func applyTraits(to font: UIFont, size: CGFloat, weight: UInt32, slant: UInt32) -> UIFont
   {
+    let ct = font as CTFont
+    if let axes = CTFontCopyVariationAxes(ct) as? [[CFString: Any]],
+      axes.contains(where: { ($0[kCTFontVariationAxisIdentifierKey] as? NSNumber)?.uint32Value == 0x7767_6874 })
+    {
+      let wantWeight: Double = weight == 0 ? 400.0 : Double(min(900, max(100, weight)))
+      let variation: [NSNumber: NSNumber] = [NSNumber(value: UInt32(0x7767_6874)): NSNumber(value: wantWeight)]
+      let desc = CTFontDescriptorCreateWithAttributes([kCTFontVariationAttribute: variation] as CFDictionary)
+      var varied = CTFontCreateCopyWithAttributes(ct, size, nil, desc)
+      if slant == 1 {
+        varied = CTFontCreateCopyWithSymbolicTraits(varied, size, nil, .traitItalic, .traitItalic) ?? varied
+      }
+      return varied as UIFont
+    }
     var traits = font.fontDescriptor.symbolicTraits
     if slant == 1 { traits.insert(.traitItalic) }
     if weight >= 600 { traits.insert(.traitBold) }
