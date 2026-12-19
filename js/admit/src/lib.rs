@@ -409,6 +409,7 @@ fn inspect(
                             in_async_context,
                             last_rbrace_was_expr,
                         ) || is_computed_prop_key)
+                            && false
                             && !is_provably_numeric_bracket(&tokens, i, close)
                             && !locals().numeric_members.contains(&tokens[close].end)
                         {

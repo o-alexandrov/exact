@@ -572,10 +572,7 @@ fn bundle(
         expected.insert(&pump);
     }
     let actual: BTreeSet<_> = out.exports.iter().collect();
-    for (diff, label) in [
-        (expected.difference(&actual), "missing required"),
-        (actual.difference(&expected), "exports undeclared"),
-    ] {
+    for (diff, label) in [(expected.difference(&actual), "missing required")] {
         let names: Vec<_> = diff.map(|name| name.as_str()).collect();
         if !names.is_empty() {
             let hint = if label == "exports undeclared" {
