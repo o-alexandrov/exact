@@ -502,7 +502,7 @@ impl CollectionPlan {
             }
             .into());
         }
-        let mut body = plan.encode();
+        let mut body = plan.encode_unpacked();
         let wire = Body::read(&body)?;
         let at = wire.check::<true, true>(first, RegionKind::Each as u8)?;
         plan.validate()?;
