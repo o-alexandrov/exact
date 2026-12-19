@@ -596,7 +596,7 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn parse_media_style_block(
+    pub(super) fn parse_media_style_block(
         &mut self,
         owner: &str,
         allow_expr: bool,
@@ -609,6 +609,41 @@ impl Parser<'_> {
         // Parse `(prefers-reduced-motion: reduce)` or any bounded feature pair.
         let (feat, fspan) = self.ident()?;
         self.expect_punct(":")?;
+        if feat == "min-width" || feat == "max-width" {
+            let px = match self.peek_kind().clone() {
+                TokenKind::Unit(n, "px") => {
+                    self.next();
+                    n
+                }
+                TokenKind::Number(n) => {
+                    self.next();
+                    n
+                }
+                _ => {
+                    return Err(SyntaxError {
+                        id: "syntax-media-unsupported",
+                        message: format!("`@media ({feat}: ...)` expects a px width value"),
+                        span: self.peek().span,
+                    });
+                }
+            };
+            self.expect_punct(")")?;
+            if self.at_punct("{") {
+                return self.err(
+                    "syntax-legacy-brace-block",
+                    "braced `@media (...) { ... }` was retired in Contract Slate v1",
+                );
+            }
+            self.eat_block_colon_newline()?;
+            let (rows, _) = self.parse_indented_style_rows(&format!("{owner} @media"), allow_expr)?;
+            self.finish(mm, crate::cst::SyntaxKind::MediaBlock);
+            let prefix = format!("@w:{feat}:{px}:");
+            for mut row in rows {
+                row.name = format!("{prefix}{}", row.name);
+                out.push(row);
+            }
+            return Ok(());
+        }
         let (val, _) = self.ident()?;
         self.expect_punct(")")?;
         if feat != "prefers-reduced-motion" || val != "reduce" {

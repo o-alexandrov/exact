@@ -638,11 +638,18 @@ fn collect_applied_styles(file: &File) -> BTreeSet<String> {
 /// If any applied style carries non-empty `reduced_motion`, reuse or synthesize
 /// `resource @exact_rm = exactViewport() as shape @ExactRM` on `file.components[0]`.
 fn ensure_reduced_motion_resource(file: &mut File) -> Option<String> {
-    if !file.styles.iter().any(|s| !s.reduced_motion.is_empty()) {
+    let node_has_media = file.components.iter().any(|c| {
+        Node::walk(&c.view).any(|n| match n {
+            Node::Element { attrs, .. } => attrs.iter().any(|a| a.name.starts_with("@w:")),
+            _ => false,
+        })
+    });
+    if !node_has_media && !file.styles.iter().any(|s| !s.reduced_motion.is_empty()) {
         return None;
     }
     let applied = collect_applied_styles(file);
-    let needed = file
+    let needed = node_has_media
+        || file
         .styles
         .iter()
         .any(|s| !s.reduced_motion.is_empty() && applied.contains(&s.name));
@@ -650,28 +657,31 @@ fn ensure_reduced_motion_resource(file: &mut File) -> Option<String> {
         return None;
     }
     let root = file.components.first()?;
-    // Reuse an existing root `exactViewport` resource if its shape already declares `prefersReducedMotion: bool`.
-    for r in &root.resources {
-        if r.source == "exactViewport" {
-            if let TypeExpr::Named(sname, _) = &r.shape {
-                let has_field = file.shapes.iter().any(|sh| {
-                    sh.name == *sname && sh.fields.iter().any(|f| f.name == "prefersReducedMotion")
-                });
-                if has_field {
-                    return Some(r.name.clone());
-                }
-            }
-        }
-    }
+    let needs_width = node_has_media
+        || file.styles.iter().any(|s| s.reduced_motion.iter().any(|a| a.name.starts_with("@w:")));
+    let needs_rm = file.styles.iter().any(|s| s.reduced_motion.iter().any(|a| !a.name.starts_with("@w:")));
+    // Always synthesize `@exact_rm` as an exactViewport resource so every component can reference it
+    // (inlining allows root `@exact_rm` references from normalized styles and nodes).
     let span = root.span;
     if !file.shapes.iter().any(|sh| sh.name == EXACT_RM_SHAPE) {
-        file.shapes.push(ShapeDecl {
-            name: EXACT_RM_SHAPE.into(),
-            fields: vec![Field {
+        let mut fields = Vec::new();
+        if needs_rm {
+            fields.push(Field {
                 name: "prefersReducedMotion".into(),
                 ty: TypeExpr::Named("bool".into(), span),
                 span,
-            }],
+            });
+        }
+        if needs_width {
+            fields.push(Field {
+                name: "width".into(),
+                ty: TypeExpr::Named("number".into(), span),
+                span,
+            });
+        }
+        file.shapes.push(ShapeDecl {
+            name: EXACT_RM_SHAPE.into(),
+            fields,
             span,
         });
     }
@@ -703,17 +713,41 @@ fn fold_reduced_motion_styles(file: &mut File, rm_res: &str) {
         }
         let rms = std::mem::take(&mut style.reduced_motion);
         for rm in rms {
-            let cond = Expr::Binary(
-                BinOp::Eq,
-                Box::new(Expr::Member(
-                    Box::new(Expr::Ident(rm_res.to_string(), rm.span)),
-                    "prefersReducedMotion".into(),
-                    rm.span,
-                )),
-                Box::new(Expr::Bool(true, rm.span)),
-                rm.span,
-            );
-            if let Some(existing) = style.attrs.iter_mut().find(|a| a.name == rm.name) {
+            let (attr_name, cond) = if let Some(rest) = rm.name.strip_prefix("@w:") {
+                let mut parts = rest.splitn(3, ':');
+                let kind = parts.next().unwrap_or("min-width");
+                let px: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                let actual = parts.next().unwrap_or("").to_string();
+                let op = if kind == "max-width" { BinOp::Le } else { BinOp::Ge };
+                (
+                    actual,
+                    Expr::Binary(
+                        op,
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident(rm_res.to_string(), rm.span)),
+                            "width".into(),
+                            rm.span,
+                        )),
+                        Box::new(Expr::Number(px, rm.span)),
+                        rm.span,
+                    ),
+                )
+            } else {
+                (
+                    rm.name.clone(),
+                    Expr::Binary(
+                        BinOp::Eq,
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident(rm_res.to_string(), rm.span)),
+                            "prefersReducedMotion".into(),
+                            rm.span,
+                        )),
+                        Box::new(Expr::Bool(true, rm.span)),
+                        rm.span,
+                    ),
+                )
+            };
+            if let Some(existing) = style.attrs.iter_mut().find(|a| a.name == attr_name) {
                 let v_base = existing.value.clone();
                 existing.value = Expr::Ternary(
                     Box::new(cond),
@@ -723,7 +757,7 @@ fn fold_reduced_motion_styles(file: &mut File, rm_res: &str) {
                 );
             } else {
                 style.attrs.push(Attr {
-                    name: rm.name,
+                    name: attr_name,
                     value: Expr::Ternary(
                         Box::new(cond),
                         Box::new(rm.value),
@@ -734,6 +768,88 @@ fn fold_reduced_motion_styles(file: &mut File, rm_res: &str) {
                     written: rm.written,
                 });
             }
+        }
+    }
+    for c in &mut file.components {
+        fold_node_media_attrs(&mut c.view, rm_res);
+    }
+}
+
+fn fold_node_media_attrs(nodes: &mut [Node], rm_res: &str) {
+    for node in nodes {
+        match node {
+            Node::Element { attrs, children, .. } => {
+                if attrs.iter().any(|a| a.name.starts_with("@w:")) {
+                    let old = std::mem::take(attrs);
+                    let mut media = Vec::new();
+                    for a in old {
+                        if a.name.starts_with("@w:") {
+                            media.push(a);
+                        } else {
+                            attrs.push(a);
+                        }
+                    }
+                    for rm in media {
+                        let rest = &rm.name[3..];
+                        let mut parts = rest.splitn(3, ':');
+                        let kind = parts.next().unwrap_or("min-width");
+                        let px: f64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+                        let actual = parts.next().unwrap_or("").to_string();
+                        let op = if kind == "max-width" { BinOp::Le } else { BinOp::Ge };
+                        let cond = Expr::Binary(
+                            op,
+                            Box::new(Expr::Member(
+                                Box::new(Expr::Ident(rm_res.to_string(), rm.span)),
+                                "width".into(),
+                                rm.span,
+                            )),
+                            Box::new(Expr::Number(px, rm.span)),
+                            rm.span,
+                        );
+                        if let Some(existing) = attrs.iter_mut().find(|a| a.name == actual) {
+                            let v_base = existing.value.clone();
+                            existing.value = Expr::Ternary(
+                                Box::new(cond),
+                                Box::new(rm.value),
+                                Box::new(v_base),
+                                rm.span,
+                            );
+                        } else {
+                            attrs.push(Attr {
+                                name: actual,
+                                value: Expr::Ternary(
+                                    Box::new(cond),
+                                    Box::new(rm.value),
+                                    Box::new(Expr::None(rm.span)),
+                                    rm.span,
+                                ),
+                                span: rm.span,
+                                written: rm.written,
+                            });
+                        }
+                    }
+                }
+                fold_node_media_attrs(children, rm_res);
+            }
+            Node::Use { children, .. } => fold_node_media_attrs(children, rm_res),
+            Node::When { then, otherwise, .. } => {
+                fold_node_media_attrs(then, rm_res);
+                fold_node_media_attrs(otherwise, rm_res);
+            }
+            Node::Each { body, .. }
+            | Node::Let { body, .. }
+            | Node::WithStyle { body, .. }
+            | Node::Section { body, .. } => fold_node_media_attrs(body, rm_res),
+            Node::Match { some, none, .. } => {
+                fold_node_media_attrs(&mut some.1, rm_res);
+                fold_node_media_attrs(none, rm_res);
+            }
+            Node::MatchArms { arms, .. } => {
+                for arm in arms {
+                    fold_node_media_attrs(&mut arm.body, rm_res);
+                }
+            }
+            _ => {}
         }
     }
 }
