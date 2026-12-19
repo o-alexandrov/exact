@@ -13,7 +13,7 @@ pub(crate) use simdutf8::compat::from_utf8;
 /// Most rows, strings, or pool bytes one count may announce; a hostile count
 /// is refused before anything is allocated from it. 64 Mi: a large app's code
 /// pool passes 16 MiB, and `count` also refuses any count over the bytes left.
-pub const MAX_COUNT: usize = 1 << 26;
+pub const MAX_COUNT: usize = 1 << 29;
 
 /// Most elements reserved up front from an announced count; a larger count
 /// grows the vector as elements actually decode, so a short payload cannot
