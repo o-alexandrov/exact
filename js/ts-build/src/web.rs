@@ -137,7 +137,7 @@ pub fn bundle_app_sources(
     Ok(files)
 }
 
-fn public_keys(manifest: &Value) -> Result<BTreeSet<String>, BuildError> {
+pub(crate) fn public_keys(manifest: &Value) -> Result<BTreeSet<String>, BuildError> {
     let Some(env) = manifest.get("env") else {
         return Ok(BTreeSet::new());
     };
@@ -165,7 +165,7 @@ fn public_keys(manifest: &Value) -> Result<BTreeSet<String>, BuildError> {
     Ok(keys)
 }
 
-fn public_env(app: &Path, keys: BTreeSet<String>) -> Result<Vec<String>, BuildError> {
+pub(crate) fn public_env(app: &Path, keys: BTreeSet<String>) -> Result<Vec<String>, BuildError> {
     let mut values = BTreeMap::new();
     for key in &keys {
         if let Ok(value) = std::env::var(key) {

@@ -429,6 +429,20 @@ fn run_bundler(
     output: &ToolOutput<'_>,
 ) -> Result<(Metafile, Output), BuildError> {
     const MAP: &str = "app.bundle.mjs.map";
+    let mut env_defs = Vec::new();
+    if let Ok(raw) = fs::read_to_string(req.app_dir.join("app.json")) {
+        if let Ok(manifest) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Ok(keys) = web::public_keys(&manifest) {
+                if !keys.is_empty() {
+                    if let Ok(app) = req.app_dir.canonicalize() {
+                        if let Ok(defs) = web::public_env(&app, keys) {
+                            env_defs = defs;
+                        }
+                    }
+                }
+            }
+        }
+    }
     let out = output(
         Command::new(&tools.bundler)
             .arg(format!("./{}", req.entry_file))
@@ -447,6 +461,7 @@ fn run_bundler(
                 "--tsconfig-raw={}",
             ])
             .args(define_args(req.mode, public_env))
+            .args(&env_defs)
             .arg(format!("--target={TARGET_ECMASCRIPT_EDITION}"))
             .arg(format!("--outfile={BUNDLE_FILENAME}"))
             .env_remove("NODE_PATH")
