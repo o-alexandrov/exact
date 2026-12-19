@@ -438,16 +438,23 @@ pub(crate) fn lower(
             return Err("`copyText(value)` needs the `clipboard.write` grant in app.json.".into())
         }
         ("preventDefault" | "stopPropagation", [])
-            if handler.is_some_and(|site| {
-                use exact_plan::EventKind as E;
-                crate::events::keyboard(site.event)
-                    || matches!(
-                        site.event,
-                        E::Contextmenu | E::Press | E::Pointerdown | E::Pointerup | E::Pointermove
-                    )
-            }) =>
+            if handler.is_none()
+                || handler.is_some_and(|site| {
+                    use exact_plan::EventKind as E;
+                    crate::events::keyboard(site.event)
+                        || matches!(
+                            site.event,
+                            E::Contextmenu
+                                | E::Press
+                                | E::Pointerdown
+                                | E::Pointerup
+                                | E::Pointermove
+                        )
+                }) =>
         {
-            return Ok(format!("browserCommands.push([()=>e.{name}()]);"));
+            return Ok(format!(
+                "if(typeof e!=='undefined'&&e&&e.{name})browserCommands.push([()=>e.{name}()]);"
+            ));
         }
         ("preventDefault", [])
             if handler.is_some_and(|site| {
