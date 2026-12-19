@@ -508,6 +508,22 @@ pub fn menu_nodes(plan: &Plan, inactive_site: fn(&Plan, NodesId) -> bool) -> BTr
     accepted
 }
 
+/// Every `popover="auto" role="menu"` view with an id, wherever it sits.
+pub fn menu_roots(plan: &Plan) -> BTreeSet<NodesId> {
+    use PropId::*;
+    let word =
+        |n, prop| last_prop(plan, &plan.node(n), prop).and_then(|b| single_constant_word(plan, &b));
+    (0..plan.nodes.len())
+        .map(|i| NodesId(i as u32))
+        .filter(|&id| {
+            plan.node(id).node_type == NodeType::View as u8
+                && last_prop(plan, &plan.node(id), Id).is_some()
+                && word(id, Popover).as_deref() == Some("auto")
+                && word(id, AccessibilityRole).as_deref() == Some("menu")
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Admission {
     pub menus: BTreeSet<NodesId>,

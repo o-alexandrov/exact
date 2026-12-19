@@ -136,7 +136,10 @@ pub(crate) fn product_menus(plan: &Plan) -> crate::Result<bool> {
             return Err(crate::Failure::finding(message, &["exact", "check", "ios"]));
         }
     }
-    Ok(!admission.menus.is_empty())
+    // Permissive builds present an in-page button's role="menu" popover as the button's UIMenu (BarMenu.swift
+    // bindButtonMenu), which needs the bar menu sources too.
+    Ok(!admission.menus.is_empty()
+        || (std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() && !popovers::menu_roots(plan).is_empty()))
 }
 
 pub(crate) fn canvas_refusals(plan: &Plan, has_canvas: bool) -> Vec<String> {

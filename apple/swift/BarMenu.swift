@@ -72,6 +72,52 @@ func barMenuElements(_ host: SessionView?, _ id: UInt32, _ item: UIBarButtonItem
   }
 }
 
+// A page button whose popovertarget toggles a role="menu" popover opens it as the platform's menu, built from
+// the popover's rows when UIKit opens it, as a bar item's does. SceneControl (a plain UIControl) asks for it in
+// contextMenuInteraction(_:configurationForMenuAtLocation:); a UIButton takes it as its menu.
+@MainActor
+func bindButtonMenu(_ host: SessionView, _ view: UIView, _ node: ExactSceneNode?) {
+  guard let control = view as? UIControl else { return }
+  guard let node, let scene = host.snapshot, let target = menuTarget(scene, node.node),
+    scene.role(target) == .menu
+  else {
+    if let control = control as? SceneControl, control.menuProvider != nil {
+      control.menuProvider = nil
+      control.isContextMenuInteractionEnabled = false
+      control.showsMenuAsPrimaryAction = false
+    } else if let button = control as? UIButton, button.menu != nil {
+      button.menu = nil
+      button.showsMenuAsPrimaryAction = false
+    }
+    return
+  }
+  let (id, generation) = (node.node, node.generation)
+  let deferred = { [weak host, weak control] () -> UIMenu in
+    UIMenu(children: [
+      UIDeferredMenuElement.uncached { complete in
+        guard let host, let control, control.tag == Int(id), let snapshot = host.snapshot,
+          let parent = snapshot.node(id), parent.generation == generation,
+          let target = menuTarget(snapshot, id), let menu = snapshot.node(target)
+        else { return complete([]) }
+        let session = snapshot.header.session
+        complete(
+          menuElements(host, snapshot, menu) { live in
+            live.header.session == session && live.acceptsTarget(id, generation: generation)
+              && menuTarget(live, id) == target
+          })
+      }
+    ])
+  }
+  if let control = control as? SceneControl {
+    control.menuProvider = deferred
+    control.isContextMenuInteractionEnabled = true
+    control.showsMenuAsPrimaryAction = true
+  } else if let button = control as? UIButton {
+    button.menu = deferred()
+    button.showsMenuAsPrimaryAction = true
+  }
+}
+
 @MainActor
 func menuElements(
   _ host: SessionView, _ snapshot: Snapshot, _ menu: ExactSceneNode,
@@ -103,8 +149,8 @@ func menuElements(
       else { return false }
       return menuState(live) == state && live.name(child) == title
     }
-    if let binding: ExactSceneInvocation = snapshot.row(child, .invocation) {
-      guard allowsGroup, binding.command == 6, let inner = snapshot.node(binding.target)
+    if let binding: ExactSceneInvocation = snapshot.row(child, .invocation), binding.command == 6 {
+      guard allowsGroup, let inner = snapshot.node(binding.target)
       else { return nil }
       // A link nests its group. A bar can own sibling popovers in the same visit.
       let owner = snapshot.parent(menu.node)
@@ -124,7 +170,7 @@ func menuElements(
     let checked = state & SceneState.checked != 0
     @MainActor func deliver(_ host: SessionView) {
       guard let live = host.snapshot, valid(live), current(live),
-        live.row(child, .invocation) as ExactSceneInvocation? == nil,
+        (live.row(child, .invocation) as ExactSceneInvocation?)?.command != 6,
         let target = live.nativeTarget(child)
       else { return }
       host.nativeInput(target, .activate)
