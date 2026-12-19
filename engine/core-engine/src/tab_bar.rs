@@ -271,7 +271,8 @@ fn publish(
     for (ordinal, tab) in tabs.into_iter().enumerate() {
         let flags = u32::from(tab.selected)
             | (u32::from(tab.disabled) << 1)
-            | (u32::from(tab.is_search) << 2);
+            | (u32::from(tab.is_search) << 2)
+            | (u32::from(tab.icon_only) << 3);
         let spec = encode_tab_spec(&tab.title, &tab.symbol, &tab.badge);
         insert(
             &mut tables.sides,
@@ -300,6 +301,7 @@ struct TabSpec {
     selected: bool,
     disabled: bool,
     is_search: bool,
+    icon_only: bool,
 }
 
 /// Collect visible `role="tab"` children. Returns `None` if any visible child is not a
@@ -338,7 +340,8 @@ fn collect_tabs(
             }))
         });
 
-        let (title, symbol, badge) = extract_tab_parts(cid, reader, numbers, item_index, tables);
+        let (title, symbol, badge, icon_only) =
+            extract_tab_parts(cid, reader, numbers, item_index, tables);
         out.push(TabSpec {
             node: cid,
             title,
@@ -347,6 +350,7 @@ fn collect_tabs(
             selected,
             disabled,
             is_search,
+            icon_only,
         });
     }
     Some(out)
@@ -358,7 +362,7 @@ fn extract_tab_parts(
     numbers: &NodeNumbers,
     item_index: &BTreeMap<u32, usize>,
     tables: &Tables,
-) -> (String, String, String) {
+) -> (String, String, String, bool) {
     let mut title = String::new();
     let mut symbol = String::new();
     let mut badge = String::new();
@@ -383,7 +387,10 @@ fn extract_tab_parts(
                         if symbol.is_empty() {
                             if let Some(rest) = src.strip_prefix("symbol:") {
                                 symbol = exact_schema::apple_symbol_name(rest).to_owned();
-                            } else if exact_core_plan::native_tables::bundled_tab_icon(&src) {
+                            } else if exact_core_plan::native_tables::bundled_tab_icon(&src)
+                                || src.starts_with("https://")
+                                || src.starts_with("http://")
+                            {
                                 symbol = src.to_owned();
                             }
                         }
@@ -405,12 +412,13 @@ fn extract_tab_parts(
             }
         }
     }
-    if title.is_empty() {
+    let icon_only = title.is_empty();
+    if icon_only {
         if let Some((_, label)) = tables.sides.labels.get(&u64::from(tab_node)) {
             title = label.trim().to_owned();
         }
     }
-    (title, symbol, badge)
+    (title, symbol, badge, icon_only)
 }
 
 fn first_descendant_text(

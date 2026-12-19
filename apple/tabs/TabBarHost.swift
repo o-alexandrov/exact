@@ -29,6 +29,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     let badge: String
     let disabled: Bool
     let isSearch: Bool
+    let iconOnly: Bool
     var identifier: String?
   }
 
@@ -65,6 +66,8 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   private var hidden = false
   private var updating = false
   private var pendingSelectionToken: UInt64 = 0
+  private var remoteImages: [String: UIImage] = [:]
+  private var remoteTasks: [String: URLSessionDataTask] = [:]
 
   private static func assocKey() -> UnsafeRawPointer {
     UnsafeRawPointer(Unmanaged.passUnretained(TabBarHostAssocKey.token).toOpaque())
@@ -571,6 +574,7 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
           badge: badge,
           disabled: (row.flags & (1 << 1)) != 0,
           isSearch: (row.flags & (1 << 2)) != 0,
+          iconOnly: (row.flags & (1 << 3)) != 0,
           identifier: tabTestIdentifier(session, cid)))
     }
     specs.sort { $0.ordinal < $1.ordinal }
@@ -679,7 +683,50 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     let traits = tbc.traitCollection
     let points: CGFloat =
       traits.userInterfaceIdiom == .pad && traits.horizontalSizeClass == .regular ? 17 : 23
+    func circularTabImage(_ image: UIImage, diameter: CGFloat) -> UIImage {
+      let size = CGSize(width: diameter, height: diameter)
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = max(1, traits.displayScale)
+      format.opaque = false
+      let drawn = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+        let rect = CGRect(origin: .zero, size: size)
+        UIBezierPath(ovalIn: rect).addClip()
+        let scale = max(diameter / max(1, image.size.width), diameter / max(1, image.size.height))
+        let w = image.size.width * scale
+        let h = image.size.height * scale
+        image.draw(in: CGRect(x: (diameter - w) * 0.5, y: (diameter - h) * 0.5, width: w, height: h))
+      }
+      return drawn.withRenderingMode(.alwaysOriginal)
+    }
     func tabImage(_ source: String) -> UIImage? {
+      if source.hasPrefix("https://") || source.hasPrefix("http://") {
+        if let cached = remoteImages[source] {
+          return cached
+        }
+        if remoteTasks[source] == nil, let url = URL(string: source) {
+          let diameter = points + 5
+          let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data, let raw = UIImage(data: data), raw.size.width > 0, raw.size.height > 0
+            else { return }
+            DispatchQueue.main.async {
+              guard let self, let tbc = self.tabController else { return }
+              self.remoteTasks.removeValue(forKey: source)
+              let rendered = circularTabImage(raw, diameter: diameter)
+              self.remoteImages[source] = rendered
+              for (idx, spec) in self.currentItems.enumerated() where spec.symbol == source {
+                if #available(iOS 18.0, *), idx < tbc.tabs.count {
+                  tbc.tabs[idx].image = rendered
+                } else if idx < self.slotControllers.count {
+                  self.slotControllers[idx].tabBarItem?.image = rendered
+                }
+              }
+            }
+          }
+          remoteTasks[source] = task
+          task.resume()
+        }
+        return session.symbolImage("person.crop.circle", points: points)
+      }
       guard source.hasPrefix("assets/") else {
         return session.symbolImage(source, points: points)
       }
@@ -725,17 +772,18 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         let uiTabs: [UITab] = items.enumerated().map { idx, spec in
           let vc = slotControllers[idx]
           let img = tabImage(spec.symbol)
+          let visibleTitle = spec.iconOnly ? "" : spec.title
           let tab: UITab
           // UIKit enforces a single UISearchTab system identifier per UITabBarController;
           // fall back to a distinct UITab for any duplicate rel="search" entry.
           if spec.isSearch && !searchAssigned {
             searchAssigned = true
             let st = UISearchTab { _ in vc }
-            st.title = spec.title
+            st.title = visibleTitle
             st.image = img
             tab = st
           } else {
-            tab = UITab(title: spec.title, image: img, identifier: "exact-tab-\(spec.node)") {
+            tab = UITab(title: visibleTitle, image: img, identifier: "exact-tab-\(spec.node)") {
               _ in vc
             }
           }
@@ -744,20 +792,27 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
             tab.isEnabled = !spec.disabled
           }
           tab.accessibilityIdentifier = spec.identifier
+          tab.accessibilityLabel = spec.title
           vc.tabBarItem.accessibilityIdentifier = spec.identifier
+          vc.tabBarItem.accessibilityLabel = spec.title
           return tab
         }
         tbc.tabs = uiTabs
         if let barItems = authoredItems(in: tbc) {
           for (idx, spec) in items.enumerated() where idx < barItems.count {
             barItems[idx].accessibilityIdentifier = spec.identifier
+            barItems[idx].accessibilityLabel = spec.title
           }
         }
       } else {
         for (idx, spec) in items.enumerated() where idx < tbc.tabs.count {
           let prev = currentItems[idx]
           let tab = tbc.tabs[idx]
-          if prev.title != spec.title { tab.title = spec.title }
+          let visibleTitle = spec.iconOnly ? "" : spec.title
+          if prev.title != spec.title || prev.iconOnly != spec.iconOnly {
+            tab.title = visibleTitle
+            tab.accessibilityLabel = spec.title
+          }
           if prev.symbol != spec.symbol {
             tab.image = tabImage(spec.symbol)
           }
@@ -789,10 +844,15 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
           let vc = UIViewController()
           vc.view.backgroundColor = .clear
           let img = tabImage(spec.symbol)
-          vc.tabBarItem = UITabBarItem(title: spec.title, image: img, tag: Int(spec.node))
+          let visibleTitle = spec.iconOnly ? "" : spec.title
+          vc.tabBarItem = UITabBarItem(title: visibleTitle, image: img, tag: Int(spec.node))
+          if spec.iconOnly {
+            vc.tabBarItem.imageInsets = UIEdgeInsets(top: 6, left: 0, bottom: -6, right: 0)
+          }
           vc.tabBarItem.badgeValue = spec.badge.isEmpty ? nil : spec.badge
           vc.tabBarItem.isEnabled = !spec.disabled
           vc.tabBarItem.accessibilityIdentifier = spec.identifier
+          vc.tabBarItem.accessibilityLabel = spec.title
           return vc
         }
         tbc.setViewControllers(slotControllers, animated: false)
@@ -800,7 +860,11 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
         for (idx, spec) in items.enumerated() where idx < slotControllers.count {
           let prev = currentItems[idx]
           let item = slotControllers[idx].tabBarItem!
-          if prev.title != spec.title { item.title = spec.title }
+          let visibleTitle = spec.iconOnly ? "" : spec.title
+          if prev.title != spec.title || prev.iconOnly != spec.iconOnly {
+            item.title = visibleTitle
+            item.accessibilityLabel = spec.title
+          }
           if prev.symbol != spec.symbol {
             item.image = tabImage(spec.symbol)
           }
