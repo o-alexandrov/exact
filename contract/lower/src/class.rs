@@ -196,15 +196,66 @@ pub(crate) fn rows_mapped<'s>(
         Some((name.to_owned(), own_rows))
     };
     match &c.value {
+        Expr::None(_) => Ok(Some(("none".to_owned(), Vec::new()))),
         Expr::Ident(name, _) => Ok(named(name, style(name, c.span)?)),
         Expr::Ternary(cond, yes, no, span) => {
-            let (Expr::Ident(a, _), Expr::Ident(b, _)) = (&**yes, &**no) else {
-                return err(
-                    "lower-class-name",
-                    "`class=(cond ? A : B)` chooses between two styles by name",
-                    c.span,
-                );
-            };
+            fn eval_branch<'s>(
+                e: &Expr,
+                style: &dyn Fn(&str, Span) -> Result<&'s [Attr], LowerError>,
+                unwritten: &[(StyleId, Expr)],
+                own: &dyn Fn(&str) -> bool,
+            ) -> Result<(String, Vec<Attr>), LowerError> {
+                match e {
+                    Expr::None(_) => Ok(("none".to_owned(), Vec::new())),
+                    Expr::Ident(name, sp) => {
+                        let rows = style(name, *sp)?
+                            .iter()
+                            .filter(|s| !own(&s.name))
+                            .cloned()
+                            .collect();
+                        Ok((name.clone(), rows))
+                    }
+                    Expr::Ternary(cond, yes, no, sp) => {
+                        if let Some(first) = static_choice(cond) {
+                            return eval_branch(if first { yes } else { no }, style, unwritten, own);
+                        }
+                        let (na, sa) = eval_branch(yes, style, unwritten, own)?;
+                        let (nb, sb) = eval_branch(no, style, unwritten, own)?;
+                        let both: Vec<&Attr> = sa.iter().chain(&sb).collect();
+                        let (sa, sb) = (by_row(&sa, &both, unwritten), by_row(&sb, &both, unwritten));
+                        let mut rows: Vec<Attr> = Vec::new();
+                        for s in sa.iter().chain(&sb) {
+                            if own(&s.name) || rows.iter().any(|r| r.name == s.name) {
+                                continue;
+                            }
+                            let side = |st: &[Attr]| {
+                                st.iter().rfind(|r| r.name == s.name).map_or_else(
+                                    || absent(s, unwritten, *sp).unwrap_or(Expr::None(*sp)),
+                                    |r| r.value.clone(),
+                                )
+                            };
+                            let (va, vb) = (side(&sa), side(&sb));
+                            let value = if va == vb {
+                                va
+                            } else {
+                                Expr::Ternary(cond.clone(), Box::new(va), Box::new(vb), *sp)
+                            };
+                            rows.push(Attr { name: s.name.clone(), value, span: s.span, written: s.written });
+                        }
+                        Ok((format!("{na}|{nb}"), rows))
+                    }
+                    _ => err(
+                        "lower-class-name",
+                        "`class=` names a style declared with `style Name`, `none`, or chooses among styles: `class=(cond ? A : B)`",
+                        e.span(),
+                    ),
+                }
+            }
+            if !matches!((&**yes, &**no), (Expr::Ident(..), Expr::Ident(..))) {
+                let (name, rows) = eval_branch(&c.value, &style, unwritten, &own)?;
+                return Ok(Some((name, rows)));
+            }
+            let (Expr::Ident(a, _), Expr::Ident(b, _)) = (&**yes, &**no) else { unreachable!() };
             let (sa, sb) = (style(a, yes.span())?, style(b, no.span())?);
             if let Some(first) = static_choice(cond) {
                 return Ok(if first { named(a, sa) } else { named(b, sb) });

@@ -1293,13 +1293,19 @@ pub fn attribute_values(a: &Attr) -> &[Expr] {
 }
 
 fn map_attr_value(a: &Attr, mut f: impl FnMut(&Expr) -> Expr) -> Expr {
+    fn map_class_choice(e: &Expr, f: &mut impl FnMut(&Expr) -> Expr) -> Expr {
+        match e {
+            Expr::Ternary(cond, yes, no, span) => Expr::Ternary(
+                Box::new(f(cond)),
+                Box::new(map_class_choice(yes, f)),
+                Box::new(map_class_choice(no, f)),
+                *span,
+            ),
+            other => other.clone(),
+        }
+    }
     match attr_value(a) {
-        AttrValue::ClassChoice(cond, yes, no, span) => Expr::Ternary(
-            Box::new(f(cond)),
-            Box::new(yes.clone()),
-            Box::new(no.clone()),
-            span,
-        ),
+        AttrValue::ClassChoice(..) => map_class_choice(&a.value, &mut f),
         AttrValue::AttributeCall(name, args, span) => {
             let fields = args.iter().map(|arg| match arg {
                 Expr::NamedArg(key, value, at) if a.name == "dataTransfer" => {

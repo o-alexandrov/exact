@@ -1353,29 +1353,29 @@ pub(super) fn check_attr(a: &Attr, scope: &Scope, shapes: &Shapes) -> Result<(),
         }
     }
     if a.name == "class" {
-        // `class=Name` names a `style`, resolved at lowering; `class=(cond ?
-        // A : B)` chooses between two, and only its condition is typed here.
-        return match &a.value {
-            Expr::Ident(..) => Ok(()),
-            Expr::Ternary(cond, yes, no, _)
-                if matches!((&**yes, &**no), (Expr::Ident(..), Expr::Ident(..))) =>
-            {
-                let tc = infer(cond, scope, shapes)?;
-                if tc != Ty::Bool {
-                    return crate::err_for_type(&tc,
-                        "type-condition",
-                        format!("a condition must be a bool, given `{tc}`"),
-                        cond.span(),
-                    );
+        fn check_class_expr(e: &Expr, span: Span, scope: &Scope, shapes: &Shapes) -> Result<(), TypeError> {
+            match e {
+                Expr::Ident(..) | Expr::None(..) => Ok(()),
+                Expr::Ternary(cond, yes, no, _) => {
+                    let tc = infer(cond, scope, shapes)?;
+                    if tc != Ty::Bool {
+                        return crate::err_for_type(&tc,
+                            "type-condition",
+                            format!("a condition must be a bool, given `{tc}`"),
+                            cond.span(),
+                        );
+                    }
+                    check_class_expr(yes, span, scope, shapes)?;
+                    check_class_expr(no, span, scope, shapes)
                 }
-                Ok(())
+                _ => err(
+                    "type-class-name",
+                    "`class=` names a style declared with `style Name`, `none`, or chooses among styles: `class=(cond ? A : B)`",
+                    span,
+                ),
             }
-            _ => err(
-                "type-class-name",
-                "`class=` names a style declared with `style Name`, or chooses between two: `class=(cond ? A : B)`",
-                a.span,
-            ),
-        };
+        }
+        return check_class_expr(&a.value, a.span, scope, shapes);
     }
     if shapes.style_attr.is_some_and(|style| style(&a.name)) {
         return style_value(&a.value, scope, shapes).map(|_| ());
