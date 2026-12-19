@@ -733,11 +733,11 @@ fn nested(
                 }
             };
             if tag == "a" && plan.router.is_some() {
-                if plan.facts.route_options.client_shell && h.event == exact_plan::EventKind::Press
-                {
-                    body.insert_str(0, "if(!e.button&&!e.metaKey&&!e.ctrlKey&&!e.shiftKey&&!e.altKey&&e.target?.closest('a[href]:not([target],[download])')?.origin===location.origin)e.preventDefault();");
+                if h.event == exact_plan::EventKind::Press {
+                    body.insert_str(0, "if(e.button||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;if(e.target?.closest('a[href]:not([target],[download])')?.origin===location.origin)e.preventDefault();");
                 } else if census.development && !plan.facts.route_options.client_shell {
-                    body.insert_str(0, "e.preventDefault();");
+                    // A resize or a replayed hover leave hands the action a plain object with no preventDefault.
+                    body.insert_str(0, "e.preventDefault?.();");
                 }
             }
             let routed_input =
