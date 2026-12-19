@@ -119,9 +119,25 @@ pub(crate) fn addresses(raw: &exact_plan::Plan) -> Result<Vec<(usize, Sink)>, St
         .iter()
         .enumerate()
         .filter_map(|(site, node)| {
-            (address_payloads::control(&node)
-                && credential(raw, &probe, &mut failures, site, &node))
-            .then_some(site)
+            if !address_payloads::control(&node) {
+                return None;
+            }
+            // Skip compiled-once component_def inputs whose type/autocomplete is prop-driven:
+            // context-insensitive component_use_actions edges would taint non-password callers
+            // (e.g. a search TextField) when the def supports type="password".
+            if !raw.component_defs.is_empty() {
+                let in_def = Plan::in_arms(raw, node.parent, node.arm, |aid| {
+                    raw.component_defs.iter().any(|d| d.arm == aid)
+                });
+                if in_def
+                    && props::binding(raw, site, PropId::Type)
+                        .and_then(|b| crate::routes::split::literal_value(raw, b.expr))
+                        .is_none()
+                {
+                    return None;
+                }
+            }
+            credential(raw, &probe, &mut failures, site, &node).then_some(site)
         })
         .collect();
     if sites.is_empty() {
