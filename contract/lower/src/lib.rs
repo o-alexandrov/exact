@@ -43,6 +43,7 @@ mod components_frames;
 mod components_svg_tint;
 pub use collection::check_collection_port;
 mod color_profile;
+mod const_eval;
 mod contain;
 mod containment;
 mod control_roles;
@@ -850,18 +851,11 @@ fn lower_body<'a>(
                 }
             }
             Owner::Arm { tag, arm } => {
-                let (id, arm_scope) =
-                    l.arm_scopes
-                        .get(&(tag, arm))
-                        .cloned()
-                        .ok_or_else(|| LowerError {
-                            id: "lower-row-slot",
-                            message: format!(
-                                "child state `{}` names a region that was not lowered",
-                                state.name
-                            ),
-                            span: state.span,
-                        })?;
+                let Some((id, arm_scope)) = l.arm_scopes.get(&(tag, arm)).cloned() else {
+                    // Dead arm eliminated by compile-time target/constant DCE: leave the
+                    // slot with its harmless unit initializer.
+                    continue;
+                };
                 l.sharing.arm = Some(id);
                 let init = l.expr_code(&state.expr, &arm_scope, 0)?;
                 l.sharing.arm = None;
@@ -1203,15 +1197,23 @@ impl<'a> Lowerer<'a> {
         parent_tag: Option<&str>,
         svg_limit: Option<keyframes::Limit>,
     ) -> Result<(), LowerError> {
+
+        let const_cond = const_eval::eval_bool(self, cond, scope);
         let (arm0, arm1, inner, prev_arm) = self.prepare_when(
             tag, cond, span, parent, arm, order, scope, locals, svg_limit,
         )?;
-        let then_res =
-            self.nodes_ordered(then, None, Some(arm0), &mut 0, &inner, locals, parent_tag);
+        let then_res = if const_cond == Some(false) {
+            Ok(())
+        } else {
+            self.nodes_ordered(then, None, Some(arm0), &mut 0, &inner, locals, parent_tag)
+        };
         if let Some(old) = prev_arm {
             self.route_arm_name = old;
         }
         then_res?;
+        if const_cond == Some(true) {
+            return Ok(());
+        }
         self.nodes_ordered(
             otherwise,
             None,
