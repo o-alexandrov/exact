@@ -39,7 +39,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 64;
-const MAX_STATIC_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_STATIC_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct RouteRow {
@@ -87,10 +87,11 @@ pub struct DevServer {
 
 impl DevServer {
     pub fn bind(app: PathBuf, requested_port: Option<u16>) -> Result<Self, String> {
+        let bind_host = std::env::var("EXACT_DEV_HOST").unwrap_or_else(|_| "0.0.0.0".to_owned());
         let listener = match requested_port {
-            Some(port) => TcpListener::bind(("127.0.0.1", port))
-                .map_err(|e| format!("cannot bind 127.0.0.1:{port}: {e}"))?,
-            None => bind_range(8765, 8864)?,
+            Some(port) => TcpListener::bind((bind_host.as_str(), port))
+                .map_err(|e| format!("cannot bind {bind_host}:{port}: {e}"))?,
+            None => bind_range(&bind_host, 8765, 8864)?,
         };
         let port = listener
             .local_addr()
@@ -147,10 +148,127 @@ impl DevServer {
         self.generation
     }
 
+    fn warm_cache_root(&self) -> PathBuf {
+        self.run_root
+            .parent()
+            .unwrap_or(&self.run_root)
+            .join("warm-latest")
+    }
+
+    fn try_restore_warm(&mut self, revision: &str) -> Option<BuildOutcome> {
+        let warm = self.warm_cache_root();
+        let manifest_path = warm.join(".warm-stamps.json");
+        let warm_dist = warm.join("dist");
+        let raw = fs::read_to_string(&manifest_path).ok()?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let exe = std::env::current_exe().ok()?;
+        let exe_meta = fs::metadata(&exe).ok()?;
+        let exe_stamp = format!(
+            "{}:{}",
+            exe_meta.len(),
+            exe_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        );
+        if parsed.get("exe")?.as_str()? != exe_stamp {
+            return None;
+        }
+        if !warm_dist.join("index.html").is_file() {
+            return None;
+        }
+        let items = parsed.get("files")?.as_array()?;
+        let mut source_paths = Vec::with_capacity(items.len());
+        for item in items {
+            let p = PathBuf::from(item.get("p")?.as_str()?);
+            let want_len = item.get("l").and_then(|v| v.as_u64());
+            let want_mtime = item.get("m").and_then(|v| v.as_str());
+            match (fs::metadata(&p).ok(), want_len, want_mtime) {
+                (Some(m), Some(l), Some(mt)) => {
+                    let cur_mt = m
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_nanos())
+                        .to_string();
+                    if m.len() != l || cur_mt != mt {
+                        return None;
+                    }
+                }
+                (None, None, None) => {}
+                _ => return None,
+            }
+            source_paths.push(p);
+        }
+        let next = ActiveState {
+            revision: revision.to_owned(),
+            routes: read_routes(&warm_dist).into(),
+            dir: Some(warm_dist),
+            error_html: None,
+        };
+        *self.state.active.lock().unwrap() = next;
+        self.state.changed.notify_all();
+        Some(BuildOutcome {
+            source_paths,
+            passed: true,
+            revision: revision.to_owned(),
+            summary: "restored warm dev cache".into(),
+            warnings: Vec::new(),
+        })
+    }
+
+    fn save_warm(&self, out: &Path, source_paths: &[PathBuf]) {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let Ok(exe_meta) = fs::metadata(&exe) else { return };
+        let exe_stamp = format!(
+            "{}:{}",
+            exe_meta.len(),
+            exe_meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos())
+        );
+        let warm = self.warm_cache_root();
+        let warm_dist = warm.join("dist");
+        let _ = fs::remove_dir_all(&warm);
+        if fs::create_dir_all(&warm).is_err() {
+            return;
+        }
+        if copy_dir_recursive(out, &warm_dist).is_err() {
+            let _ = fs::remove_dir_all(&warm);
+            return;
+        }
+        let mut files = Vec::with_capacity(source_paths.len());
+        for p in source_paths {
+            if let Ok(m) = fs::metadata(p) {
+                let mt = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos())
+                    .to_string();
+                files.push(serde_json::json!({"p": p.to_string_lossy(), "l": m.len(), "m": mt}));
+            } else {
+                files.push(serde_json::json!({"p": p.to_string_lossy()}));
+            }
+        }
+        let payload = serde_json::json!({"exe": exe_stamp, "files": files});
+        if let Ok(bytes) = serde_json::to_vec(&payload) {
+            let _ = fs::write(warm.join(".warm-stamps.json"), bytes);
+        }
+    }
+
     pub fn rebuild(&mut self) -> BuildOutcome {
         self.generation += 1;
         let gen = self.generation;
         let revision = format!("{}-{gen}", self.run_id);
+        if gen == 1 {
+            if let Some(hit) = self.try_restore_warm(&revision) {
+                return hit;
+            }
+        }
         let out = self.run_root.join(format!("gen-{gen}"));
         let (envelope, source_paths) = self.session.build_observed(&exact_static_web::Build {
             app: self.app.clone(),
@@ -166,6 +284,7 @@ impl DevServer {
             ..ActiveState::default()
         };
         if passed {
+            self.save_warm(&out, &source_paths);
             next.routes = read_routes(&out).into();
             next.dir = Some(out.clone());
             self.retained.push(out);
@@ -206,10 +325,10 @@ impl Drop for DevServer {
     }
 }
 
-fn bind_range(from: u16, to: u16) -> Result<TcpListener, String> {
+fn bind_range(host: &str, from: u16, to: u16) -> Result<TcpListener, String> {
     let mut last = None;
     for port in from..=to {
-        match TcpListener::bind(("127.0.0.1", port)) {
+        match TcpListener::bind((host, port)) {
             Ok(listener) => return Ok(listener),
             Err(err) => last = Some(err),
         }
@@ -218,6 +337,23 @@ fn bind_range(from: u16, to: u16) -> Result<TcpListener, String> {
         "no free loopback port in {from}..={to}: {}",
         last.map_or_else(|| "unavailable".into(), |e| e.to_string())
     ))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to)?;
+        } else {
+            if fs::hard_link(entry.path(), &to).is_err() {
+                fs::copy(entry.path(), &to)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prune_stale_runs(web_root: &Path) {
@@ -343,19 +479,27 @@ fn serve_loop(listener: TcpListener, port: u16, state: Arc<Publication>, stop: S
     }
 }
 
-fn allowed_host(port: u16, host: &str) -> bool {
-    let allowed = [
-        format!("127.0.0.1:{port}"),
-        format!("localhost:{port}"),
-        format!("[::1]:{port}"),
-    ];
-    if allowed.iter().any(|ok| host.eq_ignore_ascii_case(ok)) {
+fn is_private_lan_host(hostname: &str) -> bool {
+    if hostname.eq_ignore_ascii_case("localhost")
+        || hostname == "127.0.0.1"
+        || hostname == "[::1]"
+        || hostname.ends_with(".local")
+    {
         return true;
     }
-    port == 80
-        && ["127.0.0.1", "localhost", "[::1]"]
-            .iter()
-            .any(|ok| host.eq_ignore_ascii_case(ok))
+    if let Ok(ip) = hostname.parse::<std::net::Ipv4Addr>() {
+        return ip.is_loopback() || ip.is_private() || ip.is_link_local();
+    }
+    false
+}
+
+fn allowed_host(_port: u16, host: &str) -> bool {
+    let hostname = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(host)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    is_private_lan_host(hostname)
 }
 
 fn allowed_origin(port: u16, origin: &str) -> bool {
