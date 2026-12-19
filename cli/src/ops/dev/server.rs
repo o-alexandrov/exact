@@ -39,7 +39,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_HEADER_LINE: usize = 8 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HEADERS: usize = 64;
-const MAX_STATIC_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_STATIC_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct RouteRow {
