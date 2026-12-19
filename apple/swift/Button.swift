@@ -10,6 +10,27 @@ final class SceneButton: SceneButtonBase {
     var symbolConfig: UIImage.SymbolConfiguration?
   #endif
   var faceSignature: ButtonFaceSignature?
+  private var pressedScaleActive = false
+  override var isHighlighted: Bool {
+    didSet {
+      guard isHighlighted != oldValue else { return }
+      // Native UIButton.Configuration glass styles animate their own press swell.
+      guard configuration == nil else { return }
+      let active = isHighlighted && isEnabled
+      guard active != pressedScaleActive else { return }
+      pressedScaleActive = active
+      let target = active ? CGAffineTransform(scaleX: 0.96, y: 0.96) : .identity
+      UIView.animate(
+        withDuration: active ? 0.12 : 0.22,
+        delay: 0,
+        usingSpringWithDamping: 0.82,
+        initialSpringVelocity: 0,
+        options: [.allowUserInteraction, .beginFromCurrentState]
+      ) {
+        self.transform = target
+      }
+    }
+  }
   override func tintColorDidChange() {
     super.tintColorDidChange()
     if configuration != nil { setNeedsUpdateConfiguration() }
@@ -29,8 +50,29 @@ extension SessionView {
       button.symbolTint = nil
       button.symbolConfig = nil
     #endif
+<<<<<<< HEAD
     button.faceSignature = nil
     button.resetSceneConfiguration()
+=======
+    button.clearPlainState()
+    button.layer.removeAllAnimations()
+    button.transform = .identity
+    button.tintAdjustmentMode = .automatic
+    button.adjustsImageWhenDisabled = true
+    if button.image(for: .normal) != nil {
+      button.setImage(nil, for: .normal)
+      button.setPreferredSymbolConfiguration(nil, forImageIn: .normal)
+    }
+    if button.configurationUpdateHandler != nil { button.configurationUpdateHandler = nil }
+    if button.configuration != nil { button.configuration = nil }
+    if let label = button.titleLabel {
+      clearAttributedForTypography(self, label)
+      button.setTitle(nil, for: .normal)
+      label.textAlignment = .natural
+      label.numberOfLines = 1
+      label.lineBreakMode = .byTruncatingMiddle
+    }
+>>>>>>> 69898940b9 (iOS: buttons and pressable controls spring-scale on press)
   }
 
   func refreshButtonAppearance() {
