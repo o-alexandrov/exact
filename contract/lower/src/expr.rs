@@ -563,6 +563,17 @@ fn compile_call(
     span: contract_syntax::Span,
     ValueScope(scope, locals, motion): ValueScope<'_>,
 ) -> Result<Ty, LowerError> {
+    if l.fns.contains_key(name) {
+        let call_expr = Expr::Call(name.to_owned(), args.to_vec(), span);
+        if let Some(cv) = crate::const_eval::eval(l, &call_expr, scope) {
+            match cv {
+                crate::const_eval::ConstVal::Bool(b) => { asm.bool(b); }
+                crate::const_eval::ConstVal::Number(n) => { asm.number(n); }
+                crate::const_eval::ConstVal::Str(s) => { let id = l.b.str(&s); asm.str(id); }
+            }
+            return Ok(l.types.shapes.fns[name].1.clone());
+        }
+    }
     if let (contract_syntax::COMPOSITE_KEY, [first, second]) = (name, args) {
         let colon = l.b.str(":");
         let fields = [first, second];
@@ -676,6 +687,46 @@ fn compile_call(
         return record(l, asm, name, args, scope, locals);
     }
     if let Some((f, shared)) = l.fns.get(name).copied() {
+        // Compile pure Contract `fn` once into `plan.functions` and emit `Opcode::CallFn`
+        // inside actions and nested fn bodies (where inline expansion causes O(N) bytecode bloat).
+        let allow_call_fn = l.cx.target_platform.is_some()
+            && !motion
+            && !f.params.is_empty()
+            && !matches!(shared, Expr::Ternary(_, yes, no, _) if matches!(yes.as_ref(), Expr::Template(..)) || matches!(no.as_ref(), Expr::Template(..)));
+        if allow_call_fn && !l.compiled_fns.contains_key(name)
+        {
+            let param_tys = l.types.shapes.fns[name].0.clone();
+            let unit = l.b.constant(&exact_plan::Value::Unit);
+            let fn_id = l.b.function(name, f.params.len() as u16, unit);
+            l.compiled_fns.insert(name.to_owned(), fn_id);
+            let mut fn_asm = Asm::new();
+            let mut fn_scope = Scope::default();
+            let mut fn_params = Vec::with_capacity(f.params.len());
+            for (pi, (param, pty)) in f.params.iter().zip(&param_tys).enumerate() {
+                fn_params.push((param.name.clone(), Ref::Local(pi as u32), pty.clone()));
+            }
+            fn_scope.push(fn_params);
+            let mut fn_locals = f.params.len() as u16;
+            let prev_depth = l.fn_budget.depth;
+            l.fn_budget.depth = prev_depth + 1;
+            let compiled = compile_value(l, &mut fn_asm, shared, &fn_scope, &mut fn_locals, false);
+            l.fn_budget.depth = prev_depth;
+            compiled?;
+            fn_asm.simple(Opcode::Return);
+            let body_code = l.b.code(fn_asm);
+            l.b.set_function_body(fn_id, body_code);
+        }
+        if allow_call_fn {
+            if let Some(&fn_id) = l.compiled_fns.get(name) {
+                let param_tys = l.types.shapes.fns[name].0.clone();
+                for (arg, want) in args.iter().zip(&param_tys) {
+                    let have = compile(l, asm, arg, scope, locals)?;
+                    crate::tagged_enums::coerce_id(asm, &have, want);
+                }
+                asm.call_fn(fn_id);
+                return Ok(l.types.shapes.fns[name].1.clone());
+            }
+        }
         // Expand in a scope containing only the parameters (LLP 1017 P5).
         if l.fn_budget.depth > MAX_FN_DEPTH {
             return err(

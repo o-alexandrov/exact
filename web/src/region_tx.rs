@@ -611,7 +611,7 @@ pub(crate) fn split_tx(
                 .facts
                 .expr_helpers
                 .get()
-                .definitions(false, false)?;
+                .definitions(Some(&selected_plan), Some(&local), false, false)?;
             let mut derives = String::new();
             for body in selected_plan.facts.derive_functions.borrow().values() {
                 derives.push_str(body);

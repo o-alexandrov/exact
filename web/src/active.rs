@@ -898,7 +898,7 @@ impl Active {
         }
         js.push_str("})();</script>");
         Ok(crate::expr::SCRIPT_START.to_string()
-            + &helpers.definitions(census.development, false)?
+            + &helpers.definitions(Some(plan), Some(census), census.development, false)?
             + &js)
     }
 }
@@ -970,10 +970,14 @@ fn visit(
             for i in &ops {
                 if i.op == Opcode::LoadDerive {
                     inputs.push(plan.derives[i.args[0] as usize].body);
+                } else if i.op == Opcode::CallFn {
+                    inputs.push(plan.functions[i.args[0] as usize].body);
                 }
                 for (operand, id) in i.op.operands().iter().zip(i.args) {
                     if matches!(operand, Operand::Idx("resources")) {
                         inputs.extend(resource_inputs(plan, &plan.resources[id as usize]));
+                    } else if matches!(operand, Operand::Idx("actions")) {
+                        inputs.push(plan.actions[id as usize].body);
                     }
                 }
             }

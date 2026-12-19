@@ -323,6 +323,13 @@ impl<'a, 'b> Analyzer<'a, 'b> {
                     stack.push(ty);
                 }
                 Opcode::LoadParam => stack.push(AbsTy::Unknown),
+                Opcode::CallFn => {
+                    let arity = self.plan.functions.get(a0 as usize).map_or(0, |f| usize::from(f.arity));
+                    for _ in 0..arity {
+                        stack.pop();
+                    }
+                    stack.push(AbsTy::Unknown);
+                }
                 Opcode::Record => {
                     let ty = TypesId(a0 as u32);
                     let count = self.plan.type_(ty).fields.len as usize;

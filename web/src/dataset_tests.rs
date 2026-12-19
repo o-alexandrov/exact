@@ -45,6 +45,7 @@ fn name(helper: Helper) -> Option<&'static str> {
         | Helper::RangeLimit
         | Helper::Texts
         | Helper::DynCss
+        | Helper::Functions
         | Helper::Finite => return None,
     })
 }
@@ -77,9 +78,9 @@ fn generated_dataset_expressions_carry_their_helpers() {
                 | Helper::CheckedJoin
                 | Helper::CheckedList
                 | Helper::RangeLimit
-                | Helper::FormatDay
                 | Helper::Texts
                 | Helper::DynCss
+                | Helper::Functions
                 | Helper::Finite => return None,
             })
         })

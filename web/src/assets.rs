@@ -620,6 +620,26 @@ fn analyze_flow_range(
                 Opcode::Pop => {
                     stack.pop();
                 }
+                Opcode::CallFn => {
+                    let arity = plan.functions.get(a0 as usize).map_or(0, |f| usize::from(f.arity));
+                    let mut merged = AssetFlow::default();
+                    for _ in 0..arity {
+                        if let Some(v) = stack.pop() {
+                            merged.extend_from(&v);
+                        }
+                    }
+                    if let Some(f) = plan.functions.get(a0 as usize) {
+                        for fi in exact_plan::bytecode::instructions(plan.code(f.body)).flatten() {
+                            if fi.op == Opcode::Str {
+                                let s = plan.str(exact_plan::StrId(fi.args[0] as u32));
+                                if s.starts_with("assets/") || s.starts_with("/assets/") {
+                                    merged.strings.insert(s.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    stack.push(merged);
+                }
                 Opcode::StoreSlot => {
                     let v = stack.pop().unwrap_or_default();
                     stored.entry(a0 as u32).or_default().extend_from(&v);

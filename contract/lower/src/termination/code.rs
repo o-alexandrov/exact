@@ -537,6 +537,11 @@ impl Pass<'_> {
                     self.opaque(Input::Reply(ResourcesId(a)))
                 }
                 Opcode::FailureMutation => self.opaque(Input::Mutation(exact_plan::MutationsId(a))),
+                Opcode::CallFn => {
+                    let row = self.plan.functions.get(a as usize)?;
+                    let _args = work.take(usize::from(row.arity))?;
+                    self.opaque(Input::PlanValue)
+                }
             };
             work.stack.push(value);
         }

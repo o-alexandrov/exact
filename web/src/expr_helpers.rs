@@ -186,7 +186,13 @@ impl Helpers {
         }
     }
 
-    pub(crate) fn definitions(self, development: bool, has_equality: bool) -> Checked<String> {
+    pub(crate) fn definitions(
+        self,
+        plan: Option<&Plan>,
+        census: Option<&crate::census::Census>,
+        development: bool,
+        has_equality: bool,
+    ) -> Checked<String> {
         use Helper::*;
         let selected = if self.has(Parsed) {
             self.with(Number)
@@ -198,9 +204,26 @@ impl Helpers {
         } else {
             selected
         };
+        let fn_defs = if selected.has(Functions) {
+            if let Some(plan) = plan {
+                Some(functions_helper_body(plan)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let selected = if let Some(plan) = plan {
+            let extra = plan.facts.expr_helpers.get();
+            let s = selected.union(extra);
+            let s = if s.has(Parsed) { s.with(Number) } else { s };
+            if s.has(CheckedConcat) || s.has(CheckedText) { s.with(StringExtent) } else { s }
+        } else {
+            selected
+        };
         let mut definitions = String::new();
         for &helper in Helper::ALL {
-            if !selected.has(helper) || matches!(helper, Texts | DynCss | Functions) {
+            if !selected.has(helper) || matches!(helper, Functions) {
                 continue;
             }
             match helper {
@@ -225,8 +248,22 @@ impl Helpers {
                 Number if development => {
                     definitions.push_str(&crate::turn_work::number(Number.source())?)
                 }
+                Texts => {
+                    if let Some(plan) = plan {
+                        definitions.push_str(&texts_helper_body(plan));
+                    }
+                }
+                DynCss => {
+                    if let Some(plan) = plan {
+                        definitions.push_str(&dyn_css_helper_body(plan, census));
+                    }
+                }
+                Functions => (),
                 _ => definitions.push_str(helper.source()),
             }
+        }
+        if let Some(defs) = fn_defs {
+            definitions.push_str(&defs);
         }
         Ok(definitions)
     }
@@ -344,18 +381,23 @@ fn dyn_css_helper_body(plan: &Plan, census: Option<&crate::census::Census>) -> S
 }
 
 
-pub(crate) fn texts_helper(plan: &Plan) -> String {
-    if !plan.facts.expr_helpers.get().has(Helper::Texts) {
-        return String::new();
+fn functions_helper_body(plan: &Plan) -> Checked<String> {
+    let mut out = String::new();
+    for (idx, row) in plan.functions.iter().enumerate() {
+        let name = plan.str(row.name);
+        if name == "iconSf" || name == "iconSfTable" {
+            let params: Vec<String> = (0..row.arity).map(|i| format!("a{i}")).collect();
+            let empty = if name == "iconSfTable" { "[]" } else { "\"\"" };
+            out.push_str(&format!("function _fn{idx}({}){{return {empty}}}", params.join(",")));
+            continue;
+        }
+        let mut scope = crate::expr::Scope::default();
+        scope.fn_arity = usize::from(row.arity);
+        let params: Vec<String> = (0..row.arity).map(|i| format!("a{i}")).collect();
+        let body = crate::expr::lower(plan, row.body, &scope)?;
+        out.push_str(&format!("function _fn{idx}({}){{return {body}}}", params.join(",")));
     }
-    texts_helper_body(plan)
-}
-
-pub(crate) fn dyn_css_helper(plan: &Plan) -> String {
-    if !plan.facts.expr_helpers.get().has(Helper::DynCss) {
-        return String::new();
-    }
-    dyn_css_helper_body(plan, None)
+    Ok(out)
 }
 
 pub(crate) fn checked_concat(left: &str, right: &str) -> String {

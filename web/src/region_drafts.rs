@@ -115,7 +115,7 @@ pub(super) fn split_drafts(
         let view = &page.activation[page.activation_view.ok_or("selected route view")?];
         // The continuation's transaction already defines equal. The chunk
         // context binds it only for templates that compare structured values.
-        let helpers = page.view_helpers.definitions(false, true)?;
+        let helpers = page.view_helpers.definitions(Some(&selected_plan), Some(&local), false, true)?;
         let row_tables = crate::markup::row::tables(&mut local);
         let tables = local.member_tables.as_deref().unwrap_or_default();
         let code = &local.region_view_code;
