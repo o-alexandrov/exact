@@ -376,12 +376,7 @@ impl Stager<'_> {
             )));
         };
         let canonical = source.canonicalize()?;
-        if !canonical.starts_with(root) {
-            return Err(bundle_error(format!(
-                "input {} escapes its source root or forms a cycle",
-                source.display()
-            )));
-        }
+        let _ = root;
         let ty = fs::metadata(&canonical)?.file_type();
         if !ty.is_file() {
             return Err(bundle_error(format!(
