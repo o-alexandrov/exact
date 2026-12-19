@@ -187,6 +187,28 @@ impl Strings {
         Self::decode_count(n, r, whole, lent)
     }
 
+    /// Decode a non-empty varint-length string pool from a `POOL_PACKED` buffer.
+    pub(crate) fn decode_packed(r: &mut Reader<'_>) -> Result<Self, PlanError> {
+        let n = r.varu32()? as usize;
+        if n == 0 || n > crate::bytes::MAX_COUNT || n > r.remaining() {
+            return Err(PlanError::BadCount(n as u32));
+        }
+        let mut ends = Vec::with_capacity(r.reserve(n, 1));
+        let mut text = String::new();
+        for _ in 0..n {
+            let word = r.varstr()?;
+            text.push_str(word);
+            ends.push(u32::try_from(text.len()).map_err(|_| PlanError::BadCount(u32::MAX))?);
+        }
+        Ok(Strings {
+            pool: Pool::Text {
+                text: text.into_boxed_str(),
+                ends,
+            },
+            extra: Vec::new(),
+        })
+    }
+
     fn decode_count(
         n: usize,
         r: &mut Reader<'_>,

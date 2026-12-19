@@ -33,6 +33,8 @@ pub(super) fn write_table_ids(w: &mut String, schema: &Schema, table_digests: &[
         "/// `header_mask` bit 7 signaling an explicit non-zero `compiler_identity: u64` (`0 B` when 0)."
     );
     let _ = writeln!(w, "pub const HEADER_COMPILER_IDENTITY: u8 = 0x80;");
+    let _ = writeln!(w, "/// `pool_mask` bit 3 signaling a delta-varu32 + LZSS packed pools-and-tables payload.");
+    let _ = writeln!(w, "pub const POOL_PACKED: u8 = 0x08;");
     let _ = writeln!(
         w,
         "/// Canonical table IDs (`0..table_id::COUNT`, strictly `< 128`), link masks, and per-table ABI digests generated from `format.json` (`P15`, `LLP 1248` D4)."
@@ -210,7 +212,9 @@ pub(super) fn write_encode_and_structure(w: &mut String, schema: &Schema) {
 
     // Format-7 encode
     let _ = writeln!(w, "    /// Canonical Format-7 encoding: 24-byte prefix, `app_id`, `header_mask`-first conditional header + optional `EXT_FEATURES`, `pool_mask`, strictly ascending sparse `(table_id:8, row_count:24)` directory, then fixed-width rows for present tables only. Deterministic for equal plans.");
-    let _ = writeln!(w, "    pub fn encode(&self) -> Vec<u8> {{");
+    let _ = writeln!(w, "    pub fn encode(&self) -> Vec<u8> {{ self.encode_with_pack(true) }}");
+    let _ = writeln!(w, "    pub(crate) fn encode_unpacked(&self) -> Vec<u8> {{ self.encode_with_pack(false) }}");
+    let _ = writeln!(w, "    fn encode_with_pack(&self, allow_packed: bool) -> Vec<u8> {{");
     let _ = writeln!(w, "        let mut w = Writer::default();");
     let _ = writeln!(w, "        w.bytes(MAGIC); w.u32(FORMAT_VERSION); w.u64(FORMAT_DIGEST); w.u64(self.kernel_schema_digest);");
     let _ = writeln!(w, "        w.string(&self.app_id);");
@@ -267,18 +271,70 @@ pub(super) fn write_encode_and_structure(w: &mut String, schema: &Schema) {
         "        if self.compiler_identity != 0 {{ w.u64(self.compiler_identity); }}"
     );
     let _ = writeln!(w, "        let pool_mask = (!self.strings.is_empty() as u8) | ((!self.code.is_empty() as u8) << 1) | ((!self.data.is_empty() as u8) << 2);");
-    let _ = writeln!(w, "        w.u8(pool_mask);");
-    let _ = writeln!(w, "        if !self.strings.is_empty() {{ w.u32(self.strings.len() as u32); for s in &self.strings {{ w.string(s); }} }}");
-    let _ = writeln!(w, "        if !self.code.is_empty() {{ w.u32(self.code_len() as u32); w.extend_with(|buf| self.code.write_all(buf)); }}");
-    let _ = writeln!(w, "        if !self.data.is_empty() {{ w.u32(self.data.len() as u32); w.bytes(&self.data); }}");
     let _ = writeln!(w, "        let mut table_count = 0u8;");
+    let _ = writeln!(w, "        let mut est_bytes = self.code.len() + self.data.len() + self.strings.len() * 16;");
     for t in &schema.tables {
+        let row_w = row_width(t);
         let _ = writeln!(
             w,
-            "        if !self.{}.is_empty() {{ table_count += 1; }}",
-            t.name
+            "        if !self.{}.is_empty() {{ table_count += 1; est_bytes += self.{}.len() * {row_w}; }}",
+            t.name, t.name
         );
     }
+    let _ = writeln!(w, "        if allow_packed && est_bytes >= 65536 {{");
+    let _ = writeln!(w, "            w.u8(pool_mask | POOL_PACKED);");
+    let _ = writeln!(w, "            let mut pw = Writer::default();");
+    let _ = writeln!(w, "            if !self.strings.is_empty() {{ pw.varu32(self.strings.len() as u32); for s in &self.strings {{ pw.varstring(s); }} }}");
+    let _ = writeln!(w, "            if !self.code.is_empty() {{ pw.varu32(self.code.len() as u32); pw.bytes(&self.code); }}");
+    let _ = writeln!(w, "            if !self.data.is_empty() {{ pw.varu32(self.data.len() as u32); pw.bytes(&self.data); }}");
+    let _ = writeln!(w, "            pw.u8(table_count);");
+    for (i, t) in schema.tables.iter().enumerate() {
+        let _ = writeln!(
+            w,
+            "            if !self.{}.is_empty() {{ let n = self.{}.len(); assert!(n <= MAX_TABLE_ROWS as usize, \"table `{}` exceeds Format-7 24-bit row limit\"); pw.u32((({i}u32) << 24) | (n as u32)); }}",
+            t.name, t.name, t.name
+        );
+    }
+    for t in &schema.tables {
+        let _ = writeln!(w, "            if !self.{}.is_empty() {{", t.name);
+        for f in &t.fields {
+            match parse_codec(&f.codec) {
+                Codec::U32 | Codec::Str | Codec::Idx(_) | Codec::Range(_) | Codec::Code | Codec::Bytes => {
+                    let _ = writeln!(w, "                let mut prev_{} = 0u32;", f.name);
+                }
+                _ => {}
+            }
+        }
+        let _ = writeln!(w, "                for r in self.{}.iter() {{", t.name);
+        for f in &t.fields {
+            let fn_name = &f.name;
+            let stmt = match parse_codec(&f.codec) {
+                Codec::U8 => format!("pw.u8(r.{fn_name});"),
+                Codec::U16 => format!("pw.varu32(r.{fn_name} as u32);"),
+                Codec::U32 => format!("let v = r.{fn_name}; pw.vari32(v.wrapping_sub(prev_{fn_name}) as i32); prev_{fn_name} = v;"),
+                Codec::I32 => format!("pw.vari32(r.{fn_name});"),
+                Codec::F64 => format!("pw.f64(r.{fn_name});"),
+                Codec::Bool => format!("pw.u8(r.{fn_name} as u8);"),
+                Codec::Str => format!("let v = r.{fn_name}.0; pw.vari32(v.wrapping_sub(prev_{fn_name}) as i32); prev_{fn_name} = v;"),
+                Codec::Enum(_) => format!("pw.u8(r.{fn_name} as u8);"),
+                Codec::Idx(_) => format!("let v = r.{fn_name}.0; pw.vari32(v.wrapping_sub(prev_{fn_name}) as i32); prev_{fn_name} = v;"),
+                Codec::Opt(_) => format!("pw.varu32(r.{fn_name}.map_or(0, |v| v.0.wrapping_add(1)));"),
+                Codec::Range(_) => format!("let a = r.{fn_name}.start; pw.vari32(a.wrapping_sub(prev_{fn_name}) as i32); prev_{fn_name} = a; pw.varu32(r.{fn_name}.len);"),
+                Codec::Code | Codec::Bytes => format!("let a = r.{fn_name}.offset; pw.vari32(a.wrapping_sub(prev_{fn_name}) as i32); prev_{fn_name} = a; pw.varu32(r.{fn_name}.len);"),
+            };
+            let _ = writeln!(w, "                    {stmt}");
+        }
+        let _ = writeln!(w, "                }}");
+        let _ = writeln!(w, "            }}");
+    }
+    let _ = writeln!(w, "            let packed = crate::pack::compress(&pw.into_vec());");
+    let _ = writeln!(w, "            w.bytes(&packed);");
+    let _ = writeln!(w, "            return w.into_vec();");
+    let _ = writeln!(w, "        }}");
+    let _ = writeln!(w, "        w.u8(pool_mask);");
+    let _ = writeln!(w, "        if !self.strings.is_empty() {{ w.u32(self.strings.len() as u32); for s in &self.strings {{ w.string(s); }} }}");
+    let _ = writeln!(w, "        if !self.code.is_empty() {{ w.u32(self.code.len() as u32); w.bytes(&self.code); }}");
+    let _ = writeln!(w, "        if !self.data.is_empty() {{ w.u32(self.data.len() as u32); w.bytes(&self.data); }}");
     let _ = writeln!(w, "        w.u8(table_count);");
     for t in &schema.tables {
         let i = t.wire_id;
@@ -757,32 +813,40 @@ pub(super) fn write_decode_and_validate(w: &mut String, schema: &Schema) {
     let _ = writeln!(w, "        if snapshot_entry != snapshot.unwrap_or(\"\") {{ return Err(PlanError::WrongEntry); }}");
     let _ = writeln!(w, "        if (surface == \"terminal\") != terminal {{ return Err(PlanError::WrongSurface {{ plan: if surface.is_empty() {{ \"gui\".into() }} else {{ surface.into() }}, host: if terminal {{ \"terminal\" }} else {{ \"gui\" }} }}); }}");
 
-    // Typed pool_mask (bit 0 = strings, bit 1 = code, bit 2 = data; bits 3..=7 reserved 0).
+    // Typed pool_mask (bit 0 = strings, bit 1 = code, bit 2 = data, bit 3 = POOL_PACKED; bits 4..=7 reserved 0).
     let _ = writeln!(w, "        let pool_mask = r.u8()?;");
     let _ = writeln!(
         w,
-        "        if (pool_mask & !0x07u8) != 0 {{ return Err(PlanError::BadReference {{ table: \"header\", row: 0, field: \"pool_mask\" }}); }}"
+        "        if (pool_mask & !(0x07u8 | POOL_PACKED)) != 0 {{ return Err(PlanError::BadReference {{ table: \"header\", row: 0, field: \"pool_mask\" }}); }}"
     );
+    let _ = writeln!(w, "        let packed_buf: Option<Vec<u8>> = if (pool_mask & POOL_PACKED) != 0 {{");
+    let _ = writeln!(w, "            let raw = crate::pack::decompress(&mut r)?;");
+    let _ = writeln!(w, "            if !r.is_empty() {{ return Err(PlanError::TrailingBytes(r.remaining())); }}");
+    let _ = writeln!(w, "            Some(raw)");
+    let _ = writeln!(w, "        }} else {{ None }};");
+    let _ = writeln!(w, "        let packed = packed_buf.is_some();");
+    let _ = writeln!(w, "        let (pools, lent) = if packed {{ (None, None) }} else {{ (pools, lent) }};");
+    let _ = writeln!(w, "        let mut r = match packed_buf.as_deref() {{ Some(buf) => Reader::new(buf), None => r }};");
     let _ = writeln!(
         w,
-        "        let strings = if (pool_mask & 1) != 0 {{ crate::pool::Strings::decode_nonempty(&mut r, bytes, pools)? }} else {{ crate::pool::Strings::default() }};"
+        "        let strings = if (pool_mask & 1) != 0 {{ if packed {{ crate::pool::Strings::decode_packed(&mut r)? }} else {{ crate::pool::Strings::decode_nonempty(&mut r, bytes, pools)? }} }} else {{ crate::pool::Strings::default() }};"
     );
     w.push_str(
         r#"        let mut deferred_code = None;
         let mut pool = |bit| -> Result<alloc::borrow::Cow<'static, [u8]>, PlanError> {
             if pool_mask & bit == 0 { return Ok(alloc::borrow::Cow::Borrowed(&[])); }
-            let n = r.count()?;
+            let n = if packed { let v = r.varu32()? as usize; if v > crate::bytes::MAX_COUNT || v > r.remaining() { return Err(PlanError::BadCount(v as u32)); } v } else { r.count()? };
             if n == 0 { return Err(PlanError::BadCount(0)); }
             let at = r.position();
-            let bytes = r.bytes(n)?;
+            let slice = r.bytes(n)?;
             Ok(match pools {
                 _ if SCHEMA_ONLY => alloc::borrow::Cow::Borrowed(&[]),
                 Some(lent) => alloc::borrow::Cow::Borrowed(&lent[at..at + n]),
-                None if bit == 2 && compact_code && n >= crate::code_pool::PAGED_CODE_THRESHOLD => {
-                    deferred_code = Some(bytes);
+                None if !packed && bit == 2 && compact_code && n >= crate::code_pool::PAGED_CODE_THRESHOLD => {
+                    deferred_code = Some(&bytes[at..at + n]);
                     alloc::borrow::Cow::Borrowed(&[])
                 }
-                None => alloc::borrow::Cow::Owned(bytes.to_vec()),
+                None => alloc::borrow::Cow::Owned(slice.to_vec()),
             })
         };
         let code = pool(2u8)?.into();
@@ -851,6 +915,47 @@ pub(super) fn write_decode_and_validate(w: &mut String, schema: &Schema) {
             w,
             "                    if n.checked_mul({row}).is_none() {{ s.fail(PlanError::BadCount(count), ()); continue; }}"
         );
+        // A packed payload holds delta-varint rows: none of the fixed-width paths below can read it.
+        let _ = writeln!(w, "                    if packed {{");
+        for f in &t.fields {
+            match parse_codec(&f.codec) {
+                Codec::U32 | Codec::Str | Codec::Idx(_) | Codec::Range(_) | Codec::Code | Codec::Bytes => {
+                    let _ = writeln!(w, "                        let mut prev_{} = 0u32;", f.name);
+                }
+                _ => {}
+            }
+        }
+        let _ = writeln!(w, "                        for _ in 0..n {{ if s.failed() {{ break; }}");
+        let _ = writeln!(w, "                            let row = {p}Row {{");
+        for f in &t.fields {
+            let fn_name = &f.name;
+            let expr = match parse_codec(&f.codec) {
+                Codec::U8 => "s.u8()".to_string(),
+                Codec::U16 => "{ let v = s.varu32(); if v > u16::MAX as u32 { s.fail(PlanError::BadCount(v), 0) } else { v as u16 } }".to_string(),
+                Codec::U32 => format!("{{ let v = prev_{fn_name}.wrapping_add(s.vari32() as u32); prev_{fn_name} = v; v }}"),
+                Codec::I32 => "s.vari32()".to_string(),
+                Codec::F64 => "s.f64()".to_string(),
+                Codec::Bool => format!("{{ let v = s.u8(); match v {{ 0 => false, 1 => true, _ => s.fail(PlanError::UnknownEnum {{ table: \"{}\", field: \"{}\", value: v }}, false) }} }}", t.name, f.name),
+                Codec::Str if icon_path(&t.name, &f.name) => format!("{{ let v = prev_{fn_name}.wrapping_add(s.vari32() as u32); prev_{fn_name} = v; IconPathId(v) }}"),
+                Codec::Str => format!("{{ let v = prev_{fn_name}.wrapping_add(s.vari32() as u32); prev_{fn_name} = v; StrId(v) }}"),
+                Codec::Enum(e) => format!("{{ let v = s.u8(); match {e}::from_wire(v) {{ Some(e) => e, None => s.fail(PlanError::UnknownEnum {{ table: \"{}\", field: \"{}\", value: v }}, {e}::ALL[0]) }} }}", t.name, f.name),
+                Codec::Idx(tt) => format!("{{ let v = prev_{fn_name}.wrapping_add(s.vari32() as u32); prev_{fn_name} = v; {}Id(v) }}", pascal(&tt)),
+                Codec::Opt(tt) => format!("{{ let v = s.varu32(); if v == 0 {{ None }} else {{ Some({}Id(v - 1)) }} }}", pascal(&tt)),
+                Codec::Range(tt) => format!("{{ let a = prev_{fn_name}.wrapping_add(s.vari32() as u32); prev_{fn_name} = a; {}Range {{ start: a, len: s.varu32() }} }}", pascal(&tt)),
+                Codec::Code => format!("{{ let a = prev_{fn_name}.wrapping_add(s.vari32() as u32); prev_{fn_name} = a; Code {{ offset: a, len: s.varu32() }} }}"),
+                Codec::Bytes => format!("{{ let a = prev_{fn_name}.wrapping_add(s.vari32() as u32); prev_{fn_name} = a; Bytes {{ offset: a, len: s.varu32() }} }}"),
+            };
+            let _ = writeln!(w, "                                {}: {expr},", f.name);
+        }
+        let _ = writeln!(w, "                            }};");
+        if lent || t.name == "bindings" {
+            let _ = writeln!(w, "                            {}.to_mut().push(row);", t.name);
+        } else {
+            let _ = writeln!(w, "                            {}.push(row);", t.name);
+        }
+        let _ = writeln!(w, "                        }}");
+        let _ = writeln!(w, "                        continue;");
+        let _ = writeln!(w, "                    }}");
         // Read a partial final row normally to report the exact field shortfall.
         let _ = writeln!(w, "                    if SCHEMA_ONLY && Self::SCHEMA_TABLES & (1 << {i}) == 0 && s.skip_rows(n, {row}) {{ continue; }}");
         if lent {
