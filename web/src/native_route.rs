@@ -5,7 +5,7 @@ use exact_core_eval::{lower as lower_eval, run as eval_run, Scope, Step, Trap};
 use exact_kernel_style::PropId;
 use exact_plan::{EventKind, Opcode, RenderPolicy, SlotsId, StrId, Value};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +101,32 @@ pub(crate) enum Reason {
     Unproved {
         why: &'static str,
     },
+}
+
+/// Route-invariant facts computed once per plan for `native_route::prove`.
+pub(crate) struct PlanFacts {
+    /// Persisted slots and any slot whose initializer transitively reads one.
+    pub(crate) persisted: BTreeSet<u32>,
+    /// Slot ids that back a mutation (`plan.mutations[i].slot`).
+    pub(crate) mutation_slots: BTreeMap<u32, String>,
+    /// Slots written by root-level post-boot actions (module events, tools, sequences, timers).
+    pub(crate) boot_written: BTreeSet<u32>,
+    /// Root-level actions already processed into `boot_written`.
+    pub(crate) boot_actions: BTreeSet<u32>,
+    /// Mutations already processed into `boot_written`.
+    pub(crate) boot_sent_mutations: BTreeSet<u32>,
+    /// First resource or timer input that reads a persisted slot, if any.
+    pub(crate) persisted_root_refusal: Option<Reason>,
+    /// Redirect `from_pattern` strings for O(1) per-route lookup.
+    pub(crate) redirect_from: HashSet<String>,
+    /// Route guards grouped by route index.
+    pub(crate) guards_by_route: BTreeMap<usize, Vec<exact_plan::Code>>,
+    /// Earliest unconditional non-change timer, if any (only safe to short-circuit before boot
+    /// when no gated timer can beat its interval).
+    pub(crate) unconditional_timer: Option<Option<String>>,
+    pub(crate) has_gated_timer: bool,
+    /// First resource with an empty gate (always active on every route).
+    pub(crate) unconditional_resource: Option<String>,
 }
 
 /// What region splitting did to each document's script: the query shells it wrote, by the
@@ -262,6 +288,7 @@ fn expr_may_change_post_boot(
     code: exact_plan::Code,
     persisted: &BTreeSet<u32>,
     written: &BTreeSet<u32>,
+    mutation_slots: &BTreeMap<u32, String>,
 ) -> bool {
     first_resource_read(plan, code).is_some()
         || first_mutation_read(plan, code).is_some()
@@ -275,34 +302,26 @@ fn expr_may_change_post_boot(
                     || row.persist
                     || persisted.contains(&slot)
                     || written.contains(&slot)
-                    || plan.mutations.iter().any(|m| m.slot.0 == slot)
+                    || mutation_slots.contains_key(&slot)
             })
 }
 
-fn post_boot_written_slots(
+fn expand_post_boot_written_slots(
     plan: &Plan,
-    visible_sites: &BTreeSet<exact_plan::NodesId>,
     persisted: &BTreeSet<u32>,
-) -> BTreeSet<u32> {
-    let mut actions = BTreeSet::new();
-    for &site in visible_sites {
-        for id in plan.node(site).handlers.iter() {
-            let h = plan.handler(id);
-            if h.event != EventKind::Navigate {
-                actions.insert(h.action.0);
-            }
-        }
-    }
-    actions.extend(plan.module_events.iter().map(|e| e.action.0));
-    actions.extend(plan.tools.iter().map(|t| t.action.0));
-    actions.extend(plan.sequences.iter().filter_map(|s| s.ended).map(|a| a.0));
-
-    let mut written = BTreeSet::new();
-    let mut sent_mutations = BTreeSet::new();
+    mutation_slots: &BTreeMap<u32, String>,
+    actions: &mut BTreeSet<u32>,
+    written: &mut BTreeSet<u32>,
+    sent_mutations: &mut BTreeSet<u32>,
+    visited_actions: &mut BTreeSet<u32>,
+    pending_actions: &mut Vec<u32>,
+) {
     loop {
         let before = (actions.len(), written.len(), sent_mutations.len());
-        let current_actions: Vec<u32> = actions.iter().copied().collect();
-        for aid in current_actions {
+        while let Some(aid) = pending_actions.pop() {
+            if !visited_actions.insert(aid) {
+                continue;
+            }
             let action = &plan.actions[aid as usize];
             for w in action.writes.iter() {
                 written.insert(plan.write(w).slot.0);
@@ -314,25 +333,182 @@ fn post_boot_written_slots(
                         let m = &plan.mutations[mid as usize];
                         written.insert(m.slot.0);
                         if let Some(then) = m.then {
-                            actions.insert(then.0);
+                            if actions.insert(then.0) {
+                                pending_actions.push(then.0);
+                            }
                         }
                     }
                 }
             }
         }
         for t in &plan.timers {
+            if actions.contains(&t.action.0) {
+                continue;
+            }
             if t.gate.len == 0
-                || expr_may_change_post_boot(plan, t.gate, persisted, &written)
-                || (t.change && expr_may_change_post_boot(plan, t.key, persisted, &written))
+                || expr_may_change_post_boot(plan, t.gate, persisted, written, mutation_slots)
+                || (t.change
+                    && expr_may_change_post_boot(plan, t.key, persisted, written, mutation_slots))
             {
-                actions.insert(t.action.0);
+                if actions.insert(t.action.0) {
+                    pending_actions.push(t.action.0);
+                }
             }
         }
         if (actions.len(), written.len(), sent_mutations.len()) == before {
             break;
         }
     }
-    written
+}
+
+fn post_boot_written_slots_for_route<'a>(
+    plan: &Plan,
+    visible_sites: &BTreeSet<exact_plan::NodesId>,
+    facts: &'a PlanFacts,
+) -> std::borrow::Cow<'a, BTreeSet<u32>> {
+    let mut pending = Vec::new();
+    for &site in visible_sites {
+        for id in plan.node(site).handlers.iter() {
+            let h = plan.handler(id);
+            if h.event != EventKind::Navigate && !facts.boot_actions.contains(&h.action.0) {
+                pending.push(h.action.0);
+            }
+        }
+    }
+    if pending.is_empty() {
+        return std::borrow::Cow::Borrowed(&facts.boot_written);
+    }
+    let mut actions = facts.boot_actions.clone();
+    let mut visited = facts.boot_actions.clone();
+    let mut written = facts.boot_written.clone();
+    let mut sent_mutations = facts.boot_sent_mutations.clone();
+    let mut dedup_pending = Vec::with_capacity(pending.len());
+    for aid in pending {
+        if actions.insert(aid) {
+            dedup_pending.push(aid);
+        }
+    }
+    expand_post_boot_written_slots(
+        plan,
+        &facts.persisted,
+        &facts.mutation_slots,
+        &mut actions,
+        &mut written,
+        &mut sent_mutations,
+        &mut visited,
+        &mut dedup_pending,
+    );
+    std::borrow::Cow::Owned(written)
+}
+
+fn plan_facts<'a>(plan: &'a Plan<'_>) -> &'a PlanFacts {
+    plan.facts.native_route_facts.get_or_init(|| {
+        let persisted = persist_tainted_slots(plan);
+        let mut mutation_slots = BTreeMap::new();
+        for m in &plan.mutations {
+            mutation_slots
+                .entry(m.slot.0)
+                .or_insert_with(|| authored_name(plan.str(m.name)));
+        }
+        let mut boot_actions = BTreeSet::new();
+        boot_actions.extend(plan.module_events.iter().map(|e| e.action.0));
+        boot_actions.extend(plan.tools.iter().map(|t| t.action.0));
+        boot_actions.extend(plan.sequences.iter().filter_map(|s| s.ended).map(|a| a.0));
+        let mut boot_written = BTreeSet::new();
+        let mut boot_sent_mutations = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        let mut pending: Vec<u32> = boot_actions.iter().copied().collect();
+        expand_post_boot_written_slots(
+            plan,
+            &persisted,
+            &mutation_slots,
+            &mut boot_actions,
+            &mut boot_written,
+            &mut boot_sent_mutations,
+            &mut visited,
+            &mut pending,
+        );
+        let mut persisted_root_refusal = None;
+        if !persisted.is_empty() {
+            'root_persist: {
+                for r in &plan.resources {
+                    for code in crate::active::resource_inputs(plan, r) {
+                        if let Some(slot) = crate::active::access(plan, code, Opcode::LoadSlot)
+                            .into_iter()
+                            .find(|id| persisted.contains(id))
+                        {
+                            persisted_root_refusal = Some(Reason::Slot {
+                                slot: authored_name(plan.str(plan.slots[slot as usize].name)),
+                                why: SlotReason::Persist,
+                            });
+                            break 'root_persist;
+                        }
+                    }
+                }
+                for t in &plan.timers {
+                    for code in [t.gate, t.key] {
+                        if let Some(slot) = crate::active::access(plan, code, Opcode::LoadSlot)
+                            .into_iter()
+                            .find(|id| persisted.contains(id))
+                        {
+                            persisted_root_refusal = Some(Reason::Slot {
+                                slot: authored_name(plan.str(plan.slots[slot as usize].name)),
+                                why: SlotReason::Persist,
+                            });
+                            break 'root_persist;
+                        }
+                    }
+                }
+            }
+        }
+        let redirect_from = plan
+            .redirects
+            .iter()
+            .map(|rd| plan.str(rd.from_pattern).to_string())
+            .collect();
+        let mut guards_by_route: BTreeMap<usize, Vec<exact_plan::Code>> = BTreeMap::new();
+        for g in &plan.route_guards {
+            guards_by_route
+                .entry(g.route.0 as usize)
+                .or_default()
+                .push(g.predicate);
+        }
+        let mut best_timer: Option<(f64, String)> = None;
+        let mut has_gated_timer = false;
+        for timer in &plan.timers {
+            if timer.change {
+                continue;
+            }
+            if timer.gate.len != 0 {
+                has_gated_timer = true;
+                continue;
+            }
+            let due = f64::from(timer.interval_ms);
+            let name = authored_name(plan.str(timer.name));
+            if best_timer.as_ref().is_none_or(|(b, _)| due < *b) {
+                best_timer = Some((due, name));
+            }
+        }
+        let unconditional_timer = best_timer.map(|(_, name)| Some(name));
+        let unconditional_resource = plan
+            .resources
+            .iter()
+            .find(|r| r.gate.is_empty())
+            .map(|r| authored_name(plan.str(r.name)));
+        PlanFacts {
+            persisted,
+            mutation_slots,
+            boot_written,
+            boot_actions,
+            boot_sent_mutations,
+            persisted_root_refusal,
+            redirect_from,
+            guards_by_route,
+            unconditional_timer,
+            has_gated_timer,
+            unconditional_resource,
+        }
+    })
 }
 
 fn check_expr_reason(
@@ -341,10 +517,20 @@ fn check_expr_reason(
     arm: Option<exact_plan::ArmsId>,
     persisted: &BTreeSet<u32>,
     written: &BTreeSet<u32>,
+    mutation_slots: &BTreeMap<u32, String>,
     location: Option<NodeLocation>,
 ) -> Option<Reason> {
     let mut visiting = BTreeSet::new();
-    check_expr_reason_inner(plan, code, arm, persisted, written, location, &mut visiting)
+    check_expr_reason_inner(
+        plan,
+        code,
+        arm,
+        persisted,
+        written,
+        mutation_slots,
+        location,
+        &mut visiting,
+    )
 }
 
 fn check_expr_reason_inner(
@@ -353,6 +539,7 @@ fn check_expr_reason_inner(
     arm: Option<exact_plan::ArmsId>,
     persisted: &BTreeSet<u32>,
     written: &BTreeSet<u32>,
+    mutation_slots: &BTreeMap<u32, String>,
     location: Option<NodeLocation>,
     visiting: &mut BTreeSet<u32>,
 ) -> Option<Reason> {
@@ -370,9 +557,9 @@ fn check_expr_reason_inner(
         .into_iter()
         .filter(|&id| plan.router != Some(exact_plan::SlotsId(id)))
     {
-        if let Some(mutation) = plan.mutations.iter().find(|m| m.slot.0 == slot) {
+        if let Some(mutation) = mutation_slots.get(&slot) {
             return Some(Reason::Mutation {
-                mutation: authored_name(plan.str(mutation.name)),
+                mutation: mutation.clone(),
             });
         }
         let row = &plan.slots[slot as usize];
@@ -406,6 +593,7 @@ fn check_expr_reason_inner(
                 None,
                 persisted,
                 written,
+                mutation_slots,
                 location.clone(),
                 visiting,
             ) {
@@ -520,54 +708,38 @@ pub(crate) fn prove(
     let Some(selected_route) = candidate_route(plan, url) else {
         return Proof::NotCandidate;
     };
-    if plan
-        .redirects
-        .iter()
-        .any(|rd| plan.str(rd.from_pattern) == url)
-    {
+    let facts = plan_facts(plan);
+    if facts.redirect_from.contains(url) {
         return Proof::Refused(Reason::Unproved {
             why: "route redirect",
         });
     }
-    let persisted = persist_tainted_slots(plan);
-    let boot_written = post_boot_written_slots(plan, &BTreeSet::new(), &persisted);
-    for guard in plan
-        .route_guards
-        .iter()
-        .filter(|g| g.route.0 as usize == selected_route)
-    {
-        if let Some(reason) =
-            check_expr_reason(plan, guard.predicate, None, &persisted, &boot_written, None)
-        {
-            return Proof::Refused(reason);
+    if let Some(guards) = facts.guards_by_route.get(&selected_route) {
+        for &predicate in guards {
+            if let Some(reason) = check_expr_reason(
+                plan,
+                predicate,
+                None,
+                &facts.persisted,
+                &facts.boot_written,
+                &facts.mutation_slots,
+                None,
+            ) {
+                return Proof::Refused(reason);
+            }
         }
     }
-    if !persisted.is_empty() {
-        for r in &plan.resources {
-            for code in crate::active::resource_inputs(plan, r) {
-                if let Some(slot) = crate::active::access(plan, code, Opcode::LoadSlot)
-                    .into_iter()
-                    .find(|id| persisted.contains(id))
-                {
-                    return Proof::Refused(Reason::Slot {
-                        slot: authored_name(plan.str(plan.slots[slot as usize].name)),
-                        why: SlotReason::Persist,
-                    });
-                }
-            }
+    if let Some(reason) = &facts.persisted_root_refusal {
+        return Proof::Refused(reason.clone());
+    }
+    if !facts.has_gated_timer {
+        if let Some(task) = &facts.unconditional_timer {
+            return Proof::Refused(Reason::Timer { task: task.clone() });
         }
-        for t in &plan.timers {
-            for code in [t.gate, t.key] {
-                if let Some(slot) = crate::active::access(plan, code, Opcode::LoadSlot)
-                    .into_iter()
-                    .find(|id| persisted.contains(id))
-                {
-                    return Proof::Refused(Reason::Slot {
-                        slot: authored_name(plan.str(plan.slots[slot as usize].name)),
-                        why: SlotReason::Persist,
-                    });
-                }
-            }
+        if let Some(resource) = &facts.unconditional_resource {
+            return Proof::Refused(Reason::PendingRequest {
+                resource: Some(resource.clone()),
+            });
         }
     }
     let owned_runner;
@@ -617,7 +789,7 @@ pub(crate) fn prove(
             active_arms.insert(arm);
         }
     }
-    let written = post_boot_written_slots(plan, &visible_sites, &persisted);
+    let written = post_boot_written_slots_for_route(plan, &visible_sites, facts);
     for id in visible_nodes {
         let site = runner.view_site(id).unwrap();
         let row = plan.node(site);
@@ -628,8 +800,9 @@ pub(crate) fn prove(
                 plan,
                 binding.expr,
                 arm,
-                &persisted,
-                &written,
+                &facts.persisted,
+                written.as_ref(),
+                &facts.mutation_slots,
                 Some(node_location(site, map, app)),
             ) {
                 return Proof::Refused(reason);
@@ -665,8 +838,15 @@ pub(crate) fn prove(
             let location = region.parent.map(|site| node_location(site, map, app));
             let arm = crate::projection::enclosing_region_arm(plan, region);
             for code in [region.subject, region.key] {
-                if let Some(reason) =
-                    check_expr_reason(plan, code, arm, &persisted, &written, location.clone())
+                if let Some(reason) = check_expr_reason(
+                    plan,
+                    code,
+                    arm,
+                    &facts.persisted,
+                    written.as_ref(),
+                    &facts.mutation_slots,
+                    location.clone(),
+                )
                 {
                     return Proof::Refused(reason);
                 }

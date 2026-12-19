@@ -209,6 +209,7 @@ pub(crate) struct Facts {
     pub(crate) live_style_choice: bool,
     pub(crate) live_length: bool,
     pub(crate) dead_length_arms: Rc<OnceCell<BTreeSet<exact_plan::ArmsId>>>,
+    pub(crate) native_route_facts: Rc<OnceCell<crate::native_route::PlanFacts>>,
     pub(crate) height_drag: OnceCell<crate::height_drag::Checked>,
     pub(crate) has_press_haptic: OnceCell<bool>,
     pub(crate) emitted_press_haptic: Cell<bool>,
@@ -354,6 +355,9 @@ impl<'p> Plan<'p> {
         plan.facts
             .dead_length_arms
             .clone_from(&self.facts.dead_length_arms);
+        plan.facts
+            .native_route_facts
+            .clone_from(&self.facts.native_route_facts);
         plan.facts.route_inputs.clone_from(&self.facts.route_inputs);
         plan.facts.asset_dims.clone_from(&self.facts.asset_dims);
         plan.facts.asset_urls.clone_from(&self.facts.asset_urls);
