@@ -33,6 +33,27 @@ final class SceneButton: SceneButtonBase {
     }
     (plainFace, plainDisabled) = (nil, (false, nil))
   }
+  private var pressedScaleActive = false
+  override var isHighlighted: Bool {
+    didSet {
+      guard isHighlighted != oldValue else { return }
+      // Native UIButton.Configuration glass styles animate their own press swell.
+      guard configuration == nil else { return }
+      let active = isHighlighted && isEnabled
+      guard active != pressedScaleActive else { return }
+      pressedScaleActive = active
+      let target = active ? CGAffineTransform(scaleX: 0.96, y: 0.96) : .identity
+      UIView.animate(
+        withDuration: active ? 0.12 : 0.22,
+        delay: 0,
+        usingSpringWithDamping: 0.82,
+        initialSpringVelocity: 0,
+        options: [.allowUserInteraction, .beginFromCurrentState]
+      ) {
+        self.transform = target
+      }
+    }
+  }
   override func tintColorDidChange() {
     super.tintColorDidChange()
     if configurationUpdateHandler != nil { setNeedsUpdateConfiguration() }
@@ -65,6 +86,8 @@ extension SessionView {
       button.symbolKey = nil
     #endif
     button.clearPlainState()
+    button.layer.removeAllAnimations()
+    button.transform = .identity
     button.tintAdjustmentMode = .automatic
     button.adjustsImageWhenDisabled = true
     if button.image(for: .normal) != nil {
