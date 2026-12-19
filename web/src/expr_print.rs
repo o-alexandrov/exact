@@ -486,7 +486,14 @@ pub(super) fn call(
             });
         }
     }
-    check_format(f, |i| args[i].value.as_ref()?.as_str())?;
+    if f.localized()
+        && f != Stdlib::FormatNumber
+        && args.last().and_then(|a| a.value.as_ref()?.as_str()) != Some("")
+    {
+        return Err(format!(
+            "resource standard function:{f:?} in a format locale's table"
+        ));
+    }
     let lists = [
         Stdlib::Concat,
         Stdlib::Flat,
@@ -509,6 +516,18 @@ pub(super) fn call(
                 option,
                 ..entry(print(form, &args), !option && !lists.contains(&f))
             })
+        }
+        Disposition::Elsewhere(_) if f == Stdlib::FormatDate => {
+            Helper::Date.require(plan);
+            Ok(entry(print("$date({0},{1},{2})", &args), true))
+        }
+        Disposition::Elsewhere(_) if f == Stdlib::FormatNumber => {
+            Helper::FormatNumber.require(plan);
+            Ok(entry(print("$formatNumber({0},{1},{2})", &args), true))
+        }
+        Disposition::Elsewhere(_) if f == Stdlib::T => {
+            Helper::Texts.require(plan);
+            Ok(entry(print("$t({0},{1},{2})", &args), true))
         }
         Disposition::Elsewhere(_) if f == Stdlib::QuerySelectorAll => {
             Helper::SelectIds.require(plan);

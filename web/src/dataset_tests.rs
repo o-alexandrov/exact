@@ -31,6 +31,7 @@ fn name(helper: Helper) -> Option<&'static str> {
         Helper::Range => "$range",
         Helper::Date => "$date",
         Helper::Day => "$day",
+        Helper::FormatNumber => "$formatNumber",
         Helper::Time => "$time",
         Helper::Sort => "$sort",
         Helper::EscapeHtml => "$escapeHtml",
@@ -42,6 +43,8 @@ fn name(helper: Helper) -> Option<&'static str> {
         | Helper::CheckedJoin
         | Helper::CheckedList
         | Helper::RangeLimit
+        | Helper::Texts
+        | Helper::DynCss
         | Helper::Finite => return None,
     })
 }
@@ -62,6 +65,7 @@ fn generated_dataset_expressions_carry_their_helpers() {
                 Helper::Range => "range(count).length",
                 Helper::Date => r#"formatDate(count, 0, "iso")"#,
                 Helper::Day => r#"formatDay(count, 0, 0, "section")"#,
+                Helper::FormatNumber => r#"formatNumber(count, "decimal")"#,
                 Helper::Time => r#"formatTime(count, 60, "short")"#,
                 Helper::EscapeHtml => "escapeHtml(slug)",
                 Helper::Sort => "sortBy([count, 1], x => x).length",
@@ -73,6 +77,9 @@ fn generated_dataset_expressions_carry_their_helpers() {
                 | Helper::CheckedJoin
                 | Helper::CheckedList
                 | Helper::RangeLimit
+                | Helper::FormatDay
+                | Helper::Texts
+                | Helper::DynCss
                 | Helper::Finite => return None,
             })
         })
