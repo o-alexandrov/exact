@@ -28,7 +28,23 @@ pub(crate) fn apply(
     {
         let locale = tag.replace('_', "-");
         facts.format_locale = locale.clone();
-        facts.resolved_locale = locale.clone();
+        // Normalize resolved_locale to a canonical app language tag so region-specific
+        // device locales like "en-JP" don't fail backend lang validation.
+        let resolved = match language.to_ascii_lowercase().as_str() {
+            "en" => "en-US".to_owned(),
+            "zh" => {
+                let upper = locale.to_ascii_uppercase();
+                if upper.contains("HK") {
+                    "zh-Hant-HK".to_owned()
+                } else if upper.contains("TW") || upper.contains("HANT") {
+                    "zh-Hant-TW".to_owned()
+                } else {
+                    "zh-Hans".to_owned()
+                }
+            }
+            other => other.to_owned(),
+        };
+        facts.resolved_locale = resolved;
         facts.locale = locale;
     }
 }
