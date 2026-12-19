@@ -277,11 +277,19 @@ pub(crate) fn prove_row_ids(plan: &Plan) {
     }
     let mut proof = Plan::new(plan);
     proof.idref_sources = plan.idref_sources;
+    proof.facts.derive_cache.set(true);
+    if let Some(copies) = plan.facts.dialog_copies.get() {
+        let _ = proof.facts.dialog_copies.set(copies.clone());
+    }
+    if let Some(&guarded) = plan.facts.guarded.get() {
+        let _ = proof.facts.guarded.set(guarded);
+    }
+    let mut failures = vec![None; plan.regions.len()];
     for (site, node) in plan.view_nodes() {
         if node.handlers.len == 0 || !idref::repeated_site(plan, site) {
             continue;
         }
-        let mut scope = idref::site_scope(plan, node.parent, node.arm);
+        let mut scope = idref::site_scope_cached(plan, node.parent, node.arm, &mut failures);
         scope.turns = true;
         for id in node.handlers.iter() {
             let handler = plan.handler(id);
@@ -306,6 +314,9 @@ pub(crate) fn prove_row_ids(plan: &Plan) {
     plan.facts
         .dialog_row_ids
         .replace(proof.facts.dialog_row_ids.into_inner());
+    if let Some(guarded) = proof.facts.guarded.into_inner() {
+        let _ = plan.facts.guarded.set(guarded);
+    }
     if let Some(copies) = proof.facts.dialog_copies.into_inner() {
         plan.facts.dialog_copies.get_or_init(|| copies);
     }
@@ -565,6 +576,15 @@ pub(crate) fn share_dialog_copies(plan: &Plan, authored: Option<&Plan>) -> Resul
             .replace(authored.facts.dialog_row_handlers.borrow().clone());
     }
     Ok(())
+}
+
+pub(crate) fn share_dialog_copies_for_build(plan: &Plan, map: &contract::SourceMap) {
+    if selected(plan).dialog {
+        let mut authored = plan.selection();
+        authored.idref_sources = Some(map);
+        let _ = idref::share_dialog_copies(plan, &authored);
+        prove_row_ids(plan);
+    }
 }
 
 pub(crate) fn turn_template(plan: &Plan, template: &str, popovers: bool) -> Result<String, String> {
