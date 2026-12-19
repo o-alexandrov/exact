@@ -325,7 +325,7 @@ pub(crate) fn project_plan<'p>(
     }
     census.live_style |= plan.facts.local_style_turn();
     let live = live || plan.facts.local_style_turn();
-    if live {
+    if live && !census.markup_only {
         crate::commands::prove_row_ids(&plan);
     }
     let plan = &plan;
@@ -453,7 +453,9 @@ pub(crate) fn project_plan<'p>(
                 .map_err(unsupported)?;
             page.initial_read = crate::routes::requests::initial_read(plan, runner, &set);
         }
-        if !context.census.emitted_live || context.census.refusals.is_empty() {
+        if !context.census.markup_only
+            && (!context.census.emitted_live || context.census.refusals.is_empty())
+        {
             context.census.emitted_live = true;
             if auth.is_none() {
                 let result =
