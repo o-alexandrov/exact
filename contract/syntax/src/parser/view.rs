@@ -447,7 +447,17 @@ impl Parser<'_> {
         let mut children = Vec::new();
         if matches!(self.peek_kind(), TokenKind::Indent) {
             self.next();
-            while self.at_continuation() || self.at_part() || self.at_state() {
+            while self.at_continuation()
+                || self.at_part()
+                || self.at_state()
+                || (self.at_punct("@") && matches!(self.peek2(), TokenKind::Ident(w) if w == "media"))
+            {
+                if self.at_punct("@") && matches!(self.peek2(), TokenKind::Ident(w) if w == "media") {
+                    let mut media_rows = Vec::new();
+                    self.parse_media_style_block(&format!("`{word}`"), false, &mut media_rows)?;
+                    attrs.extend(media_rows);
+                    continue;
+                }
                 if self.at_part() {
                     self.part(&format!("`{word}`"), false, &mut attrs)?;
                     continue;
