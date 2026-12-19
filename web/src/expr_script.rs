@@ -19,6 +19,8 @@ pub(crate) fn script(
     census: &crate::census::Census,
 ) -> Checked<String> {
     let mut definitions = crate::head::helper(plan, census);
+    definitions.push_str(&super::helpers::texts_helper(plan));
+    definitions.push_str(&super::helpers::dyn_css_helper(plan));
     definitions.push_str(
         &plan
             .facts

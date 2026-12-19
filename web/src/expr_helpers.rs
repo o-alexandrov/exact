@@ -110,7 +110,15 @@ helpers! {
     Data => include_str!("dataset.js"),
     Date => include_str!("format-date.js"),
     Day => include_str!("format-day.js"),
+    FormatNumber => concat!(
+        "function $formatNumber(n,s,c){if(!Number.isFinite(n))return '';",
+        "const o=s==='compact'?{notation:'compact'}:s==='currency'?{style:'currency',currency:c||'USD'}:s==='percent'?{style:'percent'}:typeof c==='number'?{minimumFractionDigits:c,maximumFractionDigits:c}:{};",
+        "return new Intl.NumberFormat('en-US',o).format(n);}",
+    ),
+    Texts => "",
     SelectIds => include_str!("select-ids.js"),
+    DynCss => "",
+    Functions => "",
 }
 
 impl Helper {
@@ -180,9 +188,19 @@ impl Helpers {
 
     pub(crate) fn definitions(self, development: bool, has_equality: bool) -> Checked<String> {
         use Helper::*;
+        let selected = if self.has(Parsed) {
+            self.with(Number)
+        } else {
+            self
+        };
+        let selected = if selected.has(CheckedConcat) || selected.has(CheckedText) {
+            selected.with(StringExtent)
+        } else {
+            selected
+        };
         let mut definitions = String::new();
         for &helper in Helper::ALL {
-            if !self.has(helper) {
+            if !selected.has(helper) || matches!(helper, Texts | DynCss | Functions) {
                 continue;
             }
             match helper {
@@ -225,6 +243,119 @@ fn concat_limit() -> &'static str {
 
 pub(crate) fn concat_fits(left: &str, right: &str) -> String {
     format!("$fits({left},{right},{})", exact_plan::strings::MAX_STRING)
+}
+
+fn texts_helper_body(plan: &Plan) -> String {
+    let mut tables = String::from("const $textsRaw={");
+    for (li, row) in plan.locales.iter().enumerate() {
+        if li > 0 {
+            tables.push(',');
+        }
+        tables.push_str(&crate::resource::quote(plan.str(row.name)));
+        tables.push(':');
+        let slice = &plan.texts[row.texts.start as usize..][..row.texts.len as usize];
+        let mut loc_json = String::from("{");
+        for (ti, t) in slice.iter().enumerate() {
+            if ti > 0 {
+                loc_json.push(',');
+            }
+            loc_json.push_str(&serde_json::to_string(plan.str(t.key)).unwrap());
+            loc_json.push(':');
+            loc_json.push_str(&serde_json::to_string(plan.str(t.text)).unwrap());
+        }
+        loc_json.push('}');
+        tables.push_str(&crate::resource::quote(&loc_json));
+    }
+    let base = plan
+        .locales
+        .first()
+        .map(|row| crate::resource::quote(plan.str(row.name)))
+        .unwrap_or_else(|| r#""""#.into());
+    tables.push_str(&format!(
+        concat!(
+            "}};const $texts=Object.assign(Object.create(null),globalThis.__exactTexts||{{}});",
+            "globalThis.__exactTextsLoad=(l,t)=>{{$texts[l]=t;if(typeof turn==='function')turn(()=>{{}});}};",
+            "function $tl(l){{if(!l)return {{}};if(l in $texts)return $texts[l];const r=$textsRaw[l];if(r)return $texts[l]=JSON.parse(r);",
+            "if(typeof $textsUrls!=='undefined'&&$textsUrls[l]){{$texts[l]={{}};const s=document.createElement('script');s.src=$textsUrls[l];s.onerror=()=>{{delete $texts[l];}};document.head.appendChild(s);return $texts[l];}}return {{}};}}",
+            "function $t(loc,key,args){{const tbl=$tl(loc);",
+            "let s=tbl[key]??$tl({base})[key]??key;",
+            "if(args&&args.length){{const m=Object.create(null);for(let i=0;i+1<args.length;i+=2)m[args[i]]=args[i+1];",
+            r#"s=s.replace(/\{{([\s\S]*?)\}}/g,(raw,expr)=>{{const k=expr.trim().replace(/^\$/,'');return k in m?m[k]:raw;}});}}"#,
+            "return s;}}"
+        ),
+        base = base
+    ));
+    tables
+}
+
+fn dyn_css_helper_body(plan: &Plan, census: Option<&crate::census::Census>) -> String {
+    let namespace = census
+        .and_then(|c| c.fragment_mode.as_deref())
+        .unwrap_or("--exact-mode-");
+    let literal_window = census.is_some_and(|c| c.literal_window.is_some());
+    let mut tokens = String::from("const $theme={");
+    let mut first = true;
+    for (ti, row) in plan.theme.iter().enumerate() {
+        let name = plan.str(row.name);
+        if row.slices.len == 0 {
+            continue;
+        }
+        let val = if row.slices.len > 1 {
+            let var_name = if literal_window && ti == 0 {
+                namespace.to_owned()
+            } else {
+                format!("{namespace}{ti}")
+            };
+            // Only reference the bare variable when mode_css defines it (selector ends
+            // with `]` without a compound or font-longhand suffix).
+            let has_var = census.is_some_and(|c| {
+                c.mode_css
+                    .keys()
+                    .any(|(sel, tok)| *tok == ti && sel.ends_with(']'))
+            });
+            if has_var {
+                format!("var({var_name})")
+            } else {
+                plan.str(plan.theme_slices[row.slices.start as usize].value)
+                    .to_owned()
+            }
+        } else {
+            plan.str(plan.theme_slices[row.slices.start as usize].value)
+                .to_owned()
+        };
+        if !first {
+            tokens.push(',');
+        }
+        first = false;
+        tokens.push_str(&crate::resource::quote(name));
+        tokens.push(':');
+        tokens.push_str(&crate::resource::quote(&val));
+    }
+    tokens.push_str(concat!(
+        "};function $css(prop,v,kind){",
+        "if(v==null||v===''||v===false)return '';",
+        "if(typeof v==='number'){if(!Number.isFinite(v))return '';return prop+':'+(kind===2&&v!==0?v+'px':v)+';';}",
+        "let s=String(v).trim();if(!s)return '';",
+        "if(kind===1){if(s in $theme)s=$theme[s];else if(s.startsWith('var(--')&&s.endsWith(')')){const k=s.slice(6,-1);if(k in $theme)s=$theme[k];}}",
+        "if(/[;{}<>]/.test(s))return '';",
+        "return prop+':'+s+';';}"
+    ));
+    tokens
+}
+
+
+pub(crate) fn texts_helper(plan: &Plan) -> String {
+    if !plan.facts.expr_helpers.get().has(Helper::Texts) {
+        return String::new();
+    }
+    texts_helper_body(plan)
+}
+
+pub(crate) fn dyn_css_helper(plan: &Plan) -> String {
+    if !plan.facts.expr_helpers.get().has(Helper::DynCss) {
+        return String::new();
+    }
+    dyn_css_helper_body(plan, None)
 }
 
 pub(crate) fn checked_concat(left: &str, right: &str) -> String {
