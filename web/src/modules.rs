@@ -228,18 +228,15 @@ impl Modules {
         } else if trusted && app.join("app.ts").is_file() {
             let (text, names) = crate::app_data::types::signatures(plan, map)?;
             if file_picker || !names.is_empty() {
-                let files = exact_js_ts_build::bundle_app_sources(
+                let files = cached_bundle_app_sources(
                     app,
                     manifest,
                     &text,
                     &names,
                     file_picker,
                     crate::commands::reaches_command(plan, "saveFile"),
-                    |path| {
-                        let _ = resolve(path);
-                    },
-                )
-                .map_err(|e| format!("app.ts [{}]: {e}", e.code()))?;
+                    resolve,
+                )?;
                 for (name, bytes) in files {
                     assets.insert(format!("exact-app-modules/{name}"), bytes);
                 }
@@ -542,6 +539,70 @@ pub(crate) fn app_sources(manifest: &Value) -> bool {
     manifest["modules"]
         .as_array()
         .is_some_and(|tags| tags.iter().any(|tag| tag == "app-sources"))
+}
+
+type Stamps = Vec<(PathBuf, Option<std::time::SystemTime>)>;
+
+fn stamp(path: &Path) -> Option<std::time::SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Reuses the esbuild bundle of `app.ts` across rebuilds in one process (dev serve) while
+/// every path the bundler probed keeps its mtime. Probes are replayed into `resolve` on a
+/// hit so watch inputs stay complete.
+fn cached_bundle_app_sources(
+    app: &Path,
+    manifest: &Value,
+    contract_dts: &str,
+    names: &[String],
+    pick_files: bool,
+    save_file: bool,
+    resolve: &mut ResolveInput,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    use sha2::{Digest, Sha256};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Key = (PathBuf, [u8; 32], Vec<String>, bool, bool);
+    type Entry = (Stamps, BTreeMap<String, Vec<u8>>);
+    static CACHE: OnceLock<Mutex<HashMap<Key, Entry>>> = OnceLock::new();
+    let mut hasher = Sha256::new();
+    hasher.update(contract_dts.as_bytes());
+    hasher.update([0]);
+    hasher.update(manifest.to_string().as_bytes());
+    let key = (app.to_path_buf(), hasher.finalize().into(), names.to_vec(), pick_files, save_file);
+    let cache = CACHE.get_or_init(Default::default);
+    let hit = cache.lock().ok().and_then(|m| {
+        m.get(&key)
+            .filter(|(stamps, _)| stamps.iter().all(|(path, at)| stamp(path) == *at))
+            .cloned()
+    });
+    if let Some((stamps, files)) = hit {
+        for (path, _) in &stamps {
+            let _ = resolve(path);
+        }
+        return Ok(files);
+    }
+    let mut stamps = Stamps::new();
+    let files = exact_js_ts_build::bundle_app_sources(
+        app,
+        manifest,
+        contract_dts,
+        names,
+        pick_files,
+        save_file,
+        |path| {
+            stamps.push((path.to_path_buf(), stamp(path)));
+            let _ = resolve(path);
+        },
+    )
+    .map_err(|e| format!("app.ts [{}]: {e}", e.code()))?;
+    if let Ok(mut m) = cache.lock() {
+        if m.len() >= 4 {
+            m.clear();
+        }
+        m.insert(key, (stamps, files.clone()));
+    }
+    Ok(files)
 }
 
 fn bundle_app_web_dir(app: &Path, assets: &mut BTreeMap<String, Vec<u8>>) -> Result<(), String> {

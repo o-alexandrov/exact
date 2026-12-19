@@ -1217,9 +1217,13 @@ pub(crate) fn script(
             ("[]".into(), "{}".into())
         } else {
             (
-                crate::sanitize::escape_inline_script(
-                    &serde_json::to_string(&census.sites).unwrap(),
-                ),
+                if census.edit_scripts.is_none() && census.sites.len() > 256 {
+                    "[]".into()
+                } else {
+                    crate::sanitize::escape_inline_script(
+                        &serde_json::to_string(&census.sites).unwrap(),
+                    )
+                },
                 crate::sanitize::escape_inline_script(
                     &serde_json::to_string(&census.styles).unwrap(),
                 ),

@@ -329,7 +329,7 @@ pub(crate) fn project_plan<'p>(
         crate::commands::prove_row_ids(&plan);
     }
     let plan = &plan;
-    if census.development {
+    if census.development && census.sites.is_empty() {
         (census.sites, census.selections) =
             provenance::sites(plan, map, app, census.session_selection).map_err(unsupported)?;
     }

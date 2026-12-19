@@ -27,18 +27,62 @@ pub fn build_unmeasured(options: &Build) -> Envelope {
     build_recorded_with_measure(options, None, Measure::RawOnly)
 }
 
+/// Metadata snapshot of a single observed compiler input path.
+/// `None` records a lookup that missed on disk so creating the file later invalidates the cache.
+#[derive(Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    meta: Option<(u64, u128)>,
+}
+
+impl FileStamp {
+    fn capture(path: PathBuf) -> Self {
+        let meta = std::fs::metadata(&path).ok().map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (m.len(), mtime)
+        });
+        Self { path, meta }
+    }
+
+    fn matches(&self) -> bool {
+        Self::capture(self.path.clone()).meta == self.meta
+    }
+}
+
+struct CachedCompile {
+    entry: PathBuf,
+    development: bool,
+    inputs: Vec<FileStamp>,
+    compiled: Compiled,
+}
+
+impl CachedCompile {
+    fn is_fresh(&self, entry: &Path, development: bool) -> bool {
+        self.development == development
+            && self.entry == entry
+            && self.inputs.iter().all(FileStamp::matches)
+    }
+}
+
 /// Only the publisher owns these files, under one run on one filesystem.
 #[derive(Default)]
 pub struct DevSession {
     compiler: contract::CompileSession,
     assets: std::sync::Arc<crate::assets::Cache>,
+    last_compiled: Option<CachedCompile>,
 }
 
 impl DevSession {
     /// Report the actual lookups of this generation even when publication fails.
     pub fn build_observed(&mut self, options: &Build) -> (Envelope, Vec<PathBuf>) {
+        let last_compiled = &mut self.last_compiled;
+        let assets = &mut self.assets;
         self.compiler.observe_source_paths(|session| {
-            build_cached(options, session, Measure::RawOnly, &mut self.assets)
+            build_cached(options, session, Measure::RawOnly, assets, Some(last_compiled))
         })
     }
 }
@@ -49,6 +93,7 @@ pub fn build_dev(options: &Build, dev: &mut DevSession) -> Envelope {
         &mut dev.compiler,
         Measure::RawOnly,
         &mut dev.assets,
+        Some(&mut dev.last_compiled),
     )
 }
 
@@ -59,7 +104,7 @@ pub fn build_in_session(
     session: &mut contract::CompileSession,
     measure: Measure,
 ) -> Envelope {
-    build_cached(options, session, measure, &mut Default::default())
+    build_cached(options, session, measure, &mut Default::default(), None)
 }
 
 fn build_cached(
@@ -67,6 +112,7 @@ fn build_cached(
     session: &mut contract::CompileSession,
     measure: Measure,
     assets: &mut std::sync::Arc<crate::assets::Cache>,
+    mut last_compiled: Option<&mut Option<CachedCompile>>,
 ) -> Envelope {
     let mut census = census::Census::default();
     census.asset_cache = Some(std::mem::take(assets));
@@ -79,15 +125,49 @@ fn build_cached(
                 .is_none_or(|id| crate::static_pages::valid_root(id)) =>
         {
             let entry = app.join("app.contract");
-            match session.compile_path_mapped_with_omissions(&entry, options.development) {
-                Ok(pair) => {
-                    compiled = pair;
-                    Ok(Some(&compiled))
+            if let Some(cached) = last_compiled
+                .as_deref()
+                .and_then(|slot| slot.as_ref())
+                .filter(|c| c.is_fresh(&entry, options.development))
+            {
+                for stamp in &cached.inputs {
+                    session.record_input_lookup(&stamp.path);
                 }
-                Err(errors) => Err(errors
-                    .into_iter()
-                    .map(|error| crate::admission::compile_refusal(error, &entry, &app))
-                    .collect()),
+                Ok(Some(&cached.compiled))
+            } else if let Some(slot) = last_compiled.as_deref_mut() {
+                let (res, observed) = session.observe_source_paths(|s| {
+                    s.compile_path_mapped_with_omissions(&entry, options.development)
+                });
+                match res {
+                    Ok(pair) => {
+                        let inputs = observed.into_iter().map(FileStamp::capture).collect();
+                        let entry_slot = slot.insert(CachedCompile {
+                            entry,
+                            development: options.development,
+                            inputs,
+                            compiled: pair,
+                        });
+                        Ok(Some(&entry_slot.compiled))
+                    }
+                    Err(errors) => {
+                        *slot = None;
+                        Err(errors
+                            .into_iter()
+                            .map(|error| crate::admission::compile_refusal(error, &entry, &app))
+                            .collect())
+                    }
+                }
+            } else {
+                match session.compile_path_mapped_with_omissions(&entry, options.development) {
+                    Ok(pair) => {
+                        compiled = pair;
+                        Ok(Some(&compiled))
+                    }
+                    Err(errors) => Err(errors
+                        .into_iter()
+                        .map(|error| crate::admission::compile_refusal(error, &entry, &app))
+                        .collect()),
+                }
             }
         }
         _ => Ok(None),
