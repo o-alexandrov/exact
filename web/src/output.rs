@@ -160,12 +160,30 @@ pub(crate) fn open_document(
     };
     let mode = crate::window_mode::attribute(&page.root_mode);
     let title = page.head.title.as_deref().unwrap_or(title);
-    let description = if let Some(text) = &page.head.description {
+    let mut description = if let Some(text) = &page.head.description {
         let text = escape(text);
         format!(r#"<meta name="description" content="{text}">"#)
     } else {
         String::new()
     };
+    if let Some(image) = &page.head.image {
+        if !image.is_empty() {
+            let image = escape(image);
+            description.push_str(&format!(r#"<meta property="og:image" content="{image}">"#));
+        }
+    }
+    if let Some(canonical) = &page.head.canonical {
+        if !canonical.is_empty() {
+            let canonical = escape(canonical);
+            description.push_str(&format!(r#"<link rel="canonical" href="{canonical}">"#));
+        }
+    }
+    if let Some(robots) = &page.head.robots {
+        if !robots.is_empty() {
+            let robots = escape(robots);
+            description.push_str(&format!(r#"<meta name="robots" content="{robots}">"#));
+        }
+    }
     let launch = &page.request_head.html;
     let (markup, scripts) = if launch.is_empty() {
         (page.html.as_str(), "")

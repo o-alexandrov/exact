@@ -7,6 +7,9 @@ pub(crate) fn field(id: PropId) -> Option<&'static str> {
     Some(match id {
         PropId::HeadTitle => "title",
         PropId::HeadDescription => "description",
+        PropId::HeadImage => "image",
+        PropId::HeadCanonical => "canonical",
+        PropId::HeadRobots => "robots",
         PropId::HeadStatus => "status",
         _ => return None,
     })
