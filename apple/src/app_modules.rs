@@ -20,7 +20,7 @@ pub(crate) struct Nested<C> {
 
 struct Live<C> {
     capability: C,
-    shape: Shape,
+    shape: Option<Shape>,
     sequence: u64,
     complete: Option<Completion>,
 }
@@ -184,6 +184,33 @@ impl Pending<Ticket> {
         }
         #[cfg(feature = "ibex-carrier")]
         for nested in self.inbox.drain(..) {
+            if nested.request.package == "exact/http" && nested.request.operation == "fetch" {
+                if !engine.accepts_reply(&nested.capability) {
+                    (nested.complete)(None);
+                    continue;
+                }
+                let stamp = CoreEngine::info(&nested.capability);
+                self.next += 1;
+                let id = self.next;
+                self.live.insert(
+                    id,
+                    Live {
+                        capability: nested.capability,
+                        shape: None,
+                        complete: Some(nested.complete),
+                        sequence: 0,
+                    },
+                );
+                changes.push(Notice::Start {
+                    id,
+                    stamp,
+                    stream: false,
+                    gesture: false,
+                    target: "exact/http.fetch".into(),
+                    args: nested.request.args,
+                });
+                continue;
+            }
             let plan = engine.plan();
             let Some(row) = plan.modules.iter().find(|m| {
                 plan.str(m.package) == nested.request.package
@@ -233,7 +260,7 @@ impl Pending<Ticket> {
                 id,
                 Live {
                     capability,
-                    shape,
+                    shape: Some(shape),
                     complete,
                     sequence: 0,
                 },
@@ -264,9 +291,12 @@ impl Pending<Ticket> {
         if request.complete.is_some() {
             return Verdict::Dropped;
         }
+        let Some(ref shape) = request.shape else {
+            return Verdict::Dropped;
+        };
         let Ok(value) = std::str::from_utf8(body)
             .map_err(|e| e.to_string())
-            .and_then(|text| exact_js_value::from_json_text(text, &request.shape))
+            .and_then(|text| exact_js_value::from_json_text(text, shape))
         else {
             return Verdict::Dropped;
         };
@@ -298,11 +328,13 @@ impl Pending<Ticket> {
                 CallFailureKind::Unavailable,
                 "native provider declined the request".into(),
             )
-        } else {
-            match decode_value(&request.shape, body) {
+        } else if let Some(ref shape) = request.shape {
+            match decode_value(shape, body) {
                 Ok(bytes) => Reply::Called(Ok(bytes)),
                 Err((kind, message)) => rejected(kind, message),
             }
+        } else {
+            Reply::Called(Ok(body.to_vec()))
         };
         if let Some(finish) = request.complete.take() {
             if let Reply::Called(value) = reply {
