@@ -87,8 +87,15 @@ impl Runtime {
             #[cfg(all(feature = "ibex-carrier", any(exact_app_http, test)))]
             http: Default::default(),
             #[cfg(feature = "ibex-carrier")]
-            ibex: IbexAppCarrier::from_bytes(plan, bytecode, Default::default())
-                .and_then(crate::ibex_carrier::keep_secrets),
+            ibex: IbexAppCarrier::from_bytes(
+                plan,
+                bytecode,
+                exact_js_api::EngineConfig {
+                    freeze_intrinsics: false,
+                    ..exact_js_api::EngineConfig::default()
+                },
+            )
+            .and_then(crate::ibex_carrier::keep_secrets),
             #[cfg(exact_mac_store)]
             store: app_store::Store::open(library.into()),
             #[cfg(exact_live_queries)]
