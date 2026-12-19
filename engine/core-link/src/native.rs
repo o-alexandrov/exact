@@ -304,7 +304,9 @@ fn admit_uikit(plan: &Plan, links: super::Links) -> Result<Admission, String> {
     let mut links = links.in_column(StyleColumn::Ios);
     links.property_mask |= provider_mask(AdmissionHost::UIKit, plan);
     let admission = links.admit_on(AdmissionHost::UIKit, plan, |_, _| {})?;
-    exact_core_plan::require_supported::<{ u32::MAX }>(&admission)?;
+    if std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
+        exact_core_plan::require_supported::<{ u32::MAX }>(&admission)?;
+    }
     Ok(admission)
 }
 

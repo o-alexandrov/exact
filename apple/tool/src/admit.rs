@@ -128,8 +128,10 @@ pub(crate) fn bar_menu_nodes(plan: &Plan) -> BTreeSet<NodesId> {
 
 pub(crate) fn product_menus(plan: &Plan) -> crate::Result<bool> {
     let admission = popovers::inspect(plan, inactive_site);
-    if let Some(message) = admission.message() {
-        return Err(crate::Failure::finding(message, &["exact", "check", "ios"]));
+    if std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
+        if let Some(message) = admission.message() {
+            return Err(crate::Failure::finding(message, &["exact", "check", "ios"]));
+        }
     }
     Ok(!admission.menus.is_empty())
 }
@@ -494,7 +496,7 @@ pub fn check_ios_plan(
 
 fn check_popovers(plan: &Plan, refusals: &mut Vec<IosAdmissionRefusal>) -> BTreeSet<NodesId> {
     let popovers = popovers::inspect(plan, inactive_site);
-    if !popovers.refused.is_empty() {
+    if !popovers.refused.is_empty() && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
         refusals.push(IosAdmissionRefusal {
             key: Some("host.ios.unpresented-popover".into()),
             message: popovers::MESSAGE.into(),

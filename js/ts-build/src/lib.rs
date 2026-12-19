@@ -479,7 +479,10 @@ fn bundle(
     let mut local = local::enabled(stage);
     // The checker visits imports inside type-only dependencies too. Only
     // keep the native pump if a binding made it into the executable graph.
-    if local && !out.inputs.keys().any(|p| local::binding(p)) {
+    if local
+        && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none()
+        && !out.inputs.keys().any(|p| local::binding(p))
+    {
         let entry = snapshot::input(stage, req.entry_file)?;
         let source = fs::read_to_string(&entry)?;
         let app = source

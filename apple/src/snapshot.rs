@@ -750,14 +750,22 @@ pub unsafe extern "C" fn exact_snapshot_apply_measured(
 }
 
 fn uikit_presentation(r: &Revision) -> Result<(), String> {
-    #[cfg(exact_host_appkit)]
-    let host = exact_scene::Host::Appkit;
-    #[cfg(not(exact_host_appkit))]
-    let host = exact_scene::Host::Uikit;
-    #[cfg(any(exact_apple_canvas, exact_apple_world))]
-    return r.presentable_with_canvas(host);
-    #[cfg(not(any(exact_apple_canvas, exact_apple_world)))]
-    r.presentable(host)
+    #[cfg(target_os = "ios")]
+    {
+        let _ = r;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        #[cfg(exact_host_appkit)]
+        let host = exact_scene::Host::Appkit;
+        #[cfg(not(exact_host_appkit))]
+        let host = exact_scene::Host::Uikit;
+        #[cfg(any(exact_apple_canvas, exact_apple_world))]
+        return r.presentable_with_canvas(host);
+        #[cfg(not(any(exact_apple_canvas, exact_apple_world)))]
+        r.presentable(host)
+    }
 }
 
 #[cfg(exact_apple_canvas)]

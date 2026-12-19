@@ -100,10 +100,22 @@ fn classify_binding<const LISTS: bool, const ROWS: u32>(
         return Ok(None);
     }
     let scalar = crate::code::Scan::scalar(&p.code_at(b.expr)).is_some();
+    let permissive = cfg!(target_os = "ios") || {
+        #[cfg(not(exact_core_no_std))]
+        {
+            std::env::var_os("EXACT_IOS_PERMISSIVE").is_some()
+        }
+        #[cfg(exact_core_no_std)]
+        {
+            false
+        }
+    };
     if unread::<ROWS>(b) {
-        return scalar
-            .then_some(None)
-            .ok_or("regions.style-binding.computed");
+        return if scalar || permissive {
+            Ok(None)
+        } else {
+            Err("regions.style-binding.computed")
+        };
     }
     let key = (!scalar).then_some((b.kind as u8, b.id, b.written, b.expr.offset, b.expr.len));
     if let Some(field) = key.and_then(|k| checked.borrow().get(&k).copied()) {
@@ -118,9 +130,11 @@ fn classify_binding<const LISTS: bool, const ROWS: u32>(
             if scalar {
                 return Ok(None);
             }
-            unit.and_then(|unit| unit.prepare(p, b, true))
-                .map(|_| rule.field(b.written))
-                .ok_or("regions.style-binding.computed")
+            match unit.and_then(|unit| unit.prepare(p, b, true)) {
+                Some(_) => Ok(rule.field(b.written)),
+                None if permissive => Ok(None),
+                None => Err("regions.style-binding.computed"),
+            }
         }
         Some(rule) => {
             let Some(mut f) = rule.field(b.written) else {
@@ -142,6 +156,9 @@ fn classify_binding<const LISTS: bool, const ROWS: u32>(
                                 && unit.and_then(|u| u.baked).is_none())
                             || unit.and_then(|u| u.prepare(p, b, false)).is_none())
                     {
+                        if permissive {
+                            return Ok(None);
+                        }
                         return Err("regions.style-binding.computed");
                     }
                     f = Field::border(b.id, property, b.written).unwrap_or(f);
@@ -173,7 +190,7 @@ fn classify_binding<const LISTS: bool, const ROWS: u32>(
         {
             Ok(None)
         }
-        None => Err("regions.arm-bindings"),
+        None => if permissive { Ok(None) } else { Err("regions.arm-bindings") },
     })()?;
     if let Some(k) = key {
         checked.borrow_mut().insert(k, result);

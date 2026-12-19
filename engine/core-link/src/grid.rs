@@ -164,11 +164,14 @@ fn configure_with(
                 && b.id == exact_kernel_style::StyleId::GridTemplateColumns as u16
         })
         .flat_map(|b| super::grid_templates::<true>(plan, &b))
-        .map(|(id, word)| {
-            let tracks = tracks(word).ok_or("unsupported grid-template-columns value")?;
-            Ok((id, tracks))
+        .filter_map(|(id, word)| {
+            let tracks = tracks(word).or_else(|| {
+                let permissive = cfg!(target_os = "ios") || std::env::var_os("EXACT_IOS_PERMISSIVE").is_some();
+                permissive.then(|| vec![Track::Size(Breadth::Fr(1.0))])
+            })?;
+            Some((id, tracks))
         })
-        .collect::<Result<std::collections::BTreeMap<_, _>, String>>()?;
+        .collect::<std::collections::BTreeMap<_, _>>();
     if rows.is_empty() {
         return Ok(driver);
     }

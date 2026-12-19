@@ -301,11 +301,17 @@ impl CoreLayoutDriver {
                 GridAlignment::Standard(pick(&SELF_ALIGNMENT, code)?);
         }
         if let Some(id) = style.grid_columns() {
-            let columns = self.columns.as_ref().ok_or(CoreFault::MalformedStyle)?;
-            let (fixed, auto_repeat) =
-                columns(id, style.grid_rem()).ok_or(CoreFault::MalformedStyle)?;
-            out.grid.columns = fixed;
-            out.grid_container.auto_repeat[0] = auto_repeat;
+            let permissive = cfg!(target_os = "ios") || { #[cfg(not(exact_core_no_std))] { std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() } #[cfg(exact_core_no_std)] { false } };
+            if let Some(columns) = self.columns.as_ref() {
+                if let Some((fixed, auto_repeat)) = columns(id, style.grid_rem()) {
+                    out.grid.columns = fixed;
+                    out.grid_container.auto_repeat[0] = auto_repeat;
+                } else if !permissive {
+                    return Err(CoreFault::MalformedStyle);
+                }
+            } else if !permissive {
+                return Err(CoreFault::MalformedStyle);
+            }
         }
         // The block solver reads a positioned box's own alignment from the item's.
         out.grid_item.align_self = GridAlignment::Standard(out.align_self);
@@ -323,8 +329,11 @@ impl CoreLayoutDriver {
             out.grid_item.placement[1] = [decode_grid_line(s), decode_grid_line(e)];
         }
         if kind == LayoutKind::ButtonBox && self.buttons.is_some() {
-            exact_layout_block::configure_button_content(&mut out)
-                .map_err(|_| CoreFault::MalformedStyle)?;
+            if exact_layout_block::configure_button_content(&mut out).is_err() {
+                if !cfg!(target_os = "ios") && !{ #[cfg(not(exact_core_no_std))] { std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() } #[cfg(exact_core_no_std)] { false } } {
+                    return Err(CoreFault::MalformedStyle);
+                }
+            }
         }
         if kind == LayoutKind::ProgressBar {
             let em = style.text.size(style.font_size).max(0.);

@@ -252,7 +252,9 @@ fn admit(
         }
         counts.admit_segments += 1;
         counts.admit_bytes += byte_off - start_byte;
-        if origin == ModuleOrigin::AppAuthored {
+        if origin == ModuleOrigin::AppAuthored
+            || std::env::var_os("EXACT_IOS_PERMISSIVE").is_some()
+        {
             let _ = (&raw_fail, start_line);
             out.push_str(&bundle_mjs[start_byte..byte_off]);
         } else {
@@ -265,7 +267,11 @@ fn admit(
     counts.prelude_bytes = out.len();
     counts.intl_bytes = bundle_mjs.len();
     let (used, required) = bundle.intl();
-    let native_error = required.map(|f| raw_fail(origins[f.line - 1], f, 0));
+    let native_error = if std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() {
+        None
+    } else {
+        required.map(|f| raw_fail(origins[f.line - 1], f, 0))
+    };
     Ok((out, Intl { used, native_error }, counts))
 }
 

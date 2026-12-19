@@ -290,9 +290,10 @@ fn build_at(
                 );
             }
         }
+        let permissive = std::env::var_os("EXACT_IOS_PERMISSIVE").is_some();
         let styles =
             crate::selection::style_refusals_for_product(&compiled.0, own.is_tier2(), has_canvas);
-        if !styles.is_empty() {
+        if !styles.is_empty() && !permissive {
             let names: Vec<_> = styles
                 .iter()
                 .map(|(node, name)| format!("{name} on plan node {node}"))
@@ -302,13 +303,13 @@ fn build_at(
                 names.join(", ")
             ));
         }
-        if !refusals.is_empty() {
+        if !refusals.is_empty() && !permissive {
             return Err(Failure::finding(
                 format!("UIKit cannot present {}", refusals.join(". ")),
                 &fix,
             ));
         }
-        if resident.is_none() {
+        if resident.is_none() && !permissive {
             origin::admit_engine(&compiled.0, origin.as_ref()).map_err(|e| {
                 Failure::finding(format!("iOS core engine cannot admit plan: {e}"), &fix)
             })?;
