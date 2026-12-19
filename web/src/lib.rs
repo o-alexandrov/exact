@@ -131,6 +131,7 @@ mod scroll_clip;
 mod scroll_start;
 mod scroll_zoom;
 pub mod sdui;
+pub mod ssr;
 mod shapes;
 pub(crate) mod snapshot;
 mod startup_modules;
