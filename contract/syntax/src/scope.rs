@@ -664,6 +664,14 @@ impl Rewriter<'_> {
             self.expr(&mut expr)?;
             vn.prop_defaults.insert((comp, prop), expr);
         }
+        let fdefaults = std::mem::take(&mut vn.field_defaults);
+        for ((mut shape, field), mut expr) in fdefaults {
+            if let Some(to) = self.scope.get(Kind::Call, &shape) {
+                shape = to.to_owned();
+            }
+            self.expr(&mut expr)?;
+            vn.field_defaults.insert((shape, field), expr);
+        }
         let frags = std::mem::take(&mut vn.fragments);
         for ((mut comp, fname), frag) in frags {
             self.scope.rename(Kind::Component, &mut comp, frag.span)?;

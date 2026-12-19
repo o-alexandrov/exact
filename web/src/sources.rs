@@ -176,23 +176,44 @@ fn decode_reply(
                         let f = &plan.fields[id.0 as usize];
                         let field = path.map(|path| format!("{path}.{}", plan.str(f.name)));
                         let name = quote(plan.str(f.name));
+                        let default = plan
+                            .field_default(f)
+                            .map(|v| self::value(&v))
+                            .transpose()?;
                         if strict {
-                            Ok(format!(
-                                "[{},v=>{},{}]",
-                                name,
-                                child(f.ty, "v", field.as_deref())?,
-                                plan.type_(f.ty).kind == TypeKind::Option
-                            ))
+                            let opt = plan.type_(f.ty).kind == TypeKind::Option;
+                            match default {
+                                Some(d) => Ok(format!(
+                                    "[{name},v=>{},{opt},()=>{d}]",
+                                    child(f.ty, "v", field.as_deref())?,
+                                )),
+                                None => Ok(format!(
+                                    "[{name},v=>{},{opt}]",
+                                    child(f.ty, "v", field.as_deref())?,
+                                )),
+                            }
                         } else if structured {
-                            Ok(format!(
-                                "field({value},{name},v=>{})",
-                                child(f.ty, "v", field.as_deref())?
-                            ))
+                            match default {
+                                Some(d) => Ok(format!(
+                                    "field({value},{name},v=>{},()=>{d})",
+                                    child(f.ty, "v", field.as_deref())?,
+                                )),
+                                None => Ok(format!(
+                                    "field({value},{name},v=>{})",
+                                    child(f.ty, "v", field.as_deref())?,
+                                )),
+                            }
                         } else {
-                            Ok(format!(
-                                "[{name},v=>{}]",
-                                child(f.ty, "v", field.as_deref())?
-                            ))
+                            match default {
+                                Some(d) => Ok(format!(
+                                    "[{name},v=>{},()=>{d}]",
+                                    child(f.ty, "v", field.as_deref())?,
+                                )),
+                                None => Ok(format!(
+                                    "[{name},v=>{}]",
+                                    child(f.ty, "v", field.as_deref())?,
+                                )),
+                            }
                         }
                     })
                     .collect::<Checked<Vec<_>>>()?
@@ -233,7 +254,7 @@ pub(crate) fn selected(plan: &Plan, pointer: exact_plan::StrId, value: &str) -> 
         format!("$pointer({value},{})", quote(pointer))
     }
 }
-const HELPERS: &str = "function $kind(v){return v===null?'null':Array.isArray(v)?'an array':({boolean:'a bool',number:'a number',string:'a string',object:'an object'})[typeof v]}function $scalar(v,t){if(typeof v!==t)throw Error('expected '+({boolean:'a bool',number:'a number',string:'a string'})[t]+', got '+$kind(v));if(t==='number'&&!Number.isFinite(v))throw Error('a number out of range');return v}function $array(v){if(!Array.isArray(v))throw Error('expected an array, got '+$kind(v));return v}function $record(v,fields){if(!v||typeof v!=='object'||Array.isArray(v))throw Error('expected an object, got '+$kind(v));return fields.map(([n,f,o])=>{if(!Object.hasOwn(v,n)){if(o)return null;throw Error('field `'+n+'` is missing')}try{return f(v[n])}catch(e){throw Error('field `'+n+'`: '+e.message)}})}function $pointer(v,p){for(const t of p.slice(1).split('/')){const k=t.replaceAll('~1','/').replaceAll('~0','~');if(v===null||typeof v!=='object'||!Object.hasOwn(v,k)||(Array.isArray(v)&&! /^(0|[1-9][0-9]*)$/.test(k)))throw Error('the reply has nothing at `'+p+'`');v=v[k]}return v}";
+const HELPERS: &str = "function $kind(v){return v===null?'null':Array.isArray(v)?'an array':({boolean:'a bool',number:'a number',string:'a string',object:'an object'})[typeof v]}function $scalar(v,t){if(typeof v!==t)throw Error('expected '+({boolean:'a bool',number:'a number',string:'a string'})[t]+', got '+$kind(v));if(t==='number'&&!Number.isFinite(v))throw Error('a number out of range');return v}function $array(v){if(!Array.isArray(v))throw Error('expected an array, got '+$kind(v));return v}function $record(v,fields){if(!v||typeof v!=='object'||Array.isArray(v))throw Error('expected an object, got '+$kind(v));return fields.map(([n,f,o,def])=>{if(!Object.hasOwn(v,n)){if(def)return def();if(o)return null;throw Error('field `'+n+'` is missing')}try{return f(v[n])}catch(e){throw Error('field `'+n+'`: '+e.message)}})}function $pointer(v,p){for(const t of p.slice(1).split('/')){const k=t.replaceAll('~1','/').replaceAll('~0','~');if(v===null||typeof v!=='object'||!Object.hasOwn(v,k)||(Array.isArray(v)&&! /^(0|[1-9][0-9]*)$/.test(k)))throw Error('the reply has nothing at `'+p+'`');v=v[k]}return v}";
 
 pub(crate) fn helpers(plan: &Plan) -> String {
     let decode = if plan.fetches.iter().any(|f| !plan.str(f.pointer).is_empty()) {
