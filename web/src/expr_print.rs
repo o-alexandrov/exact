@@ -487,7 +487,10 @@ pub(super) fn call(
         }
     }
     if f.localized()
-        && f != Stdlib::FormatNumber
+        && !matches!(
+            f,
+            Stdlib::FormatNumber | Stdlib::FormatDate | Stdlib::FormatTime | Stdlib::FormatDay
+        )
         && args.last().and_then(|a| a.value.as_ref()?.as_str()) != Some("")
     {
         return Err(format!(

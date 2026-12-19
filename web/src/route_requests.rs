@@ -614,7 +614,11 @@ pub(crate) fn startup_activation(
     if development {
         js.push_str("globalThis.exactSessionCold||");
     }
-    js.push_str("!startupBoundary(activate))activate();");
+    if development {
+        js.push_str("!startupBoundary(activate))activate();");
+    } else {
+        js.push_str("!startupBoundary(activate))setTimeout(activate,0);");
+    }
     if scroll {
         js.push_str(concat!(
             "if(adoption){const x=scrollX,y=scrollY,nodes=Array.from(routeScrollers(),n=>[n,n.scrollLeft,n.scrollTop]);",

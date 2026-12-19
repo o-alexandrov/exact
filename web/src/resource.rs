@@ -1294,7 +1294,12 @@ fn nested(
     }
     rows.sort_by_key(|r| r.0);
     let root = parent.is_none() && arm.is_none();
-    let rows = rows.into_iter().map(|r| r.1).collect::<Vec<_>>().join(",");
+    let rows = rows
+        .into_iter()
+        .map(|r| r.1)
+        .filter(|r| r != "...[]")
+        .collect::<Vec<_>>()
+        .join(",");
     let mut initializers = Vec::new();
     if let Some(owner) = arm.filter(|_| parent.is_none()) {
         let dynamic = plan

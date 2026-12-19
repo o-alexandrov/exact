@@ -197,7 +197,7 @@ impl Previews {
             .collect::<Vec<_>>()
             .join(" ");
         let mut head =
-            format!(r#"<meta http-equiv="Content-Security-Policy" content="frame-src {origins}">"#);
+            format!(r#"<meta http-equiv="Content-Security-Policy" content="frame-src 'self' {origins}">"#);
         if self.live {
             assets.insert(
                 "exact-preview.mjs".into(),

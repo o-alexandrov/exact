@@ -679,10 +679,10 @@ pub(crate) const fn disposition(id: StyleId) -> Disposition {
         | S::ScrollTimelineName
         | S::ViewTimelineName
         | S::ViewTimelineInset
-        | S::FontVariationSettings => Print(Text),
+        | S::FontVariationSettings
+        | S::FontFeatureSettings => Print(Text),
         S::AnimationTrigger => NotYet("timeline values need an animated target and scroll-driven browser cases"),
-        S::ShapeOutside
-        | S::FontFeatureSettings => NotYet(UNUSED),
+        S::ShapeOutside => NotYet(UNUSED),
     }
 }
 
@@ -944,6 +944,7 @@ pub(crate) fn value(
         (Printer::Text, RowValue::TimelineName(v)) => v.css(),
         (Printer::Text, RowValue::ViewTimelineInset(v)) => v.css(),
         (Printer::Text, RowValue::FontVariations(v)) => v.css(),
+        (Printer::Text, RowValue::FontFeatures(v)) => v.css(),
         (Printer::Text, RowValue::CornerShape(shape)) => {
             let css = shape.css();
             if css.contains("-exact-") {

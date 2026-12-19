@@ -118,8 +118,7 @@ impl<'a> BundleInput<'a> {
         {
             return Err(invalid_export_range());
         }
-        for (_, local) in bindings {
-        }
+        let _ = bindings;
         Ok(Self { source, range })
     }
 }
