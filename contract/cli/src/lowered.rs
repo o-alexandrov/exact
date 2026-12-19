@@ -773,12 +773,46 @@ fn compile_file_lowered_with_holes<'a>(
     // (`retained`); any other build checks them.
     let held = strings.clone();
     let verification = capture == CaptureSites::Verification;
+    let has_holes = holes_out.is_some();
+    let has_warnings = warned.is_some();
+    if !verification
+        && !has_holes
+        && !port
+        && !has_warnings
+        && cx.retention.is_none()
+    {
+        if let Some((plan, sites, icon_paths)) = cx.cache.as_deref().and_then(|cache| {
+            cache.reuse_lowered(
+                file,
+                &held,
+                asset_root,
+                manifest,
+                capture,
+                profile,
+                tier,
+                cx.target_platform.as_deref(),
+                &declared_views,
+            )
+        }) {
+            if let Some(paths) = &mut cx.observed_paths {
+                paths.extend(icon_paths);
+            }
+            return Ok((LoweredPlan::Ordinary(plan), sites));
+        }
+    }
     let reused = if verification {
         None
     } else {
         cx.retention
             .as_mut()
             .and_then(|ret| ret.reuse(file, &held, mapped))
+            .or_else(|| {
+                (!has_holes).then(|| {
+                    cx.cache
+                        .as_deref()
+                        .and_then(|cache| cache.reuse_checked(file, &held, mapped))
+                })?
+            })
     };
     let checked = match reused {
         Some((types, expanded)) if !retained::verifying() => contract_types::Checked {
@@ -816,6 +850,11 @@ fn compile_file_lowered_with_holes<'a>(
                 }
                 with_lint(each(all, hint))
             })?;
+            if !verification && !has_holes {
+                if let Some(cache) = cx.cache.as_deref_mut() {
+                    cache.remember_checked(file, &held, mapped, &fresh.types, &fresh.expanded);
+                }
+            }
             if let Some((types, expanded)) = &reused {
                 if let Some(ret) = cx.retention.as_mut() {
                     ret.verify((&fresh.types, &fresh.expanded), (types, expanded));
@@ -936,8 +975,37 @@ fn compile_file_lowered_with_holes<'a>(
     if let Some(warned) = warned {
         warned.extend(lower_warnings.into_iter().map(CompileError::warning));
     }
+    let cached_icons = capture_slot
+        .as_ref()
+        .map(|cap| cap.icon_paths.clone())
+        .unwrap_or_default();
     if let (Some(paths), Some(cap)) = (&mut cx.observed_paths, &mut capture_slot) {
         paths.append(&mut cap.icon_paths);
+    }
+    if !verification
+        && !has_holes
+        && !port
+        && !has_warnings
+        && cx.retention.is_none()
+    {
+        if let Ok((LoweredPlan::Ordinary(plan), sites)) = &result {
+            if let Some(cache) = cx.cache.as_deref_mut() {
+                cache.remember_lowered(
+                    file,
+                    &held,
+                    asset_root,
+                    manifest,
+                    capture,
+                    profile,
+                    tier,
+                    cx.target_platform.as_deref(),
+                    &declared_views,
+                    plan,
+                    sites,
+                    &cached_icons,
+                );
+            }
+        }
     }
     if let Some(ret) = cx.retention.as_mut() {
         if let Some(cap) = capture_slot {

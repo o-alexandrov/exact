@@ -7,6 +7,80 @@ use super::*;
 
 /// Construct a [`GraphBase`] directly from an already-compiled [`Sources`] and merged [`File`]
 /// without re-lexing or re-parsing any Contract files (`LLP 1243.001` D3).
+pub(super) fn collect_literal_svg_paths(file: &File) -> Vec<String> {
+    const BUNDLED: &[&str] = &["assets", "deck"];
+    fn svg_path(source: &str) -> Option<&str> {
+        let mut path = source;
+        while let Some(relative) = path.strip_prefix("./") {
+            path = relative;
+        }
+        (exact_plan::is_portable_asset_path(path)
+            && path.to_ascii_lowercase().ends_with(".svg")
+            && path
+                .split_once('/')
+                .is_some_and(|(dir, _)| BUNDLED.contains(&dir)))
+        .then_some(path)
+    }
+    fn walk_expr(e: &contract_syntax::Expr, out: &mut Vec<String>) {
+        match e {
+            contract_syntax::Expr::Str(s, _) => {
+                if let Some(p) = svg_path(s) {
+                    if !out.iter().any(|existing| existing == p) {
+                        out.push(p.to_string());
+                    }
+                }
+            }
+            contract_syntax::Expr::Template(parts, _) => {
+                let mut literal = String::new();
+                let mut all_lit = true;
+                for part in parts {
+                    match part {
+                        contract_syntax::TemplatePart::Text(s) => literal.push_str(s),
+                        contract_syntax::TemplatePart::Expr(_) => {
+                            all_lit = false;
+                            break;
+                        }
+                    }
+                }
+                if all_lit {
+                    if let Some(p) = svg_path(&literal) {
+                        if !out.iter().any(|existing| existing == p) {
+                            out.push(p.to_string());
+                        }
+                    }
+                }
+            }
+            contract_syntax::Expr::Ternary(_, a, b, _) => {
+                walk_expr(a, out);
+                walk_expr(b, out);
+            }
+            contract_syntax::Expr::Let { body, .. } => walk_expr(body, out),
+            _ => {}
+        }
+    }
+    // Collect literal SVG paths directly from component ASTs in O(sum |C|) without
+    // calling `contract_syntax::inline(file)`, which expands the entire app tree.
+    let mut paths = Vec::new();
+    for component in &file.components {
+        for node in contract_syntax::Node::walk(&component.view) {
+            match node {
+                contract_syntax::Node::Element { tag, positional, .. } if tag == "image" => {
+                    if let Some(first) = positional.first() {
+                        walk_expr(first, &mut paths);
+                    }
+                }
+                contract_syntax::Node::Use { args, .. } => {
+                    for arg in args {
+                        walk_expr(&arg.value, &mut paths);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    paths
+}
+
 pub(crate) fn graph_base_from_compiled(
     sources: &Sources,
     app_root: &Path,
@@ -26,7 +100,7 @@ pub(crate) fn graph_base_from_compiled(
             origin: origin.clone(),
         })
         .collect();
-    let images = contract_lower::image_svg_paths(file)
+    let images = collect_literal_svg_paths(file)
         .into_iter()
         .map(|path| app_root.join(path))
         .collect();

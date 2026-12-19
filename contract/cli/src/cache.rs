@@ -17,6 +17,44 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+/// Layer 2 cached typecheck + expansion result keyed by the merged AST (sans designs),
+/// strings table, and mapped flag. Lets comment-only or design-only edits skip the full
+/// `contract_types::check_all` + `expand_checked` pass inside a `CompileSession`.
+#[derive(Clone)]
+pub(crate) struct CachedChecked {
+    pub(crate) file: File,
+    pub(crate) strings: Option<Arc<contract_types::strings::Strings>>,
+    pub(crate) mapped: bool,
+    pub(crate) types: contract_types::Types,
+    pub(crate) expanded: contract_syntax::Expanded,
+}
+
+fn clear_designs(file: &File) -> File {
+    File {
+        design: None,
+        package_designs: Vec::new(),
+        ..file.clone()
+    }
+}
+
+/// Layer 2 cached lowered `(Plan, Sites)` keyed by the full merged AST (including designs),
+/// manifest JSON, strings, asset root, capture mode, profile, tier, and target platform.
+#[derive(Clone)]
+pub(crate) struct CachedLowered {
+    pub(crate) file: File,
+    pub(crate) strings: Option<Arc<contract_types::strings::Strings>>,
+    pub(crate) asset_root: Option<PathBuf>,
+    pub(crate) manifest_json: Option<serde_json::Value>,
+    pub(crate) capture: contract_lower::CaptureSites,
+    pub(crate) profile: contract_lower::Profile,
+    pub(crate) tier: contract_lower::ComponentTier,
+    pub(crate) target_platform: Option<String>,
+    pub(crate) declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
+    pub(crate) plan: exact_plan::Plan,
+    pub(crate) sites: Option<contract_lower::Sites>,
+    pub(crate) icon_paths: Vec<PathBuf>,
+}
+
 /// Maximum retained entries per cache map before LRU eviction (`LLP 1243.003` D2).
 pub const MAX_CACHE_ENTRIES: usize = 1_024;
 
@@ -66,6 +104,8 @@ pub struct SessionCache {
     files: HashMap<FileKey, Entry<CachedFileUnit>>,
     designs: HashMap<[u8; 32], Entry<Arc<forma::Design>>>,
     data: HashMap<(PathBuf, [u8; 32]), Entry<Arc<str>>>,
+    last_checked: Option<CachedChecked>,
+    last_lowered: Option<CachedLowered>,
     stats: CacheStats,
 }
 
@@ -85,6 +125,111 @@ impl SessionCache {
         self.files.clear();
         self.designs.clear();
         self.data.clear();
+        self.last_checked = None;
+        self.last_lowered = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reuse_lowered(
+        &self,
+        file: &File,
+        strings: &Option<Arc<contract_types::strings::Strings>>,
+        asset_root: Option<&Path>,
+        manifest_json: Option<&serde_json::Value>,
+        capture: contract_lower::CaptureSites,
+        profile: contract_lower::Profile,
+        tier: contract_lower::ComponentTier,
+        target_platform: Option<&str>,
+        declared_views: &std::collections::BTreeMap<String, contract_lower::DeclaredView>,
+    ) -> Option<(exact_plan::Plan, Option<contract_lower::Sites>, Vec<PathBuf>)> {
+        let cached = self.last_lowered.as_ref()?;
+        if cached.capture == capture
+            && cached.profile == profile
+            && cached.tier == tier
+            && cached.target_platform.as_deref() == target_platform
+            && cached.asset_root.as_deref() == asset_root
+            && cached.strings == *strings
+            && cached.manifest_json.as_ref() == manifest_json
+            && cached.declared_views == *declared_views
+            && cached.file == *file
+        {
+            Some((
+                cached.plan.clone(),
+                cached.sites.clone(),
+                cached.icon_paths.clone(),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn remember_lowered(
+        &mut self,
+        file: &File,
+        strings: &Option<Arc<contract_types::strings::Strings>>,
+        asset_root: Option<&Path>,
+        manifest_json: Option<&serde_json::Value>,
+        capture: contract_lower::CaptureSites,
+        profile: contract_lower::Profile,
+        tier: contract_lower::ComponentTier,
+        target_platform: Option<&str>,
+        declared_views: &std::collections::BTreeMap<String, contract_lower::DeclaredView>,
+        plan: &exact_plan::Plan,
+        sites: &Option<contract_lower::Sites>,
+        icon_paths: &[PathBuf],
+    ) {
+        self.last_lowered = Some(CachedLowered {
+            file: file.clone(),
+            strings: strings.clone(),
+            asset_root: asset_root.map(Path::to_path_buf),
+            manifest_json: manifest_json.cloned(),
+            capture,
+            profile,
+            tier,
+            target_platform: target_platform.map(str::to_owned),
+            declared_views: declared_views.clone(),
+            plan: plan.clone(),
+            sites: sites.clone(),
+            icon_paths: icon_paths.to_vec(),
+        });
+    }
+
+    /// Reuse the last `contract_types::check_all` result when the merged AST (ignoring design
+    /// files, which only lowering reads), strings table, and `mapped` flag are identical.
+    pub(crate) fn reuse_checked(
+        &self,
+        file: &File,
+        strings: &Option<Arc<contract_types::strings::Strings>>,
+        mapped: bool,
+    ) -> Option<(contract_types::Types, contract_syntax::Expanded)> {
+        let cached = self.last_checked.as_ref()?;
+        if cached.mapped == mapped
+            && cached.strings == *strings
+            && cached.file == clear_designs(file)
+        {
+            Some((cached.types.clone(), cached.expanded.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// Store a successful `contract_types::check_all` result for reuse on subsequent builds.
+    pub(crate) fn remember_checked(
+        &mut self,
+        file: &File,
+        strings: &Option<Arc<contract_types::strings::Strings>>,
+        mapped: bool,
+        types: &contract_types::Types,
+        expanded: &contract_syntax::Expanded,
+    ) {
+        self.last_checked = Some(CachedChecked {
+            file: clear_designs(file),
+            strings: strings.clone(),
+            mapped,
+            types: types.clone(),
+            expanded: expanded.clone(),
+        });
     }
 
     fn next_tick(&mut self) -> u64 {

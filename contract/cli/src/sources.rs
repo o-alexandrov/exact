@@ -609,7 +609,7 @@ pub(crate) fn graph_base_in(
         Ok(()) if loader.refused.errors.is_empty() => loader
             .scope()
             .map(|(file, _)| {
-                images = contract_lower::image_svg_paths(&file);
+                images = tail::collect_literal_svg_paths(&file);
             })
             .err()
             .unwrap_or_default(),
