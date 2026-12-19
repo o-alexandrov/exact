@@ -209,6 +209,158 @@ pub(crate) fn check_file(
     }
 }
 
+/// Infer concrete `Ty::Action(Some(params))` signatures for legacy untyped `prop: action`
+/// declarations when every call site across `file` agrees on one complete parameter list.
+/// Propagates through nested `Node::Use` chains via fixpoint so compile-once framing
+/// (`ComponentTier::Frames`) can admit components without requiring manual `action(T...)`
+/// annotations on every legacy component.
+pub(crate) fn infer_untyped_action_props(
+    file: &File,
+    types: &mut Types,
+    expanded: &contract_syntax::Expanded,
+) {
+    let comp_index: BTreeMap<&str, usize> = file
+        .components
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.name.as_str(), i))
+        .collect();
+    // Run up to 8 fixpoint passes to propagate inferred action types down nested wrapper chains.
+    for _ in 0..8 {
+        // (ci, prop_idx) -> Option<Vec<Ty>> (None = conflict / incomplete)
+        let mut inferred: BTreeMap<(usize, usize), Option<Vec<Ty>>> = BTreeMap::new();
+        let mut record = |ci: usize, pi: usize, params: Option<Vec<Ty>>| {
+            let entry = inferred.entry((ci, pi));
+            match params {
+                Some(ps) if ps.iter().all(Ty::is_complete) => {
+                    entry
+                        .and_modify(|existing| {
+                            if let Some(prev) = existing {
+                                if prev.len() != ps.len()
+                                    || !prev.iter().zip(&ps).all(|(a, b)| a == b)
+                                {
+                                    *existing = None;
+                                }
+                            }
+                        })
+                        .or_insert(Some(ps));
+                }
+                _ => {
+                    entry.and_modify(|e| *e = None).or_insert(None);
+                }
+            }
+        };
+        fn walk_uses(
+            nodes: &[Node],
+            scope: &Scope,
+            types: &Types,
+            file: &File,
+            comp_index: &BTreeMap<&str, usize>,
+            record: &mut impl FnMut(usize, usize, Option<Vec<Ty>>),
+        ) {
+            for node in nodes {
+                match node {
+                    Node::Use {
+                        name,
+                        args,
+                        children,
+                        ..
+                    } => {
+                        walk_uses(children, scope, types, file, comp_index, record);
+                        let Some(&target_ci) = comp_index.get(name.as_str()) else {
+                            continue;
+                        };
+                        let target = &file.components[target_ci];
+                        for (pi, p) in target.props.iter().enumerate() {
+                            if !matches!(types.components[target_ci].props.get(pi), Some(Ty::Action(None))) {
+                                continue;
+                            }
+                            let Some(arg) = args.iter().find(|a| a.name == p.name) else {
+                                continue;
+                            };
+                            match infer(&arg.value, scope, &types.shapes) {
+                                Ok(Ty::Action(Some(ps))) => record(target_ci, pi, Some(ps)),
+                                _ => record(target_ci, pi, None),
+                            }
+                        }
+                    }
+                    Node::Element { children, .. } => {
+                        walk_uses(children, scope, types, file, comp_index, record);
+                    }
+                    Node::When { then, otherwise, .. } => {
+                        walk_uses(then, scope, types, file, comp_index, record);
+                        walk_uses(otherwise, scope, types, file, comp_index, record);
+                    }
+                    Node::Each {
+                        var,
+                        index,
+                        list,
+                        body,
+                        ..
+                    } => {
+                        let mut inner = scope.clone();
+                        let item_ty = infer(list, scope, &types.shapes)
+                            .ok()
+                            .and_then(|t| match t {
+                                Ty::List(inner) | Ty::BoundedList(inner, _) => Some(*inner),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        let mut bindings = vec![(var.clone(), Ref::Local(0), item_ty)];
+                        if let Some(idx) = index {
+                            bindings.push((idx.clone(), Ref::Local(1), Ty::Number));
+                        }
+                        inner.push(bindings);
+                        walk_uses(body, &inner, types, file, comp_index, record);
+                    }
+                    Node::Match {
+                        subject,
+                        some,
+                        none,
+                        ..
+                    } => {
+                        let mut inner = scope.clone();
+                        let val_ty = infer(subject, scope, &types.shapes)
+                            .ok()
+                            .and_then(|t| match t {
+                                Ty::Option(inner) => Some(*inner),
+                                _ => None,
+                            })
+                            .unwrap_or(Ty::Unknown);
+                        inner.push(vec![(some.0.clone(), Ref::Local(0), val_ty)]);
+                        walk_uses(&some.1, &inner, types, file, comp_index, record);
+                        walk_uses(none, scope, types, file, comp_index, record);
+                    }
+                    Node::WithStyle { body, .. } => {
+                        walk_uses(body, scope, types, file, comp_index, record);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (ci, c) in file.components.iter().enumerate() {
+            let scope = if ci == 0 {
+                types.component_scope(&expanded.root, &types.components[0])
+            } else {
+                types.component_scope(c, &types.components[ci])
+            };
+            walk_uses(&c.view, &scope, types, file, &comp_index, &mut record);
+        }
+        let mut changed = false;
+        for ((ci, pi), maybe_ps) in inferred {
+            if let Some(ps) = maybe_ps {
+                if matches!(types.components[ci].props.get(pi), Some(Ty::Action(None))) {
+                    types.components[ci].props[pi] = Ty::Action(Some(ps));
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// Verify typed `action(T...)` and explicit zero-arity `action()` props both
 /// at every `Node::Use` call site and at call sites inside the declaring component.
 fn check_typed_action_props(
