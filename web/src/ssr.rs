@@ -97,6 +97,7 @@ impl SsrRenderer {
         )?;
         let map = contract::SourceMap::empty();
         let mut census = Census::default();
+        census.markup_only = true;
         let plan_view = Plan::new(&self.plan);
         let route_list = vec![(url.to_owned(), "index.html".to_owned())];
         let mut page = projection::project_plan(
