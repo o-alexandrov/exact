@@ -386,6 +386,135 @@ impl Sheet {
         self.current_doc += 1;
     }
 
+
+    /// Record a worker's interned CSS entries into this sheet and return
+    /// the `local_id -> global_id` remap table. Must be called in route order
+    /// for each worker shard before remapping placeholder tokens.
+    pub(crate) fn merge_worker(&mut self, other: &Self, doc_offset: usize) -> Vec<usize> {
+        if !other.enabled {
+            self.enabled = false;
+        }
+        let mut remap = Vec::with_capacity(other.entries.len());
+        for entry in &other.entries {
+            let global_id = if let Some(&id) = self.index.get(&entry.css) {
+                let target = &mut self.entries[id];
+                target.uses += entry.uses;
+                for &doc in &entry.docs {
+                    target.docs.insert(doc_offset + doc);
+                }
+                id
+            } else {
+                let id = self.entries.len();
+                let docs = entry.docs.iter().map(|&doc| doc_offset + doc).collect();
+                self.entries.push(Entry {
+                    css: entry.css.clone(),
+                    uses: entry.uses,
+                    docs,
+                    class_name: None,
+                });
+                self.index.insert(entry.css.clone(), id);
+                id
+            };
+            remap.push(global_id);
+        }
+        self.current_doc = self.current_doc.max(doc_offset + other.current_doc);
+        remap
+    }
+
+    /// Remap placeholder tokens `\x1d[HJPQ]<local_id>\x1d` in `text` to global IDs.
+    /// Also shifts `activation_range` and `region_doc` byte offsets if provided.
+    pub(crate) fn remap_tokens(
+        text: &str,
+        remap: &[usize],
+        region_doc: Option<&mut crate::regions::Document>,
+        data_activation: Option<&mut std::ops::Range<usize>>,
+    ) -> String {
+        if remap.is_empty() || !text.contains(Self::MARK) {
+            return text.to_owned();
+        }
+        let identity = remap.iter().enumerate().all(|(i, &g)| i == g);
+        if identity {
+            return text.to_owned();
+        }
+        let rewrite = |slice: &str, record_offsets: bool| -> (String, Vec<(usize, usize)>) {
+            if !slice.contains(Self::MARK) {
+                return (slice.to_owned(), Vec::new());
+            }
+            let mut out = String::with_capacity(slice.len());
+            let mut map = Vec::new();
+            let mut pos = 0usize;
+            while let Some(rel) = slice[pos..].find(Self::MARK) {
+                let start = pos + rel;
+                out.push_str(&slice[pos..start]);
+                let after_start = start + 1;
+                let Some(end_rel) = slice[after_start..].find(Self::MARK) else {
+                    out.push(Self::MARK);
+                    pos = after_start;
+                    break;
+                };
+                let token = &slice[after_start..after_start + end_rel];
+                let next_pos = after_start + end_rel + 1;
+                let kind = token.as_bytes().first().copied();
+                let id = token.get(1..).and_then(|s| s.parse::<usize>().ok());
+                if let (Some(k @ (b'H' | b'J' | b'P' | b'Q')), Some(local_id)) = (kind, id) {
+                    if let Some(&global_id) = remap.get(local_id) {
+                        out.push(Self::MARK);
+                        out.push(k as char);
+                        out.push_str(&global_id.to_string());
+                        out.push(Self::MARK);
+                    } else {
+                        out.push(Self::MARK);
+                        out.push_str(token);
+                        out.push(Self::MARK);
+                    }
+                } else {
+                    out.push(Self::MARK);
+                    out.push_str(token);
+                    out.push(Self::MARK);
+                }
+                if record_offsets {
+                    map.push((next_pos, out.len()));
+                }
+                pos = next_pos;
+            }
+            out.push_str(&slice[pos..]);
+            (out, map)
+        };
+        if let Some(doc) = region_doc {
+            let act_start = doc.activation.start.min(text.len());
+            let act_end = doc.activation.end.min(text.len());
+            let shape_start = act_start.saturating_sub(doc.shape_bytes);
+            let (head_and_markup, _) = rewrite(&text[..shape_start], false);
+            let (shape, _) = rewrite(&text[shape_start..act_start], false);
+            let (act, act_map) = rewrite(&text[act_start..act_end], true);
+            let (tail, _) = rewrite(&text[act_end..], false);
+            let new_act_start = head_and_markup.len() + shape.len();
+            let new_act_end = new_act_start + act.len();
+            doc.shape_bytes = shape.len();
+            doc.activation = new_act_start..new_act_end;
+            doc.remap_ranges(
+                |old| {
+                    let i = act_map.partition_point(|&(end, _)| end <= old);
+                    let (before, after) = act_map[..i].last().copied().unwrap_or_default();
+                    after + (old - before)
+                },
+                |s| rewrite(s, false).0,
+            );
+            format!("{head_and_markup}{shape}{act}{tail}")
+        } else if let Some(range) = data_activation {
+            let act_start = range.start.min(text.len());
+            let act_end = range.end.min(text.len());
+            let (head_and_markup, _) = rewrite(&text[..act_start], false);
+            let (act, _) = rewrite(&text[act_start..act_end], false);
+            let (tail, _) = rewrite(&text[act_end..], false);
+            let new_act_start = head_and_markup.len();
+            *range = new_act_start..new_act_start + act.len();
+            format!("{head_and_markup}{act}{tail}")
+        } else {
+            rewrite(text, false).0
+        }
+    }
+
     fn intern(&mut self, css: &str) -> Option<usize> {
         if !self.enabled
             || css.is_empty()

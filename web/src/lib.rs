@@ -538,10 +538,12 @@ fn prepare_inner(
             Some(app_data::Input::Wasm(digest)) => Some(digest),
             None => None,
         };
+    let compiled = std::sync::Arc::new(compiled);
     let location_params = routes::location_params(&compiled);
     let location_rows = routes::location_rows(&compiled, &location_params);
     let locations = routes::CheckedLocations::new(&location_rows);
     let mut plan = plan::Plan::new(&compiled);
+    plan.facts.shared_plan = Some(std::sync::Arc::clone(&compiled));
     readers.check_baked(&plan, &mut replies, map, &app)?;
     plan.facts.replies = replies;
     plan.locations = Some(&locations);
@@ -751,7 +753,7 @@ fn prepare_inner(
             paint.fallback = delta.as_ref().err().copied();
         }
         paint.delta = delta.ok();
-        paint.draft = Some((compiled.clone(), environment, census.pointer.css.clone()));
+        paint.draft = Some(((*compiled).clone(), environment, census.pointer.css.clone()));
         if paint.delta.is_some() {
             return Ok(Prepared {
                 inputs_sha256: hash,
@@ -949,6 +951,498 @@ fn prepare_inner(
         census.edit_only,
         census.paint.is_some(),
     );
+    commands::share_dialog_copies_for_build(&plan, map);
+    let _ = crate::control::admission::for_plan(&plan);
+    let plan_grouped = grouped::selected(&plan);
+    let plan_route_input = routes::input(&plan);
+    let plan_platforms = resource::sources::platforms(&plan);
+    let plan_window_mode = window_mode::enabled(&plan);
+    let plan_has_tabpanel = output::plan_has_tabpanel(&plan);
+    let parallel_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8);
+    let can_parallel = parallel_threads > 1
+        && routes.len() >= 16
+        && !options.development
+        && options.fragment.is_none()
+        && census.embed.is_none()
+        && snapshot.is_none()
+        && !census.edit_only
+        && census.edit_scripts.is_none()
+        && census.paint.is_none()
+        && census.shadow_edit.is_none()
+        && !census.shared_region_url
+        && readers.is_empty()
+        && !plan.facts.drawings.enabled()
+        && viewport_meta.is_ok()
+        && timed().is_none();
+    #[cfg(test)]
+    let can_parallel = can_parallel
+        && !census.scan_route_patterns
+        && census.omit.is_none()
+        && !census.publication_work.disable_parallel_routes;
+    if can_parallel {
+        let viewport_meta_str = viewport_meta.as_ref().unwrap().as_str();
+        let worker_count = parallel_threads.min(routes.len() / 4).max(1);
+        let chunk_size = routes.len().div_ceil(worker_count);
+        let plan_cfg = plan.worker_config();
+        let census_cfg = census.worker_config();
+        struct WorkerOut {
+            census: census::WorkerCensusDelta,
+            doc_offset: usize,
+            files: Vec<(String, String)>,
+            extra_files: BTreeMap<String, Vec<u8>>,
+            document_files: Vec<String>,
+            statuses: BTreeMap<String, u16>,
+            tabs_by_document: BTreeMap<String, tab_keys::Script>,
+            route_records: Vec<native_route::RouteRecord>,
+            readonly_sites: std::collections::BTreeSet<usize>,
+            control_needs: BTreeMap<String, control::Needs>,
+            elements: BTreeMap<String, exact_diag::Range>,
+            region_links: BTreeMap<String, Vec<String>>,
+            data_activations: BTreeMap<String, std::ops::Range<usize>>,
+            region_scripts: BTreeMap<String, regions::Document>,
+            long_list_hints: BTreeMap<String, list_hint::Hint>,
+            tx_docs: Vec<region_tx::TxDoc>,
+        }
+        let plan_cfg_ref = &plan_cfg;
+        let census_cfg_ref = &census_cfg;
+        let compiled_ref = &compiled;
+        let routes_ref = &routes;
+        let shells_ref = &shells;
+        let control_mode_css_ref = &control_mode_css;
+        let preview_head_ref = &preview_head;
+        let app_head_ref = &collected.head;
+        let fonts_ref = &fonts;
+        let all_tabs_ref = &all_tabs;
+        let location_rows_ref = &location_rows;
+        let app_ref = &app;
+        let mut worker_results: Vec<Result<WorkerOut, Box<exact_diag::Diagnostic>>> = Vec::new();
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for worker_idx in 0..worker_count {
+                let start = worker_idx * chunk_size;
+                let end = ((worker_idx + 1) * chunk_size).min(routes_ref.len());
+                if start >= end {
+                    continue;
+                }
+                let slice = &routes_ref[start..end];
+                handles.push(scope.spawn(move || -> Result<WorkerOut, Box<exact_diag::Diagnostic>> {
+                    let mut w_plan = plan_cfg_ref.build(
+                        compiled_ref.as_ref(),
+                        std::sync::Arc::clone(compiled_ref),
+                    );
+                    let mut w_census = census_cfg_ref.build();
+                    let mut w_router_cache = plan::RouterCache::default();
+                    w_plan.router_cache = Some(w_router_cache.for_publication(router_key));
+                    let w_locations = routes::CheckedLocations::new(location_rows_ref);
+                    w_plan.locations = Some(&w_locations);
+                    commands::share_dialog_copies_for_build(&w_plan, map);
+                    let _ = crate::control::admission::for_plan(&w_plan);
+                    let mut w_tab_cache: BTreeMap<BTreeMap<u32, usize>, tab_keys::Selection> =
+                        BTreeMap::new();
+                    let mut w_list_hint_cache = list_hint::Cache::default();
+                    let mut w_tx_route_cache = activation_cache::TxRouteCache::default();
+                    let mut out_files = Vec::with_capacity(slice.len());
+                    let mut out_extra_files = BTreeMap::new();
+                    let mut out_document_files = Vec::with_capacity(slice.len());
+                    let mut out_statuses = BTreeMap::new();
+                    let mut out_tabs_by_document = BTreeMap::new();
+                    let mut out_route_records = Vec::with_capacity(slice.len());
+                    let mut out_readonly_sites = std::collections::BTreeSet::new();
+                    let mut out_control_needs = BTreeMap::new();
+                    let mut out_elements = BTreeMap::new();
+                    let mut out_region_links = BTreeMap::new();
+                    let mut out_data_activations = BTreeMap::new();
+                    let mut out_region_scripts = BTreeMap::new();
+                    let mut out_long_list_hints = BTreeMap::new();
+                    let mut out_tx_docs = Vec::new();
+                    for (url, file) in slice {
+                        w_census.css_sheet.next_doc();
+                        w_census.mode_css.clone_from(control_mode_css_ref);
+                        let pattern_shell = shells_ref.contains(file) || file == "404.html";
+                        w_census.defer_route_links = false;
+                        w_census.pattern_cover =
+                            pattern_shell || !w_plan.query_params.is_empty() && !url.contains('?');
+                        w_census.defer_cover =
+                            !routed || request_regions && (!baked_stack || w_census.pattern_cover);
+                        w_census.ink_order = "";
+                        let previous = w_census
+                            .refusals
+                            .keys()
+                            .cloned()
+                            .collect::<std::collections::BTreeSet<_>>();
+                        let runner = w_plan.boot(url);
+                        let mut own_selection = false;
+                        let (mut page, route_proof, route_draws, tx_route_name) = runner
+                            .and_then(|runner| {
+                                let route_draws = w_plan.facts.drawings.on_route(&w_plan, &runner)
+                                    || w_plan.facts.worlds.on_route(&w_plan, &runner);
+                                let proof = (!client_shell
+                                    && routed
+                                    && !plan_window_mode
+                                    && !route_draws)
+                                    .then(|| {
+                                        native_route::prove(&w_plan, map, app_ref, url, Some(&runner))
+                                    });
+                                let native = proof
+                                    .as_ref()
+                                    .is_some_and(native_route::Proof::is_static);
+                                w_census.native = native;
+                                w_census.mixed |= w_census.native;
+                                w_census.drawings.clone_from(&w_plan.facts.drawings);
+                                let publishes_runtime = !routed
+                                    || plan_platforms
+                                    || plan_window_mode
+                                    || routes::varies(&w_plan, url);
+                                let activates = !w_census.native && publishes_runtime;
+                                let grouped = plan_grouped;
+                                let can_change_route = (all_tabs_ref.script.is_some() || grouped)
+                                    && w_plan.router.is_some()
+                                    && !native
+                                    && publishes_runtime
+                                    && base_live
+                                    && (plan_route_input || request_regions)
+                                    && (!request_regions
+                                        || pattern_shell
+                                        || regions::continues(&w_plan, &runner)
+                                            .map_err(projection::unsupported)?);
+                                let mut route_arms: Option<BTreeMap<u32, usize>> = None;
+                                let current;
+                                let tabs = if all_tabs_ref.script.is_some() && w_plan.router.is_some() {
+                                    if can_change_route && !tx_split {
+                                        all_tabs_ref
+                                    } else {
+                                        let arms = route_arms.get_or_insert_with(|| {
+                                            regions::selection(&w_plan, &runner)
+                                        });
+                                        current = w_tab_cache
+                                            .entry(arms.clone())
+                                            .or_insert_with(|| {
+                                                tab_keys::select_arms(&w_plan, arms.clone())
+                                            })
+                                            .clone();
+                                        &current
+                                    }
+                                } else {
+                                    all_tabs_ref
+                                };
+                                w_census.authored_tab_keys.clone_from(&tabs.authored);
+                                let script = if tx_split {
+                                    tabs.script.and(all_tabs_ref.script)
+                                } else {
+                                    tabs.script
+                                };
+                                if let Some(script) = script {
+                                    out_tabs_by_document.insert(file.clone(), script);
+                                }
+                                let mut projection_plan =
+                                    plan::Plan::for_projection(&w_plan, runner.plan());
+                                projection_plan.facts.embed_non_doc.set(false);
+                                let live_page = activates && base_live;
+                                let tx_route_name = region_tx::TxDoc::prepare_projection_plan(
+                                    tx_split,
+                                    release_single_session,
+                                    &w_plan,
+                                    &runner,
+                                    url,
+                                    live_page,
+                                    activates,
+                                    base_live,
+                                    false,
+                                    &w_census,
+                                    false,
+                                    &mut route_arms,
+                                    &mut w_tx_route_cache,
+                                    &mut projection_plan,
+                                    &mut own_selection,
+                                );
+                                let mut page = projection::project_plan(
+                                    projection_plan,
+                                    &runner,
+                                    map,
+                                    app_ref,
+                                    routes_ref,
+                                    &mut w_census,
+                                    (live_page, style_candidate && activates),
+                                )?;
+                                if grouped {
+                                    let writes_router = activates
+                                        && base_live
+                                        && w_plan.router.is_some_and(|id| {
+                                            active::writable(&w_plan).contains(&id.0)
+                                        });
+                                    page.grouped_style = grouped::document_sheet(
+                                        &w_plan,
+                                        &runner,
+                                        can_change_route || writes_router,
+                                    );
+                                }
+                                let arms = route_arms
+                                    .get_or_insert_with(|| regions::selection(&w_plan, &runner));
+                                list_hint::collect_cached(
+                                    &w_plan,
+                                    arms,
+                                    map,
+                                    app_ref,
+                                    file,
+                                    &mut w_list_hint_cache,
+                                    &mut out_long_list_hints,
+                                );
+                                Ok((page, proof, route_draws, tx_route_name))
+                            })
+                            .map_err(|mut d| {
+                                if file == "404.html" {
+                                    d.message = format!("Authored notfound route: {}", d.message);
+                                }
+                                d
+                            })?;
+                        if file == "404.html" {
+                            for (key, d) in &mut w_census.refusals {
+                                if !previous.contains(key) {
+                                    d.message = format!("Authored notfound route: {}", d.message);
+                                }
+                            }
+                        }
+                        if let Some(status) = page.head.status {
+                            out_statuses.insert(file.clone(), status);
+                        }
+                        let root_css = if page.root_height {
+                            projection::styles::ROOT_CHAIN
+                        } else if routes::joined(&w_plan) {
+                            "html,body{height:100%}"
+                        } else {
+                            ""
+                        };
+                        let paint_scheme = page.paired_paint
+                            || control_paired_paint
+                            || w_census.edit_scheme != "light dark";
+                        let scheme = (paint_scheme || !page.grouped_style.is_empty())
+                            .then_some(w_census.edit_scheme);
+                        let mode_css = w_census.mode_css.values().cloned().collect::<String>();
+                        let viewport = if page.viewport_activation {
+                            resource::sources::paint_guard(
+                                &w_plan,
+                                true,
+                                page.viewport_reads.as_ref(),
+                            )
+                            .map_err(|why| {
+                                refusal(
+                                    diagnostic::STATIC,
+                                    why,
+                                    "Preserve the platform activation guard",
+                                )
+                            })?
+                        } else {
+                            String::new()
+                        };
+                        page.host_head.push_str(preview_head_ref);
+                        page.app_head.clone_from(app_head_ref);
+                        use projection::styles::{html_css, local_insets, HtmlCss};
+                        let (pointer, sizes) = w_census.pointer.sheets();
+                        let mut layout_css = w_census.layout_defaults.css()
+                            + html_css(&mode_css, HtmlCss::StyleElement).as_ref();
+                        w_census.css_sheet.apply_doc(
+                            &mut layout_css,
+                            page.covered,
+                            !page.drag_style.is_empty(),
+                            !w_census.sites.is_empty(),
+                            false,
+                        );
+                        w_plan.facts.replies.style(&mut layout_css);
+                        for rule in w_census.control_paint.values() {
+                            layout_css.push_str(html_css(rule, HtmlCss::StyleElement).as_ref());
+                        }
+                        layout_css.push_str(html_css(pointer, HtmlCss::StyleElement).as_ref());
+                        layout_css
+                            .push_str(html_css(&page.part_style, HtmlCss::StyleElement).as_ref());
+                        let sheets = if w_census.embed.is_none() && w_census.fragment.is_none() {
+                            routes::split::sheet_style(&w_plan)
+                        } else {
+                            ""
+                        };
+                        layout_css.push_str(sheets);
+                        layout_css.push_str(
+                            html_css(&page.animation_style, HtmlCss::StyleElement).as_ref(),
+                        );
+                        layout_css.push_str(
+                            html_css(&page.grouped_style, HtmlCss::StyleElement).as_ref(),
+                        );
+                        layout_css
+                            .push_str(html_css(&page.drag_style, HtmlCss::StyleElement).as_ref());
+                        if page.destructive_ink {
+                            let button_scheme = (scheme.is_none()
+                                && w_census.scheme_cookie.is_none())
+                                .then_some(w_census.edit_scheme);
+                            layout_css.push_str(&projection::props::destructive::stylesheet(
+                                button_scheme,
+                            ));
+                        }
+                        let insets = w_census.local_insets
+                            | pointer_local_insets
+                            | projection::styles::reads_local_inset(&page.grouped_style);
+                        if insets != 0 {
+                            local_insets(&mut layout_css, ":root", insets, !sheets.is_empty());
+                        }
+                        let route_css = if page.covered && page.split_style.is_empty() {
+                            output::covering_css(plan_has_tabpanel)
+                        } else {
+                            &page.split_style
+                        };
+                        let mut root_css =
+                            format!("{root_css}{layout_css}{route_css}{fonts_ref}");
+                        if let Some(scheme) = scheme {
+                            output::append_scheme(&mut root_css, scheme);
+                        }
+                        if !viewport.is_empty() {
+                            page.html.insert_str(0, &viewport);
+                        }
+                        let externalize_session = !w_plan.facts.replies.has_streams()
+                            && !w_census.split_regions
+                            && !tx_split
+                            && !w_census.data_regions
+                            && (client_shell || (routed && page.activation.len() >= 64 * 1024));
+                        if externalize_session {
+                            output::cache_session(&mut page, lang, options.development, &mut out_extra_files);
+                        }
+                        let html = output::open_document(
+                            title,
+                            lang,
+                            &page,
+                            (w_census.ink_order, &root_css, sizes),
+                            viewport_meta_str,
+                            false,
+                        );
+                        out_route_records.push(native_route::RouteRecord::new(
+                            url.clone(),
+                            file.clone(),
+                            route_proof,
+                            route_draws,
+                            plan_window_mode,
+                            &page,
+                            !viewport.is_empty(),
+                        ));
+                        if page
+                            .control_hooks
+                            .as_ref()
+                            .is_some_and(|h| h.event_dispatch().is_some())
+                        {
+                            out_readonly_sites.extend(page.control_needs.readonly_sites());
+                        }
+                        if page.control_needs.early_input.is_some()
+                            || !page.control_needs.union.is_empty()
+                        {
+                            out_control_needs.insert(file.clone(), page.control_needs);
+                        }
+                        for (path, range) in page.elements {
+                            out_elements.insert(format!("{url}#{path}"), range);
+                        }
+                        if !page.region_links.is_empty() {
+                            out_region_links.insert(file.clone(), page.region_links);
+                        }
+                        if page.activation_module && !page.activation.is_empty() {
+                            out_data_activations.insert(
+                                file.clone(),
+                                html.len() - page.activation.len()..html.len(),
+                            );
+                        }
+                        if w_census.split_regions {
+                            if let Some(view) = page.activation_view {
+                                out_region_scripts.insert(
+                                    file.clone(),
+                                    regions::Document {
+                                        cold: page.cold,
+                                        rebind_controls: page.rebind_controls,
+                                        activation: html.len() - page.activation.len()..html.len(),
+                                        shape_bytes: if literal_regions {
+                                            page.shape_data.len()
+                                        } else {
+                                            0
+                                        },
+                                        view,
+                                        edits: page.region_edits,
+                                        sites: page.region_sites,
+                                        covered: page.covered,
+                                        pattern_shell,
+                                        deferred_href: page.deferred_href,
+                                        draft: page.region_draft,
+                                        own_selection,
+                                        early_controls: page
+                                            .control_hooks
+                                            .as_ref()
+                                            .is_some_and(|hooks| hooks.activates_early()),
+                                    },
+                                );
+                            }
+                        }
+                        region_tx::TxDoc::record(
+                            &mut out_tx_docs,
+                            tx_route_name,
+                            &page.activation,
+                            url,
+                            file,
+                            out_tabs_by_document.contains_key(file),
+                        );
+                        out_document_files.push(file.clone());
+                        out_files.push((file.clone(), html));
+                    }
+                    Ok(WorkerOut {
+                        census: w_census.into_worker_delta(),
+                        doc_offset: start,
+                        files: out_files,
+                        extra_files: out_extra_files,
+                        document_files: out_document_files,
+                        statuses: out_statuses,
+                        tabs_by_document: out_tabs_by_document,
+                        route_records: out_route_records,
+                        readonly_sites: out_readonly_sites,
+                        control_needs: out_control_needs,
+                        elements: out_elements,
+                        region_links: out_region_links,
+                        data_activations: out_data_activations,
+                        region_scripts: out_region_scripts,
+                        long_list_hints: out_long_list_hints,
+                        tx_docs: out_tx_docs,
+                    })
+                }));
+            }
+            for handle in handles {
+                worker_results.push(
+                    handle
+                        .join()
+                        .expect("parallel route projection worker panicked"),
+                );
+            }
+        });
+        for result in worker_results {
+            let mut w = result?;
+            let remap = census.css_sheet.merge_worker(&w.census.css_sheet, w.doc_offset);
+            census.merge_worker(w.census);
+            for (file, html) in w.files {
+                let remapped = css_sheet::Sheet::remap_tokens(
+                    &html,
+                    &remap,
+                    w.region_scripts.get_mut(&file),
+                    w.data_activations.get_mut(&file),
+                );
+                files.insert(file, remapped.into_bytes());
+            }
+            files.extend(w.extra_files);
+            document_files.extend(w.document_files);
+            statuses.extend(w.statuses);
+            tabs_by_document.extend(w.tabs_by_document);
+            route_records.extend(w.route_records);
+            readonly_sites.extend(w.readonly_sites);
+            control_needs.extend(w.control_needs);
+            elements.extend(w.elements);
+            region_links.extend(w.region_links);
+            data_activations.extend(w.data_activations);
+            region_scripts.extend(w.region_scripts);
+            long_list_hints.extend(w.long_list_hints);
+            tx_docs.extend(w.tx_docs);
+        }
+    } else {
     for (url, file) in &routes {
         census.css_sheet.next_doc();
         census.mode_css.clone_from(&control_mode_css);
@@ -1016,17 +1510,17 @@ fn prepare_inner(
                     (drag || resource::live(plan, snapshot.is_some())) && !literal_mode
                 });
                 let publishes_runtime = !routed
-                    || routes::varies(document_plan, url)
-                    || resource::sources::platforms(&plan)
-                    || window_mode::enabled(&plan);
+                    || plan_platforms
+                    || plan_window_mode
+                    || routes::varies(document_plan, url);
                 let activates = !census.native && publishes_runtime;
-                let grouped = grouped::selected(document_plan);
+                let grouped = plan_grouped;
                 let can_change_route = (all_tabs.script.is_some() || grouped)
                     && plan.router.is_some()
                     && !native
                     && publishes_runtime
                     && base_live
-                    && (routes::input(&plan) || request_regions)
+                    && (plan_route_input || request_regions)
                     && (!request_regions
                         || pattern_shell
                         || regions::continues(&plan, &runner).map_err(projection::unsupported)?);
@@ -1242,7 +1736,7 @@ fn prepare_inner(
         }
         let cover = page.covered || census.embed.is_some() && routes::joined(&plan);
         let route_css = if cover && page.split_style.is_empty() {
-            output::covering_css(output::plan_has_tabpanel(&plan))
+            output::covering_css(plan_has_tabpanel)
         } else {
             &page.split_style
         };
@@ -1364,6 +1858,7 @@ fn prepare_inner(
             document_files.insert(file.clone());
         }
         files.insert(file.clone(), html.into_bytes());
+    }
     }
     census
         .css_sheet
