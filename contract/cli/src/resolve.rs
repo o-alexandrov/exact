@@ -250,7 +250,7 @@ pub(crate) fn resolve_reading_in(
         ));
     }
     if let Some(slug) = spec.strip_prefix("local/") {
-        if *from != Origin::App {
+        if !matches!(from, Origin::App | Origin::Package { .. }) {
             return Err((
                 "contract-use-local",
                 format!("Import `{spec}` from an app source."),
