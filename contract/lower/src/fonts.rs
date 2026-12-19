@@ -77,22 +77,14 @@ impl Lowerer<'_> {
                     );
                 }
                 let source = Path::new(&face.source);
-                let lower = face.source.to_ascii_lowercase();
-                if lower.ends_with(".woff2") {
-                    return err(
-                        "lower-font-format",
-                        format!("`{}` is WOFF2; v1 font sources are TTF or OTF", face.source),
-                        face.span,
-                    );
-                }
                 let extension = source
                     .extension()
                     .and_then(|x| x.to_str())
                     .map(str::to_ascii_lowercase);
-                if !matches!(extension.as_deref(), Some("ttf" | "otf")) {
+                if !matches!(extension.as_deref(), Some("ttf" | "otf" | "woff2")) {
                     return err(
                         "lower-font-format",
-                        format!("`{}` is not a TTF or OTF source", face.source),
+                        format!("`{}` is not a TTF, OTF, or WOFF2 source", face.source),
                         face.span,
                     );
                 }

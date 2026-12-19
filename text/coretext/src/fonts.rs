@@ -174,8 +174,14 @@ impl Fonts {
         let loaded = CtFont::main_bundle_resources_dir().and_then(|res| {
             let rel = source.trim_start_matches("./").trim_start_matches('/');
             let full = res.join(rel);
-            let bytes = std::fs::read(&full).ok()?;
-            let font = CtFont::from_bytes(&bytes, 16.)?;
+            let ttf = full.with_extension("ttf");
+            let font = std::fs::read(&ttf)
+                .ok()
+                .and_then(|bytes| CtFont::from_bytes(&bytes, 16.))
+                .or_else(|| {
+                    let bytes = std::fs::read(&full).ok()?;
+                    CtFont::from_bytes(&bytes, 16.)
+                })?;
             let ps = font.postscript_name();
             let id = self.push(if ps.is_empty() { source.clone() } else { ps }, font);
             Some(id.0)

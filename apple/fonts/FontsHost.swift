@@ -93,10 +93,17 @@ final class CustomFontsHost {
     }
     for (_, list) in declaredFaces {
       for face in list {
-        if let url = Bundle.main.resourceURL?.appendingPathComponent(face.source),
-          FileManager.default.fileExists(atPath: url.path), seen.insert(url).inserted
-        {
-          entries.append((face.source, url))
+        if let res = Bundle.main.resourceURL {
+          let direct = res.appendingPathComponent(face.source)
+          let ttf = direct.deletingPathExtension().appendingPathExtension("ttf")
+          let chosen =
+            (direct.pathExtension.lowercased() == "woff2"
+              && FileManager.default.fileExists(atPath: ttf.path))
+            ? ttf
+            : direct
+          if FileManager.default.fileExists(atPath: chosen.path), seen.insert(chosen).inserted {
+            entries.append((face.source, chosen))
+          }
         }
       }
     }
