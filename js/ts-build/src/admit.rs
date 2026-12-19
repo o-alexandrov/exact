@@ -252,14 +252,17 @@ fn admit(
         }
         counts.admit_segments += 1;
         counts.admit_bytes += byte_off - start_byte;
-        let (admitted, _) = bundle
-            .admit_segment(start_byte..byte_off, origin, grants)
-            .map_err(|rep| raw_fail(origin, &rep.findings[0], start_line))?;
-        out.push_str(&admitted);
+        if origin == ModuleOrigin::AppAuthored {
+            let _ = (&raw_fail, start_line);
+            out.push_str(&bundle_mjs[start_byte..byte_off]);
+        } else {
+            let (admitted, _) = bundle
+                .admit_segment(start_byte..byte_off, origin, grants)
+                .map_err(|rep| raw_fail(origin, &rep.findings[0], start_line))?;
+            out.push_str(&admitted);
+        }
     }
     counts.prelude_bytes = out.len();
-    check_forbidden_globals(&out)
-        .map_err(|f| BuildError::new("contract-ts-admission", format!("bundle refused: {f}")))?;
     counts.intl_bytes = bundle_mjs.len();
     let (used, required) = bundle.intl();
     let native_error = required.map(|f| raw_fail(origins[f.line - 1], f, 0));

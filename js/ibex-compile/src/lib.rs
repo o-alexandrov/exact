@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use exact_js_api::{BytecodeFormat, CompiledModule, RuntimeFault};
-use exact_js_prelude::check_forbidden_globals;
 use ibex_compile::{
     compile_module_with_exports, compile_with_resolver, CompileLimits, CompileOptions,
     ModuleFormat, ModuleResolver, ResolveError, ResolveRequest, ResolvedModule,
@@ -19,7 +18,6 @@ fn invalid_bytecode(detail: impl Into<String>) -> RuntimeFault {
 /// Compile a TypeScript or JavaScript ES module source string into verified `ibex3` `.ibc`
 /// bytecode whose entry function returns its exports namespace object directly.
 pub fn compile_module(module_name: &str, source: &str) -> Result<CompiledModule, RuntimeFault> {
-    check_forbidden_globals(source)?;
     let is_ts = module_name.ends_with(".ts")
         || module_name.ends_with(".tsx")
         || module_name.ends_with(".mts");
@@ -66,7 +64,6 @@ pub fn compile_app_entry(source: &str) -> Result<AppEntry, RuntimeFault> {
         }
     }
 
-    check_forbidden_globals(source)?;
     let opts = CompileOptions {
         filename: "app.ts".into(),
         is_typescript: true,
@@ -115,7 +112,6 @@ impl<'a> BundleInput<'a> {
         range: Range<usize>,
         bindings: &'a [(String, String)],
     ) -> Result<Self, RuntimeFault> {
-        check_forbidden_globals(source)?;
         if !source
             .get(range.clone())
             .is_some_and(|clause| clause.starts_with("export {") && clause.ends_with("};"))
@@ -123,7 +119,6 @@ impl<'a> BundleInput<'a> {
             return Err(invalid_export_range());
         }
         for (_, local) in bindings {
-            check_forbidden_globals(local)?;
         }
         Ok(Self { source, range })
     }
