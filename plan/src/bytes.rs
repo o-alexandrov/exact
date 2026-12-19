@@ -13,7 +13,7 @@ pub(crate) use simdutf8::compat::from_utf8;
 /// Most rows, strings, or pool bytes one count may announce; a hostile count
 /// is refused before anything is allocated from it. 64 Mi: a large app's code
 /// pool passes 16 MiB, and `count` also refuses any count over the bytes left.
-pub const MAX_COUNT: usize = 1 << 29;
+pub const MAX_COUNT: usize = 1 << 26;
 
 /// Most elements reserved up front from an announced count; a larger count
 /// grows the vector as elements actually decode, so a short payload cannot
@@ -100,6 +100,39 @@ impl<'a> Reader<'a> {
     /// Little-endian u32.
     pub fn u32(&mut self) -> Result<u32, PlanError> {
         Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+
+    /// ULEB128-encoded u32.
+    pub fn varu32(&mut self) -> Result<u32, PlanError> {
+        let mut out = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let b = self.u8()?;
+            if shift == 28 && (b & 0xf0) != 0 {
+                return Err(PlanError::BadCount(u32::MAX));
+            }
+            out |= ((b & 0x7f) as u32) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+        }
+    }
+
+    /// Zigzag + ULEB128-encoded i32.
+    pub fn vari32(&mut self) -> Result<i32, PlanError> {
+        let v = self.varu32()?;
+        Ok(((v >> 1) as i32) ^ -((v & 1) as i32))
+    }
+
+    /// ULEB128 length-prefixed UTF-8 string, borrowed from the input.
+    pub fn varstr(&mut self) -> Result<&'a str, PlanError> {
+        let n = self.varu32()? as usize;
+        if n > MAX_COUNT || n > self.remaining() {
+            return Err(PlanError::BadCount(n as u32));
+        }
+        let bytes = self.bytes(n)?;
+        from_utf8(bytes).map_err(|_| PlanError::BadUtf8)
     }
 
     /// Little-endian i32.
@@ -214,6 +247,18 @@ impl<'a> Sticky<'a> {
         self.read(Reader::u32)
     }
 
+    /// [`Reader::varu32`].
+    #[inline(never)]
+    pub fn varu32(&mut self) -> u32 {
+        self.read(Reader::varu32)
+    }
+
+    /// [`Reader::vari32`].
+    #[inline(never)]
+    pub fn vari32(&mut self) -> i32 {
+        self.read(Reader::vari32)
+    }
+
     /// [`Reader::i32`].
     #[inline(never)]
     pub fn i32(&mut self) -> i32 {
@@ -279,6 +324,27 @@ impl Writer {
     /// Little-endian u32.
     pub fn u32(&mut self, v: u32) {
         self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    /// ULEB128-encoded u32.
+    pub fn varu32(&mut self, mut v: u32) {
+        while v >= 0x80 {
+            self.buf.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        self.buf.push(v as u8);
+    }
+
+    /// Zigzag + ULEB128-encoded i32.
+    pub fn vari32(&mut self, v: i32) {
+        let zz = ((v << 1) ^ (v >> 31)) as u32;
+        self.varu32(zz);
+    }
+
+    /// ULEB128 length-prefixed UTF-8 string.
+    pub fn varstring(&mut self, s: &str) {
+        self.varu32(s.len() as u32);
+        self.bytes(s.as_bytes());
     }
 
     /// Little-endian i32.

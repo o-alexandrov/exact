@@ -50,6 +50,8 @@ pub struct PlanBuilder {
     /// Equal `args` and `params` runs share one span (see [`Runs`]).
     args_by: Runs,
     params_by: Runs,
+    /// Interned `data` pool slices (`Bytes`), keyed by raw content.
+    data_interned: HashMap<Vec<u8>, Bytes, BuildHasherDefault<BodyHasher>>,
 }
 
 /// A `types` row's structure: what makes two rows equal.
@@ -218,14 +220,22 @@ impl PlanBuilder {
         self.data_bytes(&v.to_bytes())
     }
 
-    /// Append raw encoded value bytes to the data pool.
+    /// Append raw encoded value bytes to the data pool, or return an identical slice already interned.
     pub fn data_bytes(&mut self, bytes: &[u8]) -> Bytes {
+        if bytes.is_empty() {
+            return self.no_data();
+        }
+        if let Some(&existing) = self.data_interned.get(bytes) {
+            return existing;
+        }
         let offset = self.plan.data.len() as u32;
         self.plan.data.to_mut().extend_from_slice(bytes);
-        Bytes {
+        let slice = Bytes {
             offset,
             len: bytes.len() as u32,
-        }
+        };
+        self.data_interned.insert(bytes.to_vec(), slice);
+        slice
     }
 
     /// An empty data reference.
@@ -1240,6 +1250,8 @@ impl PlanBuilder {
         SurfacesId(self.plan.surfaces.len() as u32 - 1)
     }
 
+
+
     /// A node with its bindings, handlers, and (for a canvas) its surface.
     #[allow(clippy::too_many_arguments)]
     pub fn node(
@@ -1254,6 +1266,10 @@ impl PlanBuilder {
     ) -> NodesId {
         let bstart = self.plan.bindings.len() as u32;
         self.plan.bindings.to_mut().extend_from_slice(bindings);
+        let bindings = BindingsRange {
+            start: bstart,
+            len: bindings.len() as u32,
+        };
         let hstart = self.plan.handlers.len() as u32;
         for (event, action, args) in handlers {
             let args = self.args(args);
@@ -1263,19 +1279,17 @@ impl PlanBuilder {
                 args,
             });
         }
+        let handlers = HandlersRange {
+            start: hstart,
+            len: handlers.len() as u32,
+        };
         self.plan.nodes.to_mut().push(NodesRow {
             node_type,
             parent,
             arm,
             order,
-            bindings: BindingsRange {
-                start: bstart,
-                len: bindings.len() as u32,
-            },
-            handlers: HandlersRange {
-                start: hstart,
-                len: handlers.len() as u32,
-            },
+            bindings,
+            handlers,
             surface,
         });
         NodesId(self.plan.nodes.len() as u32 - 1)
@@ -1289,14 +1303,15 @@ impl PlanBuilder {
         looks.sort_by_key(|(state, _)| *state);
         for (state, bindings) in looks {
             let bstart = self.plan.bindings.len() as u32;
-            self.plan.bindings.to_mut().extend_from_slice(bindings);
+        self.plan.bindings.to_mut().extend_from_slice(bindings);
+        let bindings = BindingsRange {
+            start: bstart,
+            len: bindings.len() as u32,
+        };
             self.plan.looks.push(LooksRow {
                 node: id,
                 state: *state,
-                bindings: BindingsRange {
-                    start: bstart,
-                    len: bindings.len() as u32,
-                },
+                bindings,
             });
         }
     }

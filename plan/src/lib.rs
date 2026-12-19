@@ -46,6 +46,7 @@ mod entry;
 pub mod i18n;
 pub mod input;
 pub mod orientation;
+pub mod pack;
 pub mod page;
 pub mod pool;
 pub mod units;
