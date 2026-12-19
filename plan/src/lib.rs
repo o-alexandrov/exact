@@ -58,6 +58,10 @@ pub use unsettled::is_literal;
 /// Static routes store this sentinel in `routes.pages` (LLP 1235 D2).
 /// `routes.pages_args` holds a `Value::List` of strings. Authored identifiers exclude `@`.
 pub const STATIC_PAGES: &str = "@static";
+/// Internal `Opcode::Command` name emitted when a compiled-once framed component's local
+/// action calls one of its own `action(...)` props (arg 0 = `prop_idx` as `Value::Number`,
+/// args 1.. = call arguments). Reuses `Opcode::Command` to preserve Format-7 wire compatibility.
+pub const CALL_ACTION_PROP_COMMAND: &str = "__exact_call_action_prop";
 
 /// Prefix of the trailing argument that identifies a declared view event.
 pub const EVENT_MARKER: &str = "exact:event:";

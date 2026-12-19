@@ -1015,6 +1015,7 @@ struct Prepared {
 #[derive(Default)]
 struct ActionIntents {
     writes: Vec<(SlotsId, Value)>,
+    local_writes: Vec<(SlotsId, Value, Context<Value>)>,
     journal: Vec<String>,
     demands: BTreeMap<usize, Demand>,
     sends: Vec<exact_core_data::Send>,
@@ -1120,10 +1121,12 @@ struct Image<'a, const DATA: bool> {
     params: &'a [Value],
     allowed: Option<(&'a Plan, exact_plan::WritesRange)>,
     writes: Vec<(SlotsId, Value)>,
+    local_writes: Vec<(SlotsId, Value, Context<Value>)>,
     demands: BTreeMap<usize, Demand>,
     sends: Vec<exact_core_data::Send>,
     commands: Vec<(String, Vec<Value>)>,
     did_reset: bool,
+    call_depth: usize,
 }
 impl<'a, const DATA: bool> Image<'a, DATA> {
     fn new(state: &'a State, changes: &'a BTreeMap<usize, Value>) -> Self {
@@ -1139,11 +1142,114 @@ impl<'a, const DATA: bool> Image<'a, DATA> {
             params: &[],
             allowed: None,
             writes: Vec::new(),
+            local_writes: Vec::new(),
             demands: BTreeMap::new(),
             sends: Vec::new(),
             commands: Vec::new(),
             did_reset: false,
+            call_depth: 0,
         }
+    }
+
+    /// Resolve and execute a framed component's `action(...)` prop called from a local action
+    /// inside the same turn, accumulating writes/commands/demands/sends in statement order.
+    fn call_action_prop(
+        &mut self,
+        plan: &'a Plan,
+        mut args: Vec<Value>,
+        pc: usize,
+    ) -> Result<(), Trap> {
+        if args.is_empty() {
+            return Err(Trap::Malformed { pc });
+        }
+        let prop_idx = match args.remove(0) {
+            Value::Number(n) if n >= 0.0 && n.fract() == 0.0 => n as u32,
+            _ => return Err(Trap::Malformed { pc }),
+        };
+        let Some((first_use, _)) = self.context.enclosing_component_use() else {
+            return Err(Trap::BadScope { pc, depth: 0 });
+        };
+        let first_def = plan.component_use(exact_plan::ComponentUsesId(first_use)).def;
+        let Some(df) = plan.def_frame(first_def) else {
+            return Err(Trap::Malformed { pc });
+        };
+        if prop_idx >= df.action_props.len {
+            return Err(Trap::Malformed { pc });
+        };
+        let mut ctx = self.context.clone();
+        let mut target_args = args;
+        let mut action = ActionsId(df.action_props.start + prop_idx);
+        let mut depth = self.call_depth;
+        while let Some((def_id, next_prop_idx)) = plan.component_action_prop(action) {
+            if depth >= 16 {
+                return Err(Trap::CallDepth { pc });
+            }
+            depth += 1;
+            let Some((next_use_id, caller_context)) = ctx.enclosing_component_use() else {
+                return Err(Trap::BadScope { pc, depth: 0 });
+            };
+            let u = plan.component_use(exact_plan::ComponentUsesId(next_use_id));
+            if u.def != def_id {
+                ctx = caller_context;
+                continue;
+            }
+            let Some(next_uf) = plan.use_frame(exact_plan::ComponentUsesId(next_use_id)) else {
+                return Err(Trap::Malformed { pc });
+            };
+            let Some(next_ua_id) = next_uf.action_args.iter().nth(next_prop_idx as usize) else {
+                return Err(Trap::Malformed { pc });
+            };
+            let next_ua = plan.component_use_action(next_ua_id);
+            ctx = caller_context;
+            let mut next_combined =
+                Vec::with_capacity(next_ua.curried.len as usize + target_args.len());
+            {
+                let mut curried_scope = Image::<DATA>::new(self.state, self.changes);
+                curried_scope.context = ctx.clone();
+                for arg_id in next_ua.curried.iter() {
+                    let code = plan.code(plan.arg(arg_id).expr);
+                    let steps = exact_core_eval::lower(code).map_err(|_| Trap::Malformed { pc })?;
+                    let val = eval(self.state.run, &steps, plan, &mut curried_scope)?;
+                    next_combined.push(val);
+                }
+            }
+            next_combined.extend(target_args);
+            target_args = next_combined;
+            action = next_ua.target;
+        }
+        let row = plan
+            .actions
+            .get(action.0 as usize)
+            .ok_or(Trap::Malformed { pc })?;
+        if target_args.len() != row.params.len as usize {
+            return Err(Trap::Malformed { pc });
+        }
+        for (pid, value) in row.params.iter().zip(&target_args) {
+            let param = plan.param(pid);
+            let pname = plan.str(param.name);
+            check_value(plan, param.ty, value, pname.starts_with('@'))
+                .map_err(|_| Trap::Malformed { pc })?;
+        }
+        let mut callee = Image::<DATA>::new(self.state, self.changes);
+        callee.context = ctx;
+        callee.params = &target_args;
+        callee.allowed = Some((plan, row.writes));
+        callee.call_depth = depth;
+        let steps = self.state.bodies.resolve(plan, row.body).map_err(|_| Trap::Malformed { pc })?;
+        eval(self.state.run, &steps, plan, &mut callee)?;
+        self.writes.extend(callee.writes);
+        self.local_writes.extend(callee.local_writes);
+        self.journal.extend(callee.journal);
+        for (idx, demand) in callee.demands {
+            self.demands
+                .entry(idx)
+                .and_modify(|d| *d = d.merge(demand))
+                .or_insert(demand);
+        }
+        self.sends.extend(callee.sends);
+        self.commands.extend(callee.commands);
+        self.did_reset |= callee.did_reset;
+        Ok(())
     }
 }
 impl<const DATA: bool> Scope for Image<'_, DATA> {
@@ -1255,7 +1361,11 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
         let Some((plan, _)) = self.allowed else {
             return Err(Trap::Malformed { pc });
         };
-        self.commands.push((plan.str(name).to_owned(), args));
+        let cmd_name = plan.str(name);
+        if cmd_name == exact_plan::CALL_ACTION_PROP_COMMAND {
+            return self.call_action_prop(plan, args, pc);
+        }
+        self.commands.push((cmd_name.to_owned(), args));
         Ok(())
     }
     fn demand(&mut self, index: usize, demand: Demand, pc: usize) -> Result<(), Trap> {
@@ -1300,7 +1410,11 @@ impl<const DATA: bool> Scope for Image<'_, DATA> {
                 .borrow_mut()
                 .push((slot, (u64::from(action) << 32) | pc as u64));
         }
-        self.writes.push((slot, value));
+        if self.state.graph.slots[slot.0 as usize].cell.is_none() {
+            self.local_writes.push((slot, value, self.context.clone()));
+        } else {
+            self.writes.push((slot, value));
+        }
         Ok(())
     }
     fn clock(&mut self) -> Option<f64> {

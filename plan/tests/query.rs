@@ -102,6 +102,7 @@ fn component_slot_cycles_and_deep_def_chains_fail_closed_without_hang_or_overflo
             def: ComponentDefsId(0),
             slots: SlotsRange { start: 0, len: 0 },
             action_props: ActionsRange { start: 0, len: 0 },
+            timers: exact_plan::TimersRange { start: 0, len: 0 },
         });
         plan.component_uses.push(ComponentUsesRow {
             def: ComponentDefsId(0),
@@ -139,6 +140,7 @@ fn component_slot_cycles_and_deep_def_chains_fail_closed_without_hang_or_overflo
             def: ComponentDefsId(0),
             slots: SlotsRange { start: 0, len: 0 },
             action_props: ActionsRange { start: 0, len: 0 },
+            timers: exact_plan::TimersRange { start: 0, len: 0 },
         });
         plan.component_uses.push(ComponentUsesRow {
             def: ComponentDefsId(0),
@@ -186,6 +188,7 @@ fn component_slot_cycles_and_deep_def_chains_fail_closed_without_hang_or_overflo
             def: ComponentDefsId(0),
             slots: SlotsRange { start: 0, len: 0 },
             action_props: ActionsRange { start: 0, len: 0 },
+            timers: exact_plan::TimersRange { start: 0, len: 0 },
         });
         for i in 0..chain_len - 1 {
             plan.component_uses.push(ComponentUsesRow {

@@ -108,6 +108,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
             }
             Ok(ActionIntents {
                 writes: scope.writes,
+                local_writes: scope.local_writes,
                 journal: scope.journal,
                 demands: scope.demands,
                 sends: scope.sends,

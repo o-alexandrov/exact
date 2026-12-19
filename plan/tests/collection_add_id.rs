@@ -260,6 +260,7 @@ fn seeded_collection_body_refuses_component_and_frame_tables() {
         def: ComponentDefsId(0),
         slots: SlotsRange { start: 0, len: 0 },
         action_props: ActionsRange { start: 0, len: 0 },
+        timers: exact_plan::TimersRange { start: 0, len: 0 },
     });
     plan.validate().unwrap();
 

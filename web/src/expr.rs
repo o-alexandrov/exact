@@ -1444,6 +1444,24 @@ fn lower_checked(
                 Opcode::Command => {
                     let count = i.args[1] as usize;
                     let command = plan.str(exact_plan::StrId(id));
+                    if command == exact_plan::CALL_ACTION_PROP_COMMAND {
+                        if !scope.component_def_has_actions {
+                            return Err("action-prop call outside framed component".into());
+                        }
+                        let mut raw = stack
+                            .split_off(stack.len().checked_sub(count).ok_or("command arguments")?);
+                        if raw.is_empty() {
+                            return Err("action-prop call missing prop index".into());
+                        }
+                        let idx = raw.remove(0).js;
+                        let pass = raw
+                            .into_iter()
+                            .map(|value| value.js)
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        statements.push_str(&format!("$f[{idx}]({pass});"));
+                        return Ok(None);
+                    }
                     let args = stack
                         .split_off(stack.len().checked_sub(count).ok_or("command arguments")?)
                         .into_iter()

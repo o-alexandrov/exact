@@ -314,26 +314,54 @@ pub fn expand_selective_sites(
     sites: Option<&BTreeSet<(String, crate::Span)>>,
     capture_callers: bool,
 ) -> (Expanded, Vec<Component>, Vec<SyntaxError>) {
+    expand_selective_sites_with_contexts(file, compiled, sites, None, false, capture_callers)
+}
+
+/// Like [`expand_selective_sites`], additionally filtering each retained use occurrence
+/// by its live enclosing `(popover_child, a11y_merged)` context so a single authored
+/// `Node::Use` inside an inlined wrapper keeps its clean occurrences compiled once while
+/// inlining only the tainted occurrences (e.g. inside a `dialog` or `svg`).
+pub fn expand_selective_sites_with_contexts(
+    file: &File,
+    compiled: &BTreeSet<String>,
+    sites: Option<&BTreeSet<(String, crate::Span)>>,
+    allowed_contexts: Option<&BTreeSet<(String, bool, bool)>>,
+    allow_with_style: bool,
+    capture_callers: bool,
+) -> (Expanded, Vec<Component>, Vec<SyntaxError>) {
     let (called, called_errors) = calls::expand_file(file);
     let mut called = called.into_owned();
-    let (body_instances, body_errors) =
-        vnext::inline_non_compiled_body_uses(&mut called, compiled, sites, capture_callers);
     let records = record_constructors(&called);
-    let declarations: BTreeMap<_, _> = file
+    let prop_tys: BTreeMap<_, _> = file
         .components
         .iter()
         .skip(1)
         .filter(|c| compiled.contains(&c.name))
-        .map(|c| (c.name.as_str(), c))
+        .map(|c| {
+            (
+                c.name.clone(),
+                c.props
+                    .iter()
+                    .chain(&c.injects)
+                    .map(|p| (p.name.clone(), p.ty.clone()))
+                    .collect(),
+            )
+        })
         .collect();
-    for c in called.components.iter_mut().skip(1) {
-        if compiled.contains(&c.name) {
-            calls::hygiene(&mut c.actions, &records);
-            ascribe_use_args(&mut c.view, file, &declarations);
-        }
-    }
+    let declarations: BTreeMap<_, _> = file.components.iter().skip(1).filter(|c| compiled.contains(&c.name)).map(|c| (c.name.as_str(), c)).collect();
+    let (body_instances, body_errors) = vnext::inline_non_compiled_body_uses(
+        &mut called,
+        compiled,
+        sites,
+        allowed_contexts,
+        allow_with_style,
+        &prop_tys,
+        &records,
+        capture_callers,
+    );
+    for c in called.components.iter_mut().skip(1) { if compiled.contains(&c.name) { calls::hygiene(&mut c.actions, &records); ascribe_use_args(&mut c.view, file, &declarations); } }
     let (mut expanded, mut errors) =
-        expand_prepared(&called, capture_callers, false, Some(compiled), sites);
+        expand_prepared(&called, capture_callers, false, Some(compiled), sites, allowed_contexts, allow_with_style, false);
     expanded.body_instances = body_instances;
     ascribe_use_args(&mut expanded.root.view, file, &declarations);
     calls::hygiene(&mut expanded.root.actions, &records);
@@ -420,17 +448,21 @@ fn expand_with_sites(
     // 1089 D7): lifting then substitutes caller and callee alike.
     let (called, mut called_errors) = calls::expand_file(file);
     let (expanded, mut errors) =
-        expand_prepared(&called, capture_callers, typed_props, compiled, None);
+        expand_prepared(&called, capture_callers, typed_props, compiled, None, None, false, false);
     called_errors.append(&mut errors);
     (expanded, called_errors)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_prepared(
     file: &File,
     capture_callers: bool,
     typed_props: bool,
     compiled: Option<&BTreeSet<String>>,
     compiled_sites: Option<&BTreeSet<(String, crate::Span)>>,
+    compiled_contexts: Option<&BTreeSet<(String, bool, bool)>>,
+    allow_with_style: bool,
+    root_plain: bool,
 ) -> (Expanded, Vec<SyntaxError>) {
     let Some(source) = file.components.first() else {
         return (
@@ -547,6 +579,12 @@ fn expand_prepared(
         typed_props,
         compiled,
         compiled_sites,
+        compiled_contexts,
+        allow_with_style,
+        ctx_plain: root_plain,
+        ctx_popover: false,
+        ctx_a11y_merged: false,
+        ctx_bad: false,
         errors: Vec::new(),
         missing_injects: HashMap::new(),
         instances: vec![Instance {
@@ -699,6 +737,13 @@ struct Ctx<'a> {
     compiled: Option<&'a BTreeSet<String>>,
     /// Optional per-use-site filter for compiled-once retention (`(name, span)`).
     compiled_sites: Option<&'a BTreeSet<(String, crate::Span)>>,
+    /// Optional per-occurrence context filter (`(name, popover_child, a11y_merged)`).
+    compiled_contexts: Option<&'a BTreeSet<(String, bool, bool)>>,
+    allow_with_style: bool,
+    ctx_plain: bool,
+    ctx_popover: bool,
+    ctx_a11y_merged: bool,
+    ctx_bad: bool,
     /// Every instantiation so far, the root first (LLP 1035.005 D3).
     instances: Vec<Instance>,
     /// A shared call site can lack different providers on different visits.
@@ -1010,7 +1055,16 @@ fn inline_nodes(
                 args,
                 children,
                 span,
-            } if ctx.retained(name, *span) && !ctx.lifts_state(children) => {
+            } if ctx.compiled.is_some_and(|set| set.contains(name))
+                && ctx
+                    .compiled_sites
+                    .is_none_or(|sites| sites.contains(&(name.clone(), *span)))
+                && ctx.compiled_contexts.is_none_or(|allowed| {
+                    ctx.ctx_plain
+                        && !ctx.ctx_bad
+                        && allowed.contains(&(name.clone(), ctx.ctx_popover, ctx.ctx_a11y_merged))
+                }) =>
+            {
                 vnext::inline_compiled_use(name, args, children, *span, subst, ctx, &mut out)
             }
             Node::Use { .. } => {
@@ -1294,7 +1348,7 @@ fn rename_nodes(
 
 // Class names, surface names and transfer constructors are syntax. Share only their values.
 enum AttrValue<'a> {
-    ClassChoice(&'a Expr, &'a Expr, &'a Expr, crate::Span),
+    ClassChoice(&'a Expr),
     AttributeCall(&'a str, &'a [Expr], crate::Span),
     Syntax,
     Value(&'a Expr),
@@ -1302,9 +1356,7 @@ enum AttrValue<'a> {
 
 fn attr_value(a: &Attr) -> AttrValue<'_> {
     match (a.name.as_str(), &a.value) {
-        ("class", Expr::Ternary(cond, yes, no, span)) => {
-            AttrValue::ClassChoice(cond, yes, no, *span)
-        }
+        ("class", Expr::Ternary(cond, _, _, _)) => AttrValue::ClassChoice(cond),
         ("surface" | "dataTransfer", Expr::Call(name, args, span)) => {
             AttrValue::AttributeCall(name, args, *span)
         }

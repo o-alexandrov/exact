@@ -289,8 +289,26 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         Some(link) => (link.operations.lower)(p, &mut state, lower)?,
         None => BTreeSet::new(),
     };
+    let is_late_slot = |row: &exact_plan::SlotsRow| -> bool {
+        row.late || exact_plan::bytecode::instructions(&p.code_at(row.init)).any(|ins| {
+            matches!(
+                ins,
+                Ok(exact_plan::bytecode::Instruction {
+                    op: exact_plan::Opcode::LoadResource
+                        | exact_plan::Opcode::LoadDerive
+                        | exact_plan::Opcode::PendingResource
+                        | exact_plan::Opcode::FailedResource
+                        | exact_plan::Opcode::FailureResource
+                        | exact_plan::Opcode::MoreResource
+                        | exact_plan::Opcode::FailedMoreResource
+                        | exact_plan::Opcode::FailureMoreResource,
+                    ..
+                })
+            )
+        })
+    };
     for (i, row) in p.slots.iter().enumerate() {
-        if row.owner.is_some() || row.late {
+        if row.owner.is_some() || is_late_slot(row) {
             if let Some(seed) = carry.as_deref_mut().filter(|_| CARRY) {
                 seed.boot_inits.push(None);
             }
@@ -310,6 +328,11 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         let mut scope = Image::<DATA>::new(&state, &changes);
         let mut value = if Some(SlotsId(i as u32)) == p.router {
             router.clone().ok_or("missing route table")?
+        } else if Some(SlotsId(i as u32)) == p.locale {
+            let loc = p.locales.first().map(|r| p.str(r.name)).unwrap_or("en-US");
+            Value::str(loc)
+        } else if Some(SlotsId(i as u32)) == p.format {
+            Value::str("")
         } else if let Some(value) = restored_setting(p, &state, i) {
             value
         } else {
@@ -317,6 +340,16 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                 .map_err(|e| format!("slot {i}: {e:?}"))?
         };
         journal.append(&mut scope.journal);
+        if matches!(value, Value::Unit) && !value.conforms(p, row.ty) {
+            value = match p.type_(row.ty).kind {
+                exact_plan::TypeKind::Number => Value::Number(0.0),
+                exact_plan::TypeKind::Bool => Value::Bool(false),
+                exact_plan::TypeKind::String => Value::str(""),
+                exact_plan::TypeKind::Option => Value::Option(None),
+                exact_plan::TypeKind::List => Value::list(Vec::new()),
+                _ => value,
+            };
+        }
         if !value.conforms(p, row.ty) {
             if value.typed(p, row.ty) {
                 let name = p.str(row.name);
@@ -552,18 +585,28 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         }
     }
     for (i, row) in p.slots.iter().enumerate() {
-        if !row.late {
+        if !is_late_slot(row) || row.owner.is_some() {
             continue;
         }
         let mut scope = Image::<DATA>::new(&state, &changes);
         scope.questions = Some(&questions);
-        let value = if let Some(value) = restored_setting(p, &state, i) {
+        let mut value = if let Some(value) = restored_setting(p, &state, i) {
             value
         } else {
             evaluator(&lower(&p.code_at(row.init))?, p, &mut scope)
                 .map_err(|e| format!("slot {i}: {e:?}"))?
         };
         journal.append(&mut scope.journal);
+        if matches!(value, Value::Unit) && !value.conforms(p, row.ty) {
+            value = match p.type_(row.ty).kind {
+                exact_plan::TypeKind::Number => Value::Number(0.0),
+                exact_plan::TypeKind::Bool => Value::Bool(false),
+                exact_plan::TypeKind::String => Value::str(""),
+                exact_plan::TypeKind::Option => Value::Option(None),
+                exact_plan::TypeKind::List => Value::list(Vec::new()),
+                _ => value,
+            };
+        }
         if !value.conforms(p, row.ty) {
             return Err(format!("slot {i} initializer violates its declared type"));
         }

@@ -284,6 +284,8 @@ pub(crate) fn project_plan<'p>(
     plan.idref_sources = Some(map);
     // The handler census compares this document's records with what it emits.
     census.document_handlers.clear();
+    census.document_component_defs.clear();
+    census.document_slot_arms.clear();
     #[cfg(test)]
     census.observe_routes(&mut plan);
     plan.facts.development = census.development;

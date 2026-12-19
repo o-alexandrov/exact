@@ -317,6 +317,24 @@ impl Lowerer<'_> {
                 asm.command(self.b.str(name), if rest.is_empty() { 4 } else { 5 });
             }
             Stmt::Command { name, args, span } => {
+                // Inside a compiled-once framed component def, a call to one of its own
+                // `action(...)` props lowers to the reserved `__exact_call_action_prop`
+                // command (arg 0 = action-prop index, args 1.. = call arguments).
+                if !contract_syntax::HOST_COMMANDS.contains(&name.as_str()) {
+                    if let Some(&ai) = self.action_names.get(name.as_str()) {
+                        if let Some((_def_id, prop_idx)) =
+                            self.b.plan().component_action_prop(self.actions[ai])
+                        {
+                            asm.number(f64::from(prop_idx));
+                            for arg in args {
+                                expr::compile(self, asm, arg, scope, locals)?;
+                            }
+                            let argc = arguments(args.len() + 1, *span)?;
+                            asm.command(self.b.str(exact_plan::CALL_ACTION_PROP_COMMAND), argc);
+                            return Ok(());
+                        }
+                    }
+                }
                 // Said beside the rest, not in their place: a design's own
                 // refusal (an axis declared twice) comes first.
                 if name == "setMode" {

@@ -186,7 +186,7 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
             }
             let name = plan.str(exact_plan::StrId(instruction.args[0] as u32));
             match name {
-                "haptic" | "setLocale" => {}
+                "haptic" | "setLocale" | exact_plan::CALL_ACTION_PROP_COMMAND => {}
                 "setMode" => seen.window = true,
                 "setScheme" => seen.scheme = true,
                 "openWindow" => seen.open_window = true,
@@ -244,6 +244,7 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                     | "scrollIntoView"
                     | "haptic"
                     | "setLocale"
+                    | exact_plan::CALL_ACTION_PROP_COMMAND
             )
         });
         seen

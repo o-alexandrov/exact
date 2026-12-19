@@ -22,6 +22,7 @@ pub(crate) fn declared_name(component: &Component) -> &str {
 /// `type-child-resource`'s message for `child`, which declares a task, under the root `root`.
 /// A child's task is most often a timer the child starts and stops or "when this sheet or route
 /// opens" (its icon picker): the root's gated task does each, so the message shows both.
+#[allow(dead_code)]
 pub(crate) fn child_owns(root: &str, child: &Component) -> String {
     let name = declared_name(child);
     format!(

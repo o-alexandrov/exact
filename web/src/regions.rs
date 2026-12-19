@@ -529,6 +529,7 @@ fn cold_timers(plan: &Plan, runner: &DevStyleSnapshot, dynamic_url: bool) -> Vec
         .timers
         .iter()
         .enumerate()
+        .filter(|(i, _)| plan.component_timer(*i).is_none())
         .map(|(i, t)| {
             let reads = false_gate_slots(
                 plan,

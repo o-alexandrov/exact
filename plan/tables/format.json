@@ -1206,11 +1206,12 @@
     },
     {
       "name": "component_def_frames", "format_extension": true, "component_extension": true, "component_frames_extension": true,
-      "_comment": "Closed-interface compiled component frame descriptors: local slots and action-prop placeholders (LLP 1243.002 D1).",
+      "_comment": "Closed-interface compiled component frame descriptors: local slots, action-prop placeholders, and per-def timers (LLP 1243.002 D1).",
       "fields": [
         {"name": "def", "codec": "idx:component_defs"},
         {"name": "slots", "codec": "range:slots"},
-        {"name": "action_props", "codec": "range:actions"}
+        {"name": "action_props", "codec": "range:actions"},
+        {"name": "timers", "codec": "range:timers"}
       ]
     },
     {

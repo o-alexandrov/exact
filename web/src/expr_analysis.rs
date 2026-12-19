@@ -16,6 +16,12 @@ pub(super) fn defer_writes(
     for i in ops.iter().rev() {
         match i.op {
             Opcode::LoadSlot | Opcode::LoadDerive | Opcode::LoadLocal => reads = true,
+            Opcode::Command
+                if plan.str(exact_plan::StrId(i.args[0] as u32))
+                    == exact_plan::CALL_ACTION_PROP_COMMAND =>
+            {
+                reads = true;
+            }
             Opcode::StoreSlot => {
                 let slot = &plan.slots[i.args[0] as usize];
                 if transactional

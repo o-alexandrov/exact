@@ -144,6 +144,7 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
         let operation = |turn: &mut Turn<'_>| {
             let ActionIntents {
                 mut writes,
+                local_writes,
                 mut journal,
                 mut demands,
                 sends,
@@ -366,6 +367,13 @@ impl<const DATA: bool, const SELECT: u32> Session<DATA, SELECT> {
                 } else {
                     context.stage(&mut locals, id.0, value, exact_core_eval::equivalent)?;
                 }
+            }
+            for (id, value, write_ctx) in local_writes {
+                let row = self.plan.slot(id);
+                let name = self.plan.str(row.name);
+                check_value(&self.plan, row.ty, &value, false)
+                    .map_err(|e| refuse(ActionError::write(e, name), CoreFault::TypeMismatch))?;
+                write_ctx.stage(&mut locals, id.0, value, exact_core_eval::equivalent)?;
             }
             let mut names = self.mounted.names.clone();
             let mut runs = 0;

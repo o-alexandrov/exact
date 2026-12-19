@@ -1474,8 +1474,16 @@ impl PlanBuilder {
             def,
             slots,
             action_props,
+            timers: TimersRange { start: 0, len: 0 },
         });
         ComponentDefFramesId(self.plan.component_def_frames.len() as u32 - 1)
+    }
+
+    /// Attach a range of per-def timers to an existing `component_def_frames` row.
+    pub fn set_component_def_frame_timers(&mut self, def: ComponentDefsId, timers: TimersRange) {
+        if let Some(row) = self.plan.component_def_frames.iter_mut().find(|r| r.def == def) {
+            row.timers = timers;
+        }
     }
 
     /// Per-use-site action-prop bindings and optional slot arm (`LLP 1243.002` D1).

@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// `appearance="none"` and non-cell `list` with `listStyle="none"` do not taint
 /// pure-display bodies; `LLP 1243.002` D4).
 const BAD_TAGS: &[&str] = &[
-    "canvas", "dialog", "dl", "g", "ol", "option", "p", "select", "svg", "table", "text", "time",
+    "canvas", "dl", "g", "ol", "option", "p", "select", "svg", "table", "text", "time",
     "tr", "ul",
 ];
 /// The element tags a compiled body may hold. Their lowering reads `parent_tag` only for
@@ -26,7 +26,10 @@ const BODY_TAGS: &[&str] = &[
     "rect", "line", "polyline", "polygon",
 ];
 /// What each use's nearest enclosing element must be (including bare `button`).
-const PLAIN: &[&str] = &["view", "column", "row", "button"];
+const PLAIN: &[&str] = &[
+    "view", "column", "row", "button", "link", "scroll", "main", "section", "header", "footer", "nav",
+    "article", "aside", "form", "dialog", "label",
+];
 /// What a body's root may be: its own lowering then reads `parent_tag` only to ask
 /// whether it is a paragraph, which no use under a [`PLAIN`] container is in.
 const ROOTS: &[&str] = &["view", "column", "row", "text", "svg", "progress"];
@@ -110,6 +113,27 @@ type StyleRows<'a> =
 /// The design's family tokens, folded only when a shared component's font needs them.
 type FamilyTokens<'f> = dyn Fn() -> &'f BTreeMap<String, Vec<String>> + 'f;
 
+/// Whether any call site of `comp_name` in `file` passes a literal `"symbol:..."` string or
+/// local bundled asset path, which requires inline substitution before `image` lowering.
+fn file_has_symbol_literal_for(file: &contract_syntax::File, comp_name: &str) -> bool {
+    for comp in &file.components {
+        for node in Node::walk(&comp.view) {
+            if let Node::Use { name, args, .. } = node {
+                if name == comp_name {
+                    for a in args {
+                        if a.value.walk().any(|e| {
+                            matches!(e, Expr::Str(s, _) if s.starts_with("symbol:") || (!s.is_empty() && !s.starts_with("http://") && !s.starts_with("https://") && !s.starts_with('/') && !s.starts_with("data:") && (s.ends_with(".png") || s.ends_with(".jpg") || s.ends_with(".jpeg") || s.ends_with(".webp") || s.ends_with(".avif") || s.ends_with(".svg"))))
+                        }) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn literal_inputs<'a>(
     c: &'a Component,
     types: &contract_types::ComponentTypes,
@@ -122,10 +146,10 @@ fn literal_inputs<'a>(
         tags::{self, AttrTarget},
         values,
     };
-    use contract_types::Ty;
     let props: BTreeMap<_, _> = c
         .props
         .iter()
+        .chain(&c.injects)
         .zip(&types.props)
         .map(|(p, ty)| (p.name.as_str(), ty))
         .collect();
@@ -150,11 +174,11 @@ fn literal_inputs<'a>(
             tags::tag(tag)
                 .and_then(|tag| tag.positional)
                 .is_some_and(|prop| match values::prop_syntax(tag, prop) {
-                    values::PropSyntax::Value => false,
+                    values::PropSyntax::Value | values::PropSyntax::Media(_) => false,
                     values::PropSyntax::Symbol => {
                         !crate::components_frames::is_non_literal_symbol_expr(
                             value, &props, &derives,
-                        )
+                        ) && file_has_symbol_literal_for(file, &c.name)
                     }
                     _ => true,
                 })
@@ -177,19 +201,46 @@ fn literal_inputs<'a>(
             } else {
                 &a.name
             };
-            if tags::requires_authored_value(name) && reads_input(&a.value) {
+            if tags::requires_authored_value(name)
+                && reads_input(&a.value)
+                && !matches!(
+                    tags::attr_valued(name, &a.value),
+                    Some(AttrTarget::Handler(_))
+                )
+            {
                 return true;
             }
             let Some(target) = tags::attr(name) else {
                 continue;
             };
+            if matches!(tags::attr_valued(name, &a.value), Some(AttrTarget::Handler(_))) {
+                continue;
+            }
             let operands = || style_results(&a.value).flat_map(Expr::walk);
             match target {
                 AttrTarget::Prop(prop) | AttrTarget::InvertedBoolProp(prop) => {
-                    if values::prop_syntax(name, prop) != values::PropSyntax::Value
+                    let ps = values::prop_syntax(name, prop);
+                    if ps != values::PropSyntax::Value
                         && operands().any(|e| matches!(e, Expr::Ident(..)))
                     {
-                        return true;
+                        // `aria-expanded` / `aria-hidden` / `aria-busy` (`PropSyntax::AriaBool`)
+                        // rewrite only a top-level string literal `"true"`/`"false"`; a
+                        // non-string expression (e.g. `bool` or `match expanded`) lowers
+                        // identically inline and compiled-once.
+                        let allow_prop = matches!(
+                            ps,
+                            values::PropSyntax::AriaBool
+                                | values::PropSyntax::AriaWords(_, _)
+                                | values::PropSyntax::Material
+                                | values::PropSyntax::Integer
+                                | values::PropSyntax::ImageHint(_)
+                                | values::PropSyntax::Role
+                                | values::PropSyntax::Target
+                                | values::PropSyntax::Media(_)
+                        );
+                        if !allow_prop {
+                            return true;
+                        }
                     }
                     continue;
                 }
@@ -197,26 +248,37 @@ fn literal_inputs<'a>(
                 _ => continue,
             }
             let syntax = values::style_syntax(&target);
-            if syntax != values::StyleSyntax::Value
-                && operands().any(|e| matches!(e, Expr::Ident(..)))
-            {
-                let numeric_sides = syntax == values::StyleSyntax::Sides
-                    && crate::components_frames::is_numeric_only_sides_expr(
-                        &a.value,
-                        &props,
-                        &style_prop_reads(&a.value, &derives),
-                    );
-                if !numeric_sides {
-                    return true;
-                }
-            }
-            if !props.is_empty() && operands().any(|e| matches!(e, Expr::Ident(..))) {
+            if operands().any(|e| matches!(e, Expr::Ident(..))) {
                 let read = style_prop_reads(&a.value, &derives);
-                if read
+                let reads_string_prop = read
                     .iter()
                     .filter_map(|name| props.get(name))
-                    .any(|ty| **ty != Ty::Number)
-                {
+                    .any(|ty| ty.is_string());
+                // Only reject style attributes that genuinely require compile-time literal
+                // expansion or validation against substituted call-site strings.
+                // `StyleSyntax::Value` (including `BoxShadow`, `Filter`, `BackdropFilter`,
+                // `TransformOrigin`, `Dimension`, `ColorValue`, `Paint`, etc.),
+                // `StyleSyntax::EnumKeywords` (`overflow`, `cursor`, ...),
+                // `StyleSyntax::Sides` (`padding`, `margin`, `border-radius`, ... when no
+                // string prop can split multi-value sides), and `StyleSyntax::Motion`
+                // (`transition`, `animation` when no string prop can carry theme tokens)
+                // all evaluate dynamically in CoreEngine and exact-static-web (`$css`).
+                let dynamic_ok = match syntax {
+                    values::StyleSyntax::Value
+                    | values::StyleSyntax::EnumKeywords
+                    | values::StyleSyntax::Grid => true,
+                    values::StyleSyntax::Sides => {
+                        !reads_string_prop || !matches!(&a.value, Expr::Ident(..))
+                    }
+                    values::StyleSyntax::Motion => !reads_string_prop,
+                    values::StyleSyntax::Shorthand
+                    | values::StyleSyntax::FontFamily
+                    | values::StyleSyntax::IntrinsicHeight
+                    | values::StyleSyntax::ContentVisibility
+                    | values::StyleSyntax::ModePins
+                    | values::StyleSyntax::PortableKeywords => false,
+                };
+                if !dynamic_ok {
                     if let AttrTarget::Styles(rows) = target {
                         if let Some(prop) = crate::components_svg_tint::direct_svg_tint_prop(
                             tag, a, rows, &props, &derives,
@@ -294,6 +356,45 @@ fn expanded_style_refusals<'a>(
     let (_theme, _) = crate::theme::lint_scope_folded(&mut cx, file, folding());
     let root = &expanded.root;
     let scope = types.component_scope(root, &types.components[0]);
+    // Deduplicate identical `(a.span, expr_fingerprint)` checks across expanded call sites.
+    // Without this, `expanded_style_refusals` re-checks 285k identical substituted expressions
+    // (e.g. `Ternary`/`Call` style attributes), spending ~50s in `infer` + `check_style_value`.
+    fn expr_hash(e: &Expr) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        fn feed(e: &Expr, h: &mut std::collections::hash_map::DefaultHasher) {
+            std::mem::discriminant(e).hash(h);
+            match e {
+                Expr::Str(s, _) => s.hash(h),
+                Expr::Number(n, _) => n.to_bits().hash(h),
+                Expr::Bool(b, _) => b.hash(h),
+                Expr::Ident(s, _) => s.split('#').next().unwrap_or(s).hash(h),
+                Expr::Unary(op, x, _) => { (*op as u8).hash(h); feed(x, h); }
+                Expr::Binary(op, a, b, _) => { (*op as u8).hash(h); feed(a, h); feed(b, h); }
+                Expr::Ternary(c, y, n, _) => { feed(c, h); feed(y, h); feed(n, h); }
+                Expr::Call(name, args, _) => { name.hash(h); args.len().hash(h); for a in args { feed(a, h); } }
+                Expr::Member(obj, f, _) => { f.hash(h); feed(obj, h); }
+                Expr::Some(x, _) => feed(x, h),
+                Expr::None(_) => {}
+                Expr::Let { name, value, body, .. } => { name.hash(h); feed(value, h); feed(body, h); }
+                Expr::Match { subject, var, some, none, .. } => { var.hash(h); feed(subject, h); feed(some, h); feed(none, h); }
+                Expr::Typed(v, _, _) => feed(v, h),
+                Expr::Template(parts, _) => {
+                    parts.len().hash(h);
+                    for p in parts {
+                        match p {
+                            contract_syntax::TemplatePart::Text(t) => { 0u8.hash(h); t.hash(h); }
+                            contract_syntax::TemplatePart::Expr(x) => { 1u8.hash(h); feed(x, h); }
+                        }
+                    }
+                }
+                other => { other.span().hash(h); }
+            }
+        }
+        feed(e, &mut h);
+        h.finish()
+    }
+    let mut checked_expr: std::collections::HashSet<(Span, u64)> = std::collections::HashSet::new();
     for node in Node::walk(&root.view) {
         #[cfg(test)]
         {
@@ -309,11 +410,17 @@ fn expanded_style_refusals<'a>(
             if refused.contains(name) {
                 continue;
             }
+            if !checked_expr.insert((a.span, expr_hash(&a.value))) { continue; }
             let fails = if shorthand {
                 crate::values::scheme_colour(a, rows).is_err()
             } else {
-                let ty = contract_types::infer(&a.value, &scope, &types.shapes)
-                    .unwrap_or(contract_types::Ty::Unknown);
+                let ty = match &a.value {
+                    Expr::Str(..) => contract_types::Ty::String,
+                    Expr::Number(..) => contract_types::Ty::Number,
+                    Expr::Bool(..) => contract_types::Ty::Bool,
+                    _ => contract_types::infer(&a.value, &scope, &types.shapes)
+                        .unwrap_or(contract_types::Ty::Unknown),
+                };
                 crate::values::check_style_value(&cx, a, rows, &ty, &[], &scope, &types.shapes)
                     .is_err()
             };
@@ -342,7 +449,12 @@ fn derive_depth(c: &Component) -> usize {
     let index: BTreeMap<_, _> = (c.derives.iter().enumerate())
         .map(|(i, d)| (d.name.as_str(), i))
         .collect();
-    let props: BTreeSet<_> = c.props.iter().map(|p| p.name.as_str()).collect();
+    let props: BTreeSet<_> = c
+        .props
+        .iter()
+        .chain(&c.injects)
+        .map(|p| p.name.as_str())
+        .collect();
     let mut depth = vec![0usize; c.derives.len()];
     for i in component_reads(c).1 {
         let (mut most, mut operands) = (0, vec![&c.derives[i].expr]);
@@ -389,13 +501,14 @@ fn use_contexts<'a>(
     view: &'a [Node],
     styles: &BTreeMap<&str, &[Attr]>,
     allow_with_style: bool,
+    root_plain: bool,
     svg_tint_props: &BTreeMap<String, BTreeSet<String>>,
 ) -> BTreeMap<&'a str, Vec<(Span, Option<ContextKey>, Option<&'static str>)>> {
     let scoped = |v: &Expr| matches!(v, Expr::Str(r, _) if r == "alertdialog");
     let mut out = BTreeMap::<&'a str, Vec<(Span, Option<ContextKey>, Option<&'static str>)>>::new();
     // (node, nearest element plain, nearest element popover, under a11y-merge, bad ancestor)
     let mut stack: Vec<_> = (view.iter().rev())
-        .map(|n| (n, false, false, false, false))
+        .map(|n| (n, root_plain, false, false, false))
         .collect();
     while let Some((n, plain, pop, merged, bad)) = stack.pop() {
         let (plain, pop, merged, bad) = match n {
@@ -681,25 +794,33 @@ pub(crate) fn prepare_with_expanded_tier(
     // Retain every `(name, ContextKey)` variant with `>= min_uses` (capped at 2 variants per
     // component) while selectively inlining singleton, tainted, or unproved-tint sites.
     let mut allowed_sites: Option<BTreeSet<(String, Span)>> = None;
+    // Each kept `(name, popover_child, a11y_merged)` variant: occurrences in any other
+    // context inline even when their authored span is retained.
+    let mut allowed_contexts: Option<BTreeSet<(String, bool, bool)>> = None;
     loop {
         if keep.is_empty() {
             return None;
         }
-        let (ex, called, errors) = contract_syntax::inline::expand_selective_sites(
+        let (ex, called, errors) = contract_syntax::inline::expand_selective_sites_with_contexts(
             file,
             &keep,
             allowed_sites.as_ref(),
+            allowed_contexts.as_ref(),
+            allow_frames,
             capture_callers,
         );
         // Collect use contexts from the expanded root AND from kept component bodies (for nested DAG uses).
-        let mut contexts = use_contexts(&ex.root.view, &style_map, allow_frames, &svg_tint_props);
+        let mut contexts = use_contexts(&ex.root.view, &style_map, allow_frames, false, &svg_tint_props);
         let mut body_called: BTreeSet<&str> = BTreeSet::new();
         let mut body_sites: BTreeMap<(&str, Span), BTreeSet<&str>> = BTreeMap::new();
         if allow_frames {
             for c in called.iter().skip(1) {
                 if keep.contains(&c.name) {
-                    let body_ctxs = use_contexts(&c.view, &style_map, true, &svg_tint_props);
+                    let body_ctxs = use_contexts(&c.view, &style_map, true, true, &svg_tint_props);
                     for (name, list) in body_ctxs {
+                        if !keep.contains(name) {
+                            continue;
+                        }
                         body_called.insert(name);
                         for &(sp, _, _) in &list {
                             body_sites.entry((name, sp)).or_default().insert(&c.name);
@@ -755,22 +876,20 @@ pub(crate) fn prepare_with_expanded_tier(
                 }
                 continue;
             }
-            let mut span_ctx: BTreeMap<Span, Option<ContextKey>> = BTreeMap::new();
-            for &(span, ctx, _) in all {
-                span_ctx
-                    .entry(span)
-                    .and_modify(|prev| {
-                        if *prev != ctx {
-                            *prev = None;
-                        }
-                    })
-                    .or_insert(ctx);
-            }
+            // A span seen under several contexts (one authored use inside a helper inlined in
+            // different places) keeps each clean occurrence compiled once: `allowed_contexts`
+            // inlines only the occurrences whose context has no kept definition. A tainted or
+            // unproved-tint occurrence has no context key to filter on, so its span inlines
+            // everywhere.
+            let unproved_tint: BTreeSet<Span> = (all.iter())
+                .filter(|(_, _, bad_kind)| *bad_kind == Some("unproved_tint"))
+                .map(|&(span, _, _)| span)
+                .collect();
             let mut kept_any = false;
             for (ctx, spans) in groups {
                 let clean: Vec<Span> = spans
                     .into_iter()
-                    .filter(|sp| span_ctx.get(sp).copied().flatten() == Some(ctx))
+                    .filter(|sp| !unproved_tint.contains(sp))
                     .collect();
                 if clean.len() < min_uses {
                     continue;
@@ -830,12 +949,18 @@ pub(crate) fn prepare_with_expanded_tier(
                 }
                 keep = next_keep;
                 allowed_sites = None;
+                allowed_contexts = None;
                 continue;
             }
         }
+        // A root occurrence is retained only when its own context has a definition; body
+        // occurrences lower under the live context of each def.
         let all_retained = contexts.iter().all(|(name, list)| {
-            list.iter()
-                .all(|(sp, _, _)| next_sites.contains(&((*name).to_owned(), *sp)))
+            list.iter().all(|(sp, ctx, _)| {
+                next_sites.contains(&((*name).to_owned(), *sp))
+                    && (body_sites.contains_key(&(*name, *sp))
+                        || ctx.is_some_and(|c| defs.contains_key(&((*name).to_owned(), c))))
+            })
         });
         if next_keep == keep && all_retained {
             let full = &expanded.root;
@@ -864,16 +989,23 @@ pub(crate) fn prepare_with_expanded_tier(
                 a11y_templates,
             });
         }
+        let next_contexts: BTreeSet<_> = (defs.keys())
+            .map(|(n, c)| (n.clone(), c.popover_child, c.a11y_merged))
+            .collect();
         if next_keep != keep {
             keep = next_keep;
             allowed_sites = None;
-        } else if allowed_sites.as_ref() == Some(&next_sites) {
+            allowed_contexts = None;
+        } else if allowed_sites.as_ref() == Some(&next_sites)
+            && allowed_contexts.as_ref() == Some(&next_contexts)
+        {
             if let Some(cs) = census.as_deref_mut() {
                 cs.reject_all_unset("site-fixpoint-fallback");
             }
             return None;
         } else {
             allowed_sites = Some(next_sites);
+            allowed_contexts = Some(next_contexts);
         }
     }
 }
