@@ -26,6 +26,9 @@ const BORDER_COLOR: u8 = Property::COUNT as u8 + 1;
 /// A path's `d` (LLP 1055.000 D15): its property's code, past the wire's.
 const PATH_D: u8 = Property::D as u8 + 1;
 
+/// CSS `filter` transition target (web compositor).
+const FILTER: u8 = PATH_D + 1;
+
 /// Round `n` up to a multiple of 8.
 pub const fn align8(n: usize) -> usize {
     (n + 7) & !7
@@ -364,6 +367,7 @@ impl<'a> Reader<'a> {
             let property = match self.u8()? {
                 0 => TransitionProperty::All,
                 BORDER_COLOR => TransitionProperty::BorderColor,
+                FILTER => TransitionProperty::Filter,
                 PATH_D => TransitionProperty::Property(Property::D),
                 p => TransitionProperty::Property(
                     Property::from_wire(p - 1)
@@ -702,6 +706,7 @@ impl Writer {
                 TransitionProperty::All => 0,
                 TransitionProperty::Property(p) => p as u8 + 1,
                 TransitionProperty::BorderColor => BORDER_COLOR,
+                TransitionProperty::Filter => FILTER,
             });
             self.f32(transition.duration as f32);
             self.f32(transition.delay as f32);

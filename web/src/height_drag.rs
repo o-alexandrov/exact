@@ -348,7 +348,9 @@ fn css_property(property: TransitionProperty) -> Result<&'static str, String> {
         }
         TransitionProperty::Property(Property::Layout | Property::ShadowColor)
         | TransitionProperty::All => false,
-        TransitionProperty::BorderColor => true,
+        TransitionProperty::Property(Property::Translate)
+        | TransitionProperty::BorderColor
+        | TransitionProperty::Filter => true,
         TransitionProperty::Property(_) => STYLES.iter().any(|&(_, css, _)| css == name),
     };
     if printed {
