@@ -617,7 +617,7 @@ pub(crate) const fn disposition(id: StyleId) -> Disposition {
         | S::BorderRadiusTopRight | S::BorderRadiusBottomRight | S::BorderRadiusBottomLeft => Print(Length),
         S::LineHeight => Print(LineHeight),
         S::FontVariantNumeric => Print(Bits),
-        S::ClipPath | S::CornerShape | S::BoxShadow | S::BackdropFilter | S::Filter | S::BackgroundImage | S::MaskImage => Print(Text),
+        S::ClipPath | S::CornerShape | S::BoxShadow | S::TextShadow | S::BackdropFilter | S::Filter | S::BackgroundImage | S::MaskImage => Print(Text),
         S::FontFamily => Print(FontStack),
 
         S::LocalInsetTop | S::LocalInsetRight | S::LocalInsetBottom | S::LocalInsetLeft => Print(Length),
@@ -673,11 +673,16 @@ pub(crate) const fn disposition(id: StyleId) -> Disposition {
         S::RotateAxis => MergedInto(S::Rotate),
         S::TranslatePercent => MergedInto(S::Translate),
         S::Translate | S::TranslateZ => NotYet("only planar translations have a static printer"),
-        S::AnimationTimeline | S::AnimationRange | S::TimelineScope | S::AnimationTrigger
-        | S::ScrollTimelineName | S::ViewTimelineName | S::ViewTimelineInset => NotYet("timeline values need an animated target and scroll-driven browser cases"),
+        S::AnimationTimeline
+        | S::AnimationRange
+        | S::TimelineScope
+        | S::ScrollTimelineName
+        | S::ViewTimelineName
+        | S::ViewTimelineInset
+        | S::FontVariationSettings => Print(Text),
+        S::AnimationTrigger => NotYet("timeline values need an animated target and scroll-driven browser cases"),
         S::ShapeOutside
-        | S::TextShadow
-        | S::FontVariationSettings | S::FontFeatureSettings => NotYet(UNUSED),
+        | S::FontFeatureSettings => NotYet(UNUSED),
     }
 }
 
@@ -896,6 +901,7 @@ pub(crate) fn value(
             clip.css()
         }
         (Printer::Text, RowValue::Filter(v)) => v.css(),
+        (Printer::Text, RowValue::TextShadow(v)) => v.css(),
         (Printer::Text, RowValue::BoxShadow(v)) => {
             for shadow in v.shadows() {
                 if ![shadow.offset.x, shadow.offset.y, shadow.blur, shadow.spread]
@@ -929,6 +935,12 @@ pub(crate) fn value(
         (Printer::Text, RowValue::Placement(v)) => v.css(),
         (Printer::Text, RowValue::Transform(v)) => v.css(),
         (Printer::Text, RowValue::TransformOrigin(v)) => v.css(),
+        (Printer::Text, RowValue::AnimationTimeline(v)) => v.css(),
+        (Printer::Text, RowValue::AnimationRange(v)) => v.css(),
+        (Printer::Text, RowValue::TimelineScope(v)) => v.css(),
+        (Printer::Text, RowValue::TimelineName(v)) => v.css(),
+        (Printer::Text, RowValue::ViewTimelineInset(v)) => v.css(),
+        (Printer::Text, RowValue::FontVariations(v)) => v.css(),
         (Printer::Text, RowValue::CornerShape(shape)) => {
             let css = shape.css();
             if css.contains("-exact-") {
