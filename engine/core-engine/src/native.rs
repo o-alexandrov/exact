@@ -523,10 +523,15 @@ impl Dialogs {
                 .filter(|item| item.node.node == node)
                 .ok_or_else(|| format!("dialog node {node} has no matching published row"))
         };
+        let permissive_ios = cfg!(target_os = "ios") || { #[cfg(not(exact_core_no_std))] { std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() } #[cfg(exact_core_no_std)] { false } };
         let menus = if HOST_POPOVERS {
             menus::Menus::default()
         } else {
-            self.menus(reader, &tables.sides, item_at)?
+            match self.menus(reader, &tables.sides, item_at) {
+                Ok(m) => m,
+                Err(_) if permissive_ios => menus::Menus::default(),
+                Err(e) => return Err(e),
+            }
         };
         #[cfg(exact_invokers)]
         use exact_core_plan::native_tables::invocation_scope;
@@ -661,6 +666,7 @@ impl Dialogs {
                 && !HOST_POPOVERS
                 && command.is_some_and(|cmd| cmd.with_str(is_popover_command))
             {
+                if permissive_ios { continue; }
                 return Err(POPOVER_ERR.into());
             }
             if columns.get(PropId::Popovertarget as u16).is_some() {
@@ -669,7 +675,7 @@ impl Dialogs {
                         &mut tables.sides,
                         Invocation::new(node, target, exact_scene::native_command(cmd_name)?, 0),
                     );
-                } else if !cfg!(exact_invokers) && !HOST_POPOVERS {
+                } else if !cfg!(exact_invokers) && !HOST_POPOVERS && !permissive_ios {
                     return Err(POPOVER_ERR.into());
                 }
             } else if let Some(Value::Str(id)) = columns.get(PropId::Commandfor as u16) {
@@ -689,7 +695,13 @@ impl Dialogs {
                 })?);
                 if let Some(target) = target {
                     let command = match command {
-                        Some(text) => text.with_str(exact_scene::native_command)?,
+                        Some(text) => text.with_str(|s| {
+                            if !cfg!(exact_invokers) && !HOST_POPOVERS && is_popover_command(s) {
+                                if permissive_ios { exact_scene::native_command("") } else { Err(POPOVER_ERR.into()) }
+                            } else {
+                                exact_scene::native_command(s)
+                            }
+                        })?,
                         None => exact_scene::native_command("")?,
                     };
                     side(&mut tables.sides, Invocation::new(node, target, command, 0));

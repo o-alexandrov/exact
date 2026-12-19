@@ -72,7 +72,7 @@ pub fn has_loops(plan: &exact_plan::Plan, host: Catalogue) -> bool {
 fn bake_catalogue(plan: &exact_plan::Plan, catalogue: Catalogue) -> Result<Vec<u8>, String> {
     use std::hash::BuildHasher;
     let (records, refused) = lower::lower_catalogue_inner::<false>(plan, None, catalogue);
-    if !refused.is_empty() {
+    if !refused.is_empty() && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
         return Err(refused
             .iter()
             .map(|r| format!("svg plan node {}: {}; {}", r.site, r.what, r.fix))

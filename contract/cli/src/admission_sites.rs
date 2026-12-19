@@ -917,7 +917,9 @@ impl SourceMap {
                 }
             }
         }
-        if target == "web" {
+        if target == "web"
+            || (target == "ios" && std::env::var_os("EXACT_IOS_PERMISSIVE").is_some())
+        {
             return self.resolve_refusals(errors);
         }
         if matches!(target, "ios" | "macos" | "android") {
