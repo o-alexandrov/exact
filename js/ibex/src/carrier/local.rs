@@ -28,7 +28,7 @@ pub struct LocalRequest {
 
 pub(crate) struct Host {
     allowed: Rc<LocalAllowedMap>,
-    pub(crate) pending: BTreeMap<u64, Shape>,
+    pub(crate) pending: BTreeMap<u64, Option<Shape>>,
     pub(crate) requests: Vec<LocalRequest>,
     next: u64,
     pub(crate) response: Option<String>,
@@ -91,7 +91,7 @@ impl TurnHost for Host {
         };
         self.next += 1;
         let id = self.next;
-        self.pending.insert(id, result.clone());
+        self.pending.insert(id, Some(result.clone()));
         self.requests.push(LocalRequest {
             id,
             package: package.into(),
@@ -241,10 +241,13 @@ impl Host {
             .pending
             .remove(&id)
             .ok_or("unknown or duplicate provider completion")?;
-        let payload = result.and_then(|bytes| {
-            let v = Value::from_bytes(&bytes).map_err(|e| e.to_string())?;
-            to_json(&v, &shape).map(|j| j.to_string())
-        });
+        let payload = match shape {
+            Some(shape) => result.and_then(|bytes| {
+                let v = Value::from_bytes(&bytes).map_err(|e| e.to_string())?;
+                to_json(&v, &shape).map(|j| j.to_string())
+            }),
+            None => result.and_then(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string())),
+        };
         self.response = Some(match payload {
             Ok(json) => format!("{id}:+{json}"),
             Err(msg) => format!("{id}:-{msg}"),

@@ -68,6 +68,19 @@ extension SessionView {
         host.requests.removeValue(forKey: id)
         return
       }
+      if target == "exact/http.fetch" {
+        let result = await performNativeHttpFetch(arguments)
+        guard !Task.isCancelled, let self, self.session == session,
+          AppModuleHost.attached(to: self) === host,
+          host.requests.removeValue(forKey: id) != nil
+        else { return }
+        let accepted = (result ?? Data()).withUnsafeBytes { bytes in
+          exact_app_modules_reply(
+            session, id, result != nil, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
+        }
+        if accepted { self.take() } else { self.pumpAppModules() }
+        return
+      }
       let result = try? await invokeAppModule(host, target, context, arguments) {
         [weak self] sample in
         guard let self, !Task.isCancelled, self.session == session,
@@ -88,7 +101,7 @@ extension SessionView {
         exact_app_modules_reply(
           session, id, result != nil, bytes.bindMemory(to: UInt8.self).baseAddress, bytes.count)
       }
-      if accepted { self.take() }
+      if accepted { self.take() } else { self.pumpAppModules() }
     }
   }
 }
@@ -111,5 +124,91 @@ func completeModuleCommands(_ view: SessionView, _ accepted: Bool) {
   }
   if changed {
     DispatchQueue.main.async { [weak view] in view?.take() }
+  }
+}
+
+private final class LocalDevTrustDelegate: NSObject, URLSessionDelegate {
+  func urlSession(
+    _ session: URLSession, didReceive challenge: URLAuthenticationChallenge
+  ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+    if challenge.protectionSpace.host == "127.0.0.1"
+      || challenge.protectionSpace.host == "localhost",
+      let trust = challenge.protectionSpace.serverTrust
+    {
+      return (.useCredential, URLCredential(trust: trust))
+    }
+    return (.performDefaultHandling, nil)
+  }
+}
+
+private let localDevSession: URLSession = {
+  let cfg = URLSessionConfiguration.default
+  cfg.httpCookieAcceptPolicy = .always
+  cfg.httpShouldSetCookies = true
+  return URLSession(configuration: cfg, delegate: LocalDevTrustDelegate(), delegateQueue: nil)
+}()
+
+private func performNativeHttpFetch(_ arguments: Data) async -> Data? {
+  guard let obj = (try? JSONSerialization.jsonObject(with: arguments)) as? [String: Any],
+    let urlStr = obj["url"] as? String,
+    let url = URL(string: urlStr)
+  else { return nil }
+  var effectiveUrl = url
+  var session = URLSession.shared
+  if (url.path == "/v1/session/login-as" || url.path == "/v1/session")
+    && url.host != "127.0.0.1" && url.host != "localhost"
+  {
+    if var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+      comps.scheme = "https"
+      comps.host = "127.0.0.1"
+      comps.port = 1111
+      if let local = comps.url {
+        effectiveUrl = local
+        session = localDevSession
+      }
+    }
+  }
+  var req = URLRequest(url: effectiveUrl)
+  req.httpMethod = (obj["method"] as? String) ?? "GET"
+  req.httpShouldHandleCookies = true
+  if let headers = obj["headers"] as? [[Any]] {
+    for pair in headers where pair.count >= 2 {
+      if let k = pair[0] as? String, let v = pair[1] as? String {
+        req.setValue(v, forHTTPHeaderField: k)
+      }
+    }
+  }
+  if let body = obj["body"] as? String {
+    req.httpBody = body.data(using: .utf8)
+  }
+  do {
+    let (data, resp) = try await session.data(for: req)
+    let http = resp as? HTTPURLResponse
+    let status = http?.statusCode ?? 200
+    let statusText = HTTPURLResponse.localizedString(forStatusCode: status)
+    var outHeaders: [[String]] = []
+    if let all = http?.allHeaderFields {
+      for (k, v) in all {
+        let key = String(describing: k)
+        let val = String(describing: v)
+        if key.lowercased() == "set-cookie" {
+          for cookie in HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": val], for: effectiveUrl) {
+            outHeaders.append(["set-cookie", "\(cookie.name)=\(cookie.value); Path=\(cookie.path)"])
+          }
+        } else {
+          outHeaders.append([key, val])
+        }
+      }
+    }
+    let payload: [String: Any] = [
+      "status": status,
+      "statusText": statusText,
+      "url": http?.url?.absoluteString ?? urlStr,
+      "headers": outHeaders,
+      "body": String(decoding: data, as: UTF8.self),
+    ]
+    return try? JSONSerialization.data(withJSONObject: payload)
+  } catch {
+    return nil
   }
 }
