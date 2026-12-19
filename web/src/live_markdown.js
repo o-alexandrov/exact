@@ -1,23 +1,27 @@
 // Only the module loads asynchronously. Never capture a node or a source
 // across that boundary. The new turn reads the current document.
-let liveReader,readerWarning=false;
+let liveReader,liveReaderBooted=false,readerWarning=false;
 function readerUnavailable(){
   liveReader=null;
   if(!readerWarning)console.warn('Exact could not load live Markdown. Showing literal text.');
   readerWarning=true;
 }
-/*file{*/fetch('//*path*/',{integrity:'sha256-/*integrity*/'}).then(reply=>reply.arrayBuffer()).then(bytes=>WebAssembly.instantiate(bytes))/*}else{*/Promise.resolve().then(()=>WebAssembly.instantiate(Uint8Array.from(atob('/*reader*/'),c=>c.charCodeAt(0))))/*}file*/
-  .then(({instance})=>{
-    if(hidden)return;
-    liveReader=instance.exports;
-    /*editor{*/for(const editor of r.querySelectorAll('[data-exact-editor]'))editor._styled?.refresh();
-    const field=document.activeElement;
-    if(field?.hasAttribute('data-exact-editor')){
-      field.dispatchEvent(new Event('select'));
-      if(field===document.activeElement)field.dispatchEvent(new Event('selectionchange'));
-    }/*}else{*//*}editor*/
-    if(turn(()=>{})!=='Accepted')readerUnavailable();
-  }).catch(readerUnavailable);
+function ensureLiveReader(){
+  if(liveReaderBooted)return;
+  liveReaderBooted=true;
+  /*file{*/fetch('//*path*/',{integrity:'sha256-/*integrity*/'}).then(reply=>reply.arrayBuffer()).then(bytes=>WebAssembly.instantiate(bytes))/*}else{*/Promise.resolve().then(()=>WebAssembly.instantiate(Uint8Array.from(atob('/*reader*/'),c=>c.charCodeAt(0))))/*}file*/
+    .then(({instance})=>{
+      if(hidden)return;
+      liveReader=instance.exports;
+      /*editor{*/for(const editor of r.querySelectorAll('[data-exact-editor]'))editor._styled?.refresh();
+      const field=document.activeElement;
+      if(field?.hasAttribute('data-exact-editor')){
+        field.dispatchEvent(new Event('select'));
+        if(field===document.activeElement)field.dispatchEvent(new Event('selectionchange'));
+      }/*}else{*//*}editor*/
+      if(turn(()=>{})!=='Accepted')readerUnavailable();
+    }).catch(readerUnavailable);
+}
 // The part of a text that the reader takes: all of it, or its whole lines within the bytes of
 // the limit, without the blank lines at their end. Undefined when only blank lines fit.
 function readerPart(text,limit){
@@ -42,6 +46,7 @@ function pushRest(rows,text,end,key){
 // The keyed element owns its current source and rendered result. Removing
 // the element releases both, and moving it preserves both.
 function patchMarkdown(node,{text,key/*mapped{*/,mapped/*}else{*//*}mapped*//*atoms{*/,kinds,faces,atompress/*}else{*//*}atoms*/}){
+  if(!liveReader)ensureLiveReader();
   /*editor{*/const links=node.dataset.markdownPreview==='true'?1:node.dataset.markdownLinks==='true'?2:0;
   const tables=node.dataset.markdownTables==='true',mode=links+(tables?4:0);
   if(node._mode!==mode){
