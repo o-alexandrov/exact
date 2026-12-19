@@ -21,6 +21,11 @@ private final class GlassHostAssocKey {
 }
 
 private final class GlassEffectView: UIVisualEffectView {
+  var needsGlassRoom = false
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    if window != nil, needsGlassRoom { claimNearestGlassRoom(from: self) }
+  }
   override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
     let hit = super.hitTest(point, with: event)
     return (hit === self || hit === contentView) ? nil : hit
@@ -35,6 +40,18 @@ func layoutTextMaterial(_ editor: UITextView) {
     effect.frame != editor.bounds
   {
     effect.frame = editor.bounds
+  }
+}
+
+@MainActor
+private func claimNearestGlassRoom(from view: UIView) {
+  var up = view.superview
+  while let current = up {
+    if let scroll = current as? SceneScroll {
+      scroll.claimGlassRoom()
+      return
+    }
+    up = current.superview
   }
 }
 
@@ -216,6 +233,11 @@ final class GlassHost {
         interactive: isInteractive,
         tint: tint)
     }
+    let interactiveGlass = !isGroup && isGlassMaterial(row.material) && isInteractive
+    if let ev = entry.effectView as? GlassEffectView {
+      ev.needsGlassRoom = interactiveGlass
+    }
+    if interactiveGlass { claimNearestGlassRoom(from: hostView) }
 
     #if APPEARANCE
       let clipSource: CALayer? =
@@ -227,22 +249,23 @@ final class GlassHost {
   func clipCorners(_ id: UInt32, from paintLayer: CALayer?) {
     guard let entry = entries[id] else { return }
     let ev = entry.effectView
+    let interactiveGlass = !entry.isGroup && isGlassMaterial(entry.material) && entry.interactive
     if let m = paintLayer?.mask as? CAShapeLayer, let p = m.path {
       let c = (ev.layer.mask as? CAShapeLayer) ?? CAShapeLayer()
       (c.frame, c.contentsScale, c.path) = (m.frame, m.contentsScale, p)
       if ev.layer.mask !== c { ev.layer.mask = c }
       if ev.layer.cornerRadius != 0 { ev.layer.cornerRadius = 0 }
-      ev.clipsToBounds = true
+      ev.clipsToBounds = !interactiveGlass
     } else if let l = paintLayer, l.cornerRadius > 0 {
       if ev.layer.mask != nil { ev.layer.mask = nil }
       if ev.layer.cornerRadius != l.cornerRadius { ev.layer.cornerRadius = l.cornerRadius }
       if ev.layer.cornerCurve != l.cornerCurve { ev.layer.cornerCurve = l.cornerCurve }
       if ev.layer.maskedCorners != l.maskedCorners { ev.layer.maskedCorners = l.maskedCorners }
-      ev.clipsToBounds = true
+      ev.clipsToBounds = !interactiveGlass
     } else {
       if ev.layer.mask != nil { ev.layer.mask = nil }
       if ev.layer.cornerRadius != 0 { ev.layer.cornerRadius = 0 }
-      ev.clipsToBounds = !entry.isGroup
+      ev.clipsToBounds = !entry.isGroup && !interactiveGlass
     }
   }
 
