@@ -83,11 +83,14 @@ impl InputWatch {
                 .into_iter()
                 .filter(|p| p.is_absolute() && p != &surface && !self.seen.files.contains_key(p)),
         );
-        // A retired edge cannot race the build that removed it. A newly discovered
-        // edge has no pre-build stamp, so the next capture reconciles it once.
+        // Retain stamps for still-active edges and seed newly discovered edges with their
+        // current stamp so adding a new import does not trigger an immediate redundant rebuild.
         self.seen
             .imports
             .retain(|p, _| self.web.contains(p) || self.macos.contains(p));
+        for p in self.web.union(&self.macos) {
+            self.seen.imports.entry(p.clone()).or_insert_with(|| probe(p));
+        }
     }
 
     pub fn rebuild(&mut self, mut manual: bool, mut build: impl FnMut(&mut Self)) {

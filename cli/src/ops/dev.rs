@@ -410,7 +410,7 @@ impl IosRunner {
         force_pick: bool,
         term: &mut Option<TerminalGuard>,
     ) -> Result<(), String> {
-        preflight_interactive_ios(&self.app)?;
+        let standalone = preflight_interactive_ios(&self.app).is_err();
         let query = if force_pick {
             None
         } else {
@@ -470,15 +470,70 @@ impl IosRunner {
         };
 
         self.active_sim = Some(chosen);
-        self.stamp_and_launch()
+        if standalone {
+            self.build_and_launch_standalone()
+        } else {
+            self.stamp_and_launch()
+        }
     }
 
     fn reload(&mut self) -> Result<(), String> {
         if self.active_sim.is_none() {
             return Ok(());
         }
-        preflight_interactive_ios(&self.app)?;
-        self.stamp_and_launch()
+        if preflight_interactive_ios(&self.app).is_err() {
+            self.build_and_launch_standalone()
+        } else {
+            self.stamp_and_launch()
+        }
+    }
+
+    fn build_and_launch_standalone(&mut self) -> Result<(), String> {
+        let Some(sim) = self.active_sim.clone() else {
+            return Err("no iOS Simulator selected".into());
+        };
+        let app_name = self
+            .app
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("app");
+        let source = self.app.join("app.contract");
+        // Boot and raise the Simulator window right away so it is visible while the standalone app builds.
+        interactive::boot_and_raise(&sim).map_err(|e| e.to_string())?;
+        eprintln!(
+            "exact dev (iOS): building standalone simulator app for {} ({})...",
+            sim.name,
+            sim.os_label()
+        );
+        // Standalone simulator build supports app-owned Swift modules, HTTP sources, and app-source carriers.
+        // SAFETY: exact dev runs iOS builds sequentially on the interactive command thread.
+        unsafe {
+            std::env::set_var("EXACT_IOS_PERMISSIVE", "1");
+        }
+        let product = exact_apple_tool::build::build_app_from(
+            exact_apple_tool::build::Options {
+                simulator: true,
+                development: false,
+                reference: false,
+            },
+            app_name,
+            &source,
+        )
+        .map_err(|e| e.to_string())?;
+        let pid = interactive::launch_bundle(&sim, &product.bundle, &product.identifier, None)
+            .map_err(|e| e.to_string())?;
+        self.launched_pid = pid;
+        if self.logs_enabled {
+            self.restart_logs()?;
+        }
+        eprintln!(
+            "exact dev (iOS): running on {} ({}){}",
+            sim.name,
+            sim.os_label(),
+            pid.map_or_else(String::new, |p| format!(" [pid {p}]"))
+        );
+        Ok(())
     }
 
     fn stamp_and_launch(&mut self) -> Result<(), String> {
@@ -832,6 +887,8 @@ fn pid_alive(pid: u32) -> bool {
 }
 
 fn open_browser(url: &str) {
+    let public = std::env::var("EXACT_DEV_PUBLIC_URL").ok().filter(|v| !v.is_empty());
+    let url = public.as_deref().unwrap_or(url);
     let command = match std::env::consts::OS {
         "macos" => "open",
         "linux" => "xdg-open",
