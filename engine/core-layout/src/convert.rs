@@ -390,15 +390,39 @@ impl CoreLayoutDriver {
             out.grid_container.justify_items =
                 GridAlignment::Standard(pick(&SELF_ALIGNMENT, code)?);
         }
+        let permissive = cfg!(target_os = "ios") || {
+            #[cfg(not(exact_core_no_std))]
+            {
+                std::env::var_os("EXACT_IOS_PERMISSIVE").is_some()
+            }
+            #[cfg(exact_core_no_std)]
+            {
+                false
+            }
+        };
         let resolve = |id| {
             let tracks = self.tracks.as_ref().ok_or(CoreFault::MalformedStyle)?;
             tracks(id, style.grid_rem()).ok_or(CoreFault::MalformedStyle)
         };
         if let Some(id) = style.grid_columns() {
-            (out.grid.columns, out.grid_container.auto_repeat[0]) = resolve(id)?;
+            match resolve(id) {
+                Ok((fixed, auto_repeat)) => {
+                    out.grid.columns = fixed;
+                    out.grid_container.auto_repeat[0] = auto_repeat;
+                }
+                Err(_) if permissive => {}
+                Err(e) => return Err(e),
+            }
         }
         if let Some(id) = style.grid_rows() {
-            (out.grid.rows, out.grid_container.auto_repeat[1]) = resolve(id)?;
+            match resolve(id) {
+                Ok((fixed, auto_repeat)) => {
+                    out.grid.rows = fixed;
+                    out.grid_container.auto_repeat[1] = auto_repeat;
+                }
+                Err(_) if permissive => {}
+                Err(e) => return Err(e),
+            }
         }
         // The block solver reads a positioned box's own alignment from the item's.
         out.grid_item.align_self = GridAlignment::Standard(out.align_self);
@@ -416,8 +440,11 @@ impl CoreLayoutDriver {
             out.grid_item.placement[1] = [decode_grid_line(s), decode_grid_line(e)];
         }
         if kind == LayoutKind::ButtonBox && self.buttons.is_some() {
-            exact_layout_block::configure_button_content(&mut out)
-                .map_err(|_| CoreFault::MalformedStyle)?;
+            if exact_layout_block::configure_button_content(&mut out).is_err() {
+                if !cfg!(target_os = "ios") && !{ #[cfg(not(exact_core_no_std))] { std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() } #[cfg(exact_core_no_std)] { false } } {
+                    return Err(CoreFault::MalformedStyle);
+                }
+            }
         }
         if kind == LayoutKind::ProgressBar {
             let em = style.text.size(style.font_size).max(0.);

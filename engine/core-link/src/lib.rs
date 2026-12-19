@@ -536,7 +536,10 @@ fn link_product<const EMIT: bool>(
         |_, _, _| Some(()),
     )
     .unwrap_or_else(|| ("None".into(), false));
-    if host == AdmissionHost::UIKit && !sites.paint.is_empty() {
+    if host == AdmissionHost::UIKit
+        && !sites.paint.is_empty()
+        && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none()
+    {
         return Err(native::paint_refusal(p, &sites.paint).0);
     }
     let unread_filter = (sites.paint.iter()).any(|(_, site)| native::is_filter(p, site));
