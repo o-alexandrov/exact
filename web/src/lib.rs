@@ -91,6 +91,7 @@ pub(crate) mod route_window;
 pub(crate) mod routes;
 pub mod sanitize;
 pub mod sdui;
+pub mod ssr;
 mod shapes;
 pub(crate) mod snapshot;
 mod static_pages;

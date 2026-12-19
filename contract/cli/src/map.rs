@@ -184,6 +184,16 @@ pub fn contract_revision_label(revision: &[u8; 32]) -> String {
 }
 
 impl SourceMap {
+    /// Construct an empty [`SourceMap`] for runtime SSR projection from a precompiled `Plan`.
+    pub fn empty() -> Self {
+        crate::compile_path_source_mapped(
+            std::path::Path::new("app.contract"),
+            "component App:\n  view:\n    view\n",
+        )
+        .expect("empty source map")
+        .1
+    }
+
     pub(crate) fn check_host_support(&self, target: &str) -> Result<(), Vec<CompileError>> {
         let sites = self.unpruned().map_or(&self.sites, |(_, map)| &map.sites);
         let (id, span, message) = match (sites.backdrop, sites.mouse_detail) {
