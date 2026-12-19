@@ -228,6 +228,9 @@ impl Site<'_> {
                     return Ok(());
                 }
             }
+            if matches!(style, StyleId::ExitAnimation | StyleId::LayoutTransition) {
+                return Ok(());
+            }
             return Err(crate::projection::styles::unsupported(style));
         }
         if census.pointer.binding(id.0) {
