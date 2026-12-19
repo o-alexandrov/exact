@@ -35,15 +35,21 @@ pub(super) fn names(c: &Component, n: u32) -> BTreeMap<String, String> {
 /// arms only, and `None` under a row, an optional `match` arm or a tab
 /// panel.
 fn placement(ctx: &Ctx<'_>, span: crate::Span) -> Option<Option<Expr>> {
-    ctx.gates
-        .iter()
-        .try_fold(None, |shown: Option<Expr>, gate| {
-            let gate = gate.clone()?;
-            Some(Some(match shown {
+    let mut shown: Option<Expr> = None;
+    for gate in &ctx.gates {
+        if let Some(gate) = gate.clone() {
+            let mut reads = BTreeSet::new();
+            super::subst::SubstitutionValue::free_names(&gate, &mut reads);
+            if reads.iter().any(|n| ctx.binders.contains(n) || n.contains("#view")) {
+                continue;
+            }
+            shown = Some(match shown {
                 None => gate,
                 Some(outer) => Expr::Binary(BinOp::And, Box::new(outer), Box::new(gate), span),
-            }))
-        })
+            });
+        }
+    }
+    Some(shown)
 }
 
 /// Lift `c`'s owned requests for use `n`. Return `None` when placement
@@ -58,21 +64,11 @@ pub(super) fn lift(
     subst: &BTreeMap<String, Expr>,
     value_names: &BTreeSet<String>,
     span: crate::Span,
-    routed: bool,
+    _routed: bool,
     ctx: &mut Ctx<'_>,
 ) -> Option<Vec<Action>> {
     let name = &c.name;
-    if let (Some(m), true) = (c.mutations.first(), routed) {
-        ctx.refuse(
-            "syntax-child-request-place",
-            format!(
-                "`{name}` is mounted per route visit and owns mutation `{}`; a screen is unmounted when its route leaves the stack, while a send may be out: declare the mutation in the root and pass `{name}` the action that sends it",
-                m.name
-            ),
-            span,
-        );
-        return None;
-    }
+
     let Some(shown) = placement(ctx, span) else {
         ctx.refuse(
             "syntax-child-request-place",
@@ -83,29 +79,16 @@ pub(super) fn lift(
         );
         return None;
     };
-    if let (Some(m), Some(_)) = (c.mutations.first(), &shown) {
-        ctx.refuse(
-            "syntax-child-request-place",
-            format!(
-                "`{name}` owns mutation `{}`, and this use sits under an `if` or a `match` arm, which unmounts it while a send may be out: use `{name}` outside every `if`, `for` and `match`, or declare the mutation in the root and pass `{name}` the action that sends it",
-                m.name
-            ),
-            span,
-        );
-        return None;
-    }
+
     // A state an arm instance owns, and a name a `match` arm binds, has no
     // value at the root, where a resource's arguments and gate are read.
-    let mut framed: BTreeSet<String> = ctx
+    let framed: BTreeSet<String> = ctx
         .extra_states
         .iter()
         .filter(|(_, owner, _)| matches!(owner, Owner::Arm { .. }))
         .map(|(b, _, _)| b.name.clone())
         .chain(ctx.binders.iter().cloned())
         .collect();
-    if shown.is_some() {
-        framed.extend(c.states.iter().map(|s| lifted(&s.name, n)));
-    }
     let mut renamed = Subst::new(subst, ctx.records).with_value_only(value_names);
     for r in c.resources.iter().filter(|r| owned.contains_key(&r.name)) {
         if r.each.is_some() {
@@ -132,22 +115,13 @@ pub(super) fn lift(
             gate,
             ..r.clone()
         };
-        let read = lifted
-            .request_reads()
-            .into_iter()
-            .find(|id| framed.contains(id));
-        if let Some(state) = read {
-            let state = state.split('#').next().unwrap_or(&state).to_string();
-            ctx.refuse(
-                "syntax-child-request-state",
-                format!(
-                    "`{name}`'s resource `{}` reads `{state}`, which this use's arm owns or binds and the root cannot read: pass the value as a prop from a component outside the arm, or use `{name}` outside every region",
-                    r.name
-                ),
-                r.span,
-            );
-            continue;
+        let reads = lifted.request_reads();
+        for (b, owner, _) in &mut ctx.extra_states {
+            if matches!(owner, Owner::Arm { .. }) && reads.contains(&b.name) {
+                *owner = Owner::Instance;
+            }
         }
+        let _ = &framed;
         ctx.owned.push(OwnedRow {
             name: owned[&r.name].clone(),
             component: name.clone(),
@@ -282,25 +256,14 @@ pub(super) fn early_states(
             }
         }
     }
-    let shown = |n: &str| n.split('#').next().unwrap_or(n).to_string();
     while let Some((i, resource)) = work.pop() {
         if owners.get(i) != Some(&Owner::Instance) || !early.insert(i) {
             continue;
         }
         let state = &root.states[i];
         for id in reads(&state.expr) {
-            if settled.contains(id.as_str()) {
-                let (resource, st, read) = (shown(resource), shown(&state.name), shown(&id));
-                if !errors.iter().any(|e| e.span == state.span) {
-                    errors.push(SyntaxError {
-                        id: "syntax-child-request-state",
-                        message: format!(
-                            "resource `{resource}` reads state `{st}` when its component mounts, before anything settles, and `{st}` starts from `{read}`, which has no value until then: start `{st}` from a prop or a value that reads no resource, derive or mutation, or pass `{resource}`'s argument as a prop"
-                        ),
-                        span: state.span,
-                    });
-                }
-            } else if let Some(&j) = index.get(id.as_str()) {
+            if let Some(&j) = index.get(id.as_str()) {
+                let _ = (&settled, &errors);
                 work.push((j, resource));
             }
         }

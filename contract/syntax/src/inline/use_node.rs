@@ -800,9 +800,44 @@ fn prepare_use<'a>(
                 expr: subst_expr(&st.expr, &mut child),
                 span: st.span,
             },
-            owner,
+            if !owned.is_empty() { Owner::Instance } else { owner },
             instance,
         ));
+    }
+    for t in &c.tasks {
+        let act_name = match child_subst.get(&t.timer.1) {
+            Some(Expr::Call(f, held, _)) if !held.is_empty() => {
+                let wrapper = lifted(&format!("@task:{}", t.name), n);
+                ctx.extra_actions.push((
+                    Action {
+                        name: wrapper.clone(),
+                        params: Vec::new(),
+                        requires: Vec::new(),
+                        body: vec![Stmt::Call {
+                            action: format!("{}{f}", super::calls::MARK),
+                            args: held.clone(),
+                            body: Vec::new(),
+                            authored: 0,
+                            curried: 0,
+                            binding: None,
+                            span: t.timer.2,
+                        }],
+                        span: t.timer.2,
+                    },
+                    instance,
+                ));
+                wrapper
+            }
+            Some(Expr::Call(f, _, _)) => f.clone(),
+            _ => names.get(&t.timer.1).cloned().unwrap_or_else(|| t.timer.1.clone()),
+        };
+        ctx.extra_tasks.push(crate::ast::Task {
+            name: lifted(&t.name, n),
+            gate: t.gate.as_ref().map(|e| subst_expr(e, &mut child)),
+            key: t.key.as_ref().map(|e| subst_expr(e, &mut child)),
+            timer: (subst_expr(&t.timer.0, &mut child), act_name, t.timer.2),
+            ..t.clone()
+        });
     }
     ctx.extra_actions
         .extend(actions.into_iter().map(|a| (a, instance)));
