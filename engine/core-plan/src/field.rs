@@ -137,10 +137,17 @@ pub(super) fn repeated<'a, const SELECT: u32>(
         if let Field::HostStyle(style_id) = field {
             let none = Value::Option(None);
             let val = value.unwrap_or(&none);
-            let decl = turn.declaration(node).ok_or(CoreFault::InvalidPlan)?;
-            return paint
-                .ok_or(CoreFault::InvalidPlan)?
-                .publish_host_style(plan, decl, style_id, val, turn, node);
+            let permissive = permissive_ios();
+            let Some(decl) = turn.declaration(node) else {
+                return if permissive { Ok(()) } else { Err(CoreFault::InvalidPlan) };
+            };
+            let Some(paint) = paint else {
+                return if permissive { Ok(()) } else { Err(CoreFault::InvalidPlan) };
+            };
+            return match paint.publish_host_style(plan, decl, style_id, val, turn, node) {
+                Err(CoreFault::MalformedStyle | CoreFault::InvalidPlan) if permissive => Ok(()),
+                other => other,
+            };
         }
         let mut names = Default::default();
         let result = publish::<SELECT>(plan, columns, field, turn, &mut names, node, value, None);
@@ -151,6 +158,26 @@ pub(super) fn repeated<'a, const SELECT: u32>(
                 refused.set(binding.map(|(id, _)| id));
             }
         }
-        result
+        match result {
+            Err(CoreFault::MalformedStyle | CoreFault::TypeMismatch | CoreFault::InvalidPlan)
+                if permissive_ios() =>
+            {
+                Ok(())
+            }
+            other => other,
+        }
+    }
+}
+
+fn permissive_ios() -> bool {
+    cfg!(target_os = "ios") || {
+        #[cfg(not(exact_core_no_std))]
+        {
+            std::env::var_os("EXACT_IOS_PERMISSIVE").is_some()
+        }
+        #[cfg(exact_core_no_std)]
+        {
+            false
+        }
     }
 }

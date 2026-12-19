@@ -407,6 +407,19 @@ pub fn prepare_with<const SELECT: u32>(p: &Plan, links: Links) -> Option<Box<dyn
                     || !crate::computed::open_style_supported(prop)
                     || crate::code::guarded_values::<SELECT>(p, &b, |_| Some(())).is_some()
                 {
+                    let permissive = cfg!(target_os = "ios") || {
+                        #[cfg(not(exact_core_no_std))]
+                        {
+                            std::env::var_os("EXACT_IOS_PERMISSIVE").is_some()
+                        }
+                        #[cfg(exact_core_no_std)]
+                        {
+                            false
+                        }
+                    };
+                    if permissive {
+                        continue;
+                    }
                     return None;
                 }
             }

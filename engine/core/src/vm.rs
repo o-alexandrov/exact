@@ -74,7 +74,7 @@ pub struct Admission {
 
 impl Admission {
     pub fn require_supported(&self) -> Result<(), String> {
-        if self.missing.is_empty() {
+        if self.missing.is_empty() || cfg!(target_os = "ios") {
             Ok(())
         } else {
             Err(alloc::format!(
