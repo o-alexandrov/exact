@@ -213,6 +213,22 @@ fn push_field_path(mut path: Vec<u16>, field_idx: u16) -> Vec<u16> {
     path
 }
 
+/// Collapse cyclic field-path growth caused by self-writes or mutual recursion through a
+/// record field (e.g. `x = f(x.field)` or `a -> b.f -> a.g`). Once `field_idx` already
+/// appears in `path`, truncate back to that first occurrence so the path set stays finite
+/// instead of growing combinatorially up to `MAX_FIELD_PATH_DEPTH`.
+fn collapse_cyclic_path(path: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(path.len());
+    for &idx in path {
+        if let Some(pos) = out.iter().position(|&prev| prev == idx) {
+            out.truncate(pos + 1);
+            break;
+        }
+        out.push(idx);
+    }
+    out
+}
+
 impl AssetFlow {
     fn extend_from(&mut self, other: &Self) {
         self.url_suffix |= other.url_suffix;
@@ -763,10 +779,24 @@ fn analyze_flow_range(
     returned
 }
 
+struct ActionHandlerSite {
+    site: NodesId,
+    handler: exact_plan::HandlersId,
+}
+
+struct ActionUseFrameSite {
+    use_id: ComponentUsesId,
+    slot_idx: usize,
+    act_id: exact_plan::ComponentUseActionsId,
+}
+
 struct AssetWalker<'a, 'b> {
     plan: &'a Plan<'b>,
     slot_owners: BTreeMap<exact_plan::RegionsId, ComponentUsesId>,
     slot_writer_actions: BTreeMap<u32, Vec<u32>>,
+    action_handlers: BTreeMap<u32, Vec<ActionHandlerSite>>,
+    action_use_frames: BTreeMap<u32, Vec<ActionUseFrameSite>>,
+    def_uses: BTreeMap<exact_plan::ComponentDefsId, Vec<ComponentUsesId>>,
     action_flows: BTreeMap<u32, Option<BodyFlow>>,
     out: Vec<String>,
     seen_code: BTreeSet<(
@@ -827,10 +857,51 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
                 }
             }
         }
+        let mut action_handlers: BTreeMap<u32, Vec<ActionHandlerSite>> = BTreeMap::new();
+        for (site, node) in plan.view_nodes() {
+            if node.handlers.is_empty() {
+                continue;
+            }
+            for hid in node.handlers.iter() {
+                let h = plan.handler(hid);
+                action_handlers
+                    .entry(h.action.0)
+                    .or_default()
+                    .push(ActionHandlerSite {
+                        site: NodesId(site as u32),
+                        handler: hid,
+                    });
+            }
+        }
+        let mut action_use_frames: BTreeMap<u32, Vec<ActionUseFrameSite>> = BTreeMap::new();
+        for uf in &plan.component_use_frames {
+            for (slot_idx, act_id) in uf.action_args.iter().enumerate() {
+                let ua = plan.component_use_action(act_id);
+                action_use_frames
+                    .entry(ua.target.0)
+                    .or_default()
+                    .push(ActionUseFrameSite {
+                        use_id: uf.use_id,
+                        slot_idx,
+                        act_id,
+                    });
+            }
+        }
+        let mut def_uses: BTreeMap<exact_plan::ComponentDefsId, Vec<ComponentUsesId>> =
+            BTreeMap::new();
+        for (idx, u) in plan.component_uses.iter().enumerate() {
+            def_uses
+                .entry(u.def)
+                .or_default()
+                .push(ComponentUsesId(idx as u32));
+        }
         Self {
             plan,
             slot_owners,
             slot_writer_actions,
+            action_handlers,
+            action_use_frames,
+            def_uses,
             action_flows: BTreeMap::new(),
             out: Vec::new(),
             seen_code: BTreeSet::new(),
@@ -893,59 +964,50 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
         path: &[u16],
         case: CaseTransform,
     ) {
+        let norm_path = collapse_cyclic_path(path);
         let mut pending = vec![(action_id, param_idx, use_ctx)];
         while let Some((aid, pidx, active_use)) = pending.pop() {
             if !self
                 .seen_action_params
-                .insert((aid.0, pidx, active_use, path.to_vec(), case))
+                .insert((aid.0, pidx, active_use, norm_path.clone(), case))
             {
                 continue;
             }
-            for (site, node) in self.plan.view_nodes() {
-                if node.handlers.is_empty() {
-                    continue;
-                }
-                let mut node_arm: Option<Option<ArmsId>> = None;
-                for hid in node.handlers.iter() {
-                    let h = self.plan.handler(hid);
-                    if h.action == aid {
-                        if let Some(arg) = h.args.iter().nth(pidx as usize) {
-                            let arm = *node_arm.get_or_insert_with(|| {
-                                crate::projection::enclosing_arm(self.plan, NodesId(site as u32))
-                            });
-                            self.queue.push((
-                                self.plan.arg(arg).expr,
-                                arm,
-                                active_use,
-                                path.to_vec(),
-                                case,
-                            ));
-                        }
+            if let Some(handlers) = self.action_handlers.get(&aid.0) {
+                for entry in handlers {
+                    let h = self.plan.handler(entry.handler);
+                    if let Some(arg) = h.args.iter().nth(pidx as usize) {
+                        let arm = crate::projection::enclosing_arm(self.plan, entry.site);
+                        self.queue.push((
+                            self.plan.arg(arg).expr,
+                            arm,
+                            active_use,
+                            norm_path.clone(),
+                            case,
+                        ));
                     }
                 }
             }
-            for uf in &self.plan.component_use_frames {
-                let u = self.plan.component_use(uf.use_id);
-                let use_arm = self.enclosing_use_arm(u.parent, u.arm);
-                let df = self.plan.def_frame(u.def);
-                for (slot_idx, act_id) in uf.action_args.iter().enumerate() {
-                    let ua = self.plan.component_use_action(act_id);
-                    if ua.target != aid {
-                        continue;
-                    }
+            if let Some(use_frames) = self.action_use_frames.get(&aid.0) {
+                for uf in use_frames {
+                    let u = self.plan.component_use(uf.use_id);
+                    let ua = self.plan.component_use_action(uf.act_id);
                     let curried = ua.curried.len as u16;
                     if pidx < curried {
                         if let Some(arg) = ua.curried.iter().nth(pidx as usize) {
+                            let use_arm = self.enclosing_use_arm(u.parent, u.arm);
                             self.queue.push((
                                 self.plan.arg(arg).expr,
                                 use_arm,
                                 None,
-                                path.to_vec(),
+                                norm_path.clone(),
                                 case,
                             ));
                         }
-                    } else if let Some(prop_action) =
-                        df.and_then(|df| df.action_props.iter().nth(slot_idx))
+                    } else if let Some(prop_action) = self
+                        .plan
+                        .def_frame(u.def)
+                        .and_then(|df| df.action_props.iter().nth(uf.slot_idx))
                     {
                         // Scope the forwarded prop_action back to `uf.use_id` so value props
                         // read inside that component's handler only resolve against this use.
@@ -974,7 +1036,8 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
             vec![(Self::project_flow(flow, path, case), arm, use_ctx)];
         while let Some((cur, cur_arm, cur_use)) = pending_flows.pop() {
             self.out.extend(cur.strings.iter().cloned());
-            for (id, sub_path, sub_case) in &cur.derives {
+            for (id, raw_sub_path, sub_case) in &cur.derives {
+                let sub_path = collapse_cyclic_path(raw_sub_path);
                 if let Some((def_id, prop_idx)) = self.plan.component_prop(*id) {
                     let scoped_use =
                         cur_use.filter(|&uid| self.plan.component_use(uid).def == def_id);
@@ -995,18 +1058,17 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
                                 *sub_case,
                             ));
                         }
-                    } else {
-                        for u in &self.plan.component_uses {
-                            if u.def == def_id {
-                                if let Some(arg) = u.args.iter().nth(prop_idx as usize) {
-                                    self.queue.push((
-                                        self.plan.arg(arg).expr,
-                                        self.enclosing_use_arm(u.parent, u.arm),
-                                        None,
-                                        sub_path.clone(),
-                                        *sub_case,
-                                    ));
-                                }
+                    } else if let Some(uses) = self.def_uses.get(&def_id) {
+                        for &uid in uses {
+                            let u = self.plan.component_use(uid);
+                            if let Some(arg) = u.args.iter().nth(prop_idx as usize) {
+                                self.queue.push((
+                                    self.plan.arg(arg).expr,
+                                    self.enclosing_use_arm(u.parent, u.arm),
+                                    None,
+                                    sub_path.clone(),
+                                    *sub_case,
+                                ));
                             }
                         }
                     }
@@ -1023,7 +1085,8 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
                     }
                 }
             }
-            for (id, sub_path, sub_case) in &cur.slots {
+            for (id, raw_sub_path, sub_case) in &cur.slots {
+                let sub_path = collapse_cyclic_path(raw_sub_path);
                 if !self.seen_slots.insert((*id, sub_path.clone(), *sub_case)) {
                     continue;
                 }
@@ -1045,7 +1108,7 @@ impl<'a, 'b> AssetWalker<'a, 'b> {
                         .entry(aid)
                         .or_insert_with(|| analyze_flow(plan, plan.actions[aid as usize].body));
                     if let Some(written) = body_flow.as_ref().and_then(|bf| bf.stored.get(id)) {
-                        writers.push((aid, Self::project_flow(written, sub_path, *sub_case)));
+                        writers.push((aid, Self::project_flow(written, &sub_path, *sub_case)));
                     }
                 }
                 for (aid, written) in writers {
