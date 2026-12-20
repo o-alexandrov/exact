@@ -387,7 +387,10 @@ fn extract_tab_parts(
                         if symbol.is_empty() {
                             if let Some(rest) = src.strip_prefix("symbol:") {
                                 symbol = exact_schema::apple_symbol_name(rest).to_owned();
-                            } else if exact_core_plan::native_tables::bundled_tab_icon(&src) {
+                            } else if exact_core_plan::native_tables::bundled_tab_icon(&src)
+                                || src.starts_with("https://")
+                                || src.starts_with("http://")
+                            {
                                 symbol = src.to_owned();
                             }
                         }
