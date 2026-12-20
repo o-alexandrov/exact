@@ -385,7 +385,10 @@ pub(crate) fn constant_derives(
         if ok {
             deps.sort_unstable();
             deps.dedup();
-            if let Some(val) = runner.derive(plan.str(d.name)).as_ref().and_then(js_value) {
+            if let Some(val) = runner
+                .derive_by_id(exact_plan::DerivesId(i as u32))
+                .as_ref()
+                .and_then(js_value) {
                 lengths[i] = val.len();
                 serialized[i] = Some(val);
             }

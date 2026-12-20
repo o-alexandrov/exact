@@ -953,23 +953,34 @@ pub(crate) fn constant(plan: &Plan, slot: &exact_plan::SlotsRow) -> bool {
     })
 }
 fn needs_delay(plan: &Plan, slot: &exact_plan::SlotsRow) -> bool {
-    let index = plan
-        .slots
-        .iter()
-        .position(|s| s.name == slot.name)
-        .unwrap_or(0) as u64;
-    exact_plan::bytecode::instructions(plan.code(slot.init)).any(|i| {
-        i.is_ok_and(|i| match i.op {
-            exact_plan::Opcode::LoadResource => true,
+    let mut has_later = false;
+    let mut index = None;
+    for i in exact_plan::bytecode::instructions(plan.code(slot.init)) {
+        let Ok(i) = i else { continue };
+        match i.op {
+            exact_plan::Opcode::LoadResource | exact_plan::Opcode::LoadDerive => return true,
             exact_plan::Opcode::LoadSlot => {
-                i.args[0] >= index && plan.router.is_none_or(|r| r.0 as u64 != i.args[0])
+                if plan.router.is_some_and(|r| r.0 as u64 == i.args[0]) {
+                    continue;
+                }
+                let idx = *index.get_or_insert_with(|| {
+                    plan.slots
+                        .iter()
+                        .position(|s| s.name == slot.name)
+                        .unwrap_or(0) as u64
+                });
+                if i.args[0] >= idx {
+                    has_later = true;
+                    break;
+                }
             }
-            _ => false,
-        })
-    })
+            _ => {}
+        }
+    }
+    has_later
 }
 pub(crate) fn delayed(plan: &Plan, slot: &exact_plan::SlotsRow) -> bool {
-    (slot.owner.is_some() || slot.late || needs_delay(plan, slot)) && !constant(plan, slot)
+    !constant(plan, slot) && (slot.owner.is_some() || slot.late || needs_delay(plan, slot))
 }
 pub(crate) fn state(plan: &Plan, slot: &exact_plan::SlotsRow) -> Checked<()> {
     use exact_plan::Opcode::*;

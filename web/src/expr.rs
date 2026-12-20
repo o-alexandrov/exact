@@ -513,7 +513,11 @@ fn lower_checked(
     let ops = instructions(plan.code(code))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("{e:?}"))?;
-    let action = plan.actions.iter().any(|a| a.body == code);
+    let action = plan
+        .facts
+        .action_bodies
+        .get_or_init(|| plan.actions.iter().map(|a| a.body).collect())
+        .contains(&code);
     let format_numbers = !scope.gesture
         && ops
             .iter()
@@ -936,6 +940,12 @@ fn lower_checked(
                         return Ok(Some(lazy));
                     }
                     let d = &plan.derives[id as usize];
+                    // During `navigation_hints`, `scope.alternatives` is true solely to track
+                    // literal route strings passed to `go`/`push`; inlining arbitrary derives
+                    // whose bodies re-read other derives/functions explodes exponentially.
+                    if navigation.is_some() {
+                        return Ok(Some(Entry { option, ..entry(format!("$d{id}"), false) }));
+                    }
                     let mut value = lower_checked(
                         plan,
                         d.body,

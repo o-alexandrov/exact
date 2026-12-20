@@ -91,11 +91,22 @@ impl Reads {
     pub fn of(plan: &Plan) -> Reads {
         let mut codes = Vec::new();
         plan.each_code(&mut |code| codes.push(code));
+        let mut derive_bodies: std::collections::HashMap<(u32, u32), usize> =
+            std::collections::HashMap::with_capacity(plan.derives.len());
         for row in &plan.derives {
-            if let Some(at) = codes.iter().position(|code| *code == row.body) {
-                codes.remove(at);
-            }
+            *derive_bodies
+                .entry((row.body.offset, row.body.len))
+                .or_insert(0) += 1;
         }
+        codes.retain(|code| {
+            if let Some(count) = derive_bodies.get_mut(&(code.offset, code.len)) {
+                if *count > 0 {
+                    *count -= 1;
+                    return false;
+                }
+            }
+            true
+        });
         let handlers = (0..plan.handlers.len())
             .map(|id| HandlersId(id as u32))
             .collect::<Vec<_>>();

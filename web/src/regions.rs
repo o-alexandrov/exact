@@ -453,7 +453,19 @@ fn navigation(plan: &Plan, hints: &mut BTreeSet<String>) -> bool {
 }
 
 pub(crate) fn redirects(plan: &Plan) -> bool {
-    navigation(plan, &mut BTreeSet::new())
+    let scope = Plan::new(plan);
+    let mut hints = BTreeSet::new();
+    for handler in navigate_handlers(plan) {
+        let body = plan.action(handler.action).body;
+        if exact_plan::bytecode::instructions(plan.code(body))
+            .flatten()
+            .any(|op| writes_router(plan, &op))
+            && !crate::expr::navigation_hints(&scope, body, handler.args.len, &mut hints)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(crate) fn continues(plan: &Plan, runner: &DevStyleSnapshot) -> Result<bool, String> {

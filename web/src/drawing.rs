@@ -38,6 +38,7 @@ pub(crate) enum Transport {
 pub(crate) struct Drawings {
     by_name: BTreeMap<String, Drawer>,
     carrier: String,
+    nodes: Vec<exact_plan::NodesId>,
 }
 
 impl Drawings {
@@ -143,9 +144,23 @@ impl Drawings {
             assets.insert(format!("{address}{index}.wasm"), module);
         }
         assets.insert(format!("{address}.js"), carrier.into_bytes());
+        let nodes = plan
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.node_type == NodeType::Canvas as u8
+                    && node.surface.is_some_and(|id| {
+                        let surface = &plan.surfaces[id.0 as usize];
+                        drawings.contains_key(plan.str(surface.name))
+                    })
+            })
+            .map(|(site, _)| exact_plan::NodesId(site as u32))
+            .collect();
         Ok(Self {
             by_name: drawings,
             carrier: format!("/{address}"),
+            nodes,
         })
     }
 
@@ -173,13 +188,14 @@ impl Drawings {
         plan: &Plan,
         runner: &exact_core_engine::DevStyleSnapshot,
     ) -> bool {
-        if !self.enabled() {
+        if !self.enabled() || self.nodes.is_empty() {
             return false;
         }
-        let mut route = Plan::new(plan);
+        let mut route = plan.selection();
         route.facts.route_arms = Some(crate::regions::selection(plan, runner));
-        route.nodes.iter().any(|node| {
-            self.admits(plan, &node) && crate::regions::included(&route, node.parent, node.arm)
+        self.nodes.iter().any(|&id| {
+            let node = plan.node(id);
+            crate::regions::included(&route, node.parent, node.arm)
         })
     }
 

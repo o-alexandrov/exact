@@ -94,12 +94,15 @@ pub(crate) struct Facts {
     pub(crate) motion: crate::motion::Motion,
     pub(crate) media: crate::media::Media,
     pub(crate) development: bool,
-    pub(crate) id_declarations: OnceCell<crate::projection::props::idref::Declarations>,
+    pub(crate) id_declarations: OnceCell<std::rc::Rc<crate::projection::props::idref::Declarations>>,
     pub(crate) dialog_copies:
         OnceCell<std::rc::Rc<[crate::projection::props::idref::ComponentCopy]>>,
+    pub(crate) constant_guards: Rc<OnceCell<BTreeMap<u32, usize>>>,
+    pub(crate) action_bodies: Rc<OnceCell<std::collections::HashSet<exact_plan::Code>>>,
     pub(crate) part_rules: RefCell<BTreeSet<String>>,
     pub(crate) dialog_row_ids: RefCell<BTreeMap<usize, String>>,
     pub(crate) dialog_row_handlers: RefCell<BTreeSet<u32>>,
+    pub(crate) dialog_row_ids_proved: Cell<bool>,
     pub(crate) scoped_dialog: Cell<bool>,
     pub(crate) unscoped_dialog: Cell<bool>,
     pub(crate) authored_tab_keys: BTreeSet<u32>,
@@ -119,6 +122,7 @@ pub(crate) struct Facts {
     pub(crate) outer_item_reads: RefCell<BTreeSet<(exact_plan::RegionsId, exact_plan::RegionsId)>>,
     pub(crate) route_inputs: BTreeSet<usize>,
     pub(crate) view_each: Cell<bool>,
+    pub(crate) runtime_flags: Rc<OnceCell<(bool, bool, bool, bool)>>,
     pub(crate) compared_rows: RefCell<BTreeMap<usize, Vec<usize>>>,
     pub(crate) display_rows: RefCell<BTreeSet<usize>>,
     pub(crate) filtered_rows: Cell<bool>,
@@ -342,6 +346,12 @@ impl<'p> Plan<'p> {
         plan.facts
             .viewport_reads
             .clone_from(&self.facts.viewport_reads);
+        plan.facts
+            .constant_guards
+            .clone_from(&self.facts.constant_guards);
+        plan.facts
+            .action_bodies
+            .clone_from(&self.facts.action_bodies);
         plan
     }
 
@@ -368,6 +378,39 @@ impl<'p> Plan<'p> {
         out.facts
             .tx_constant_derives
             .clone_from(&source.facts.tx_constant_derives);
+        out.facts
+            .constant_guards
+            .clone_from(&source.facts.constant_guards);
+        out.facts
+            .action_bodies
+            .clone_from(&source.facts.action_bodies);
+        out.facts.indexed.clone_from(&source.facts.indexed);
+        out.facts
+            .viewport_reads
+            .clone_from(&source.facts.viewport_reads);
+        out.facts
+            .runtime_flags
+            .clone_from(&source.facts.runtime_flags);
+        // Do not copy source.facts.early_input here: callers often set out.facts.route_arms
+        // right after for_projection(), and early_input depends on route_arms.
+        if let Some(copies) = source.facts.dialog_copies.get() {
+            let _ = out.facts.dialog_copies.set(copies.clone());
+        }
+        if let Some(decls) = source.facts.id_declarations.get() {
+            let _ = out.facts.id_declarations.set(decls.clone());
+        }
+        if let Some(&guarded) = source.facts.guarded.get() {
+            let _ = out.facts.guarded.set(guarded);
+        }
+        if source.facts.dialog_row_ids_proved.get() {
+            out.facts.dialog_row_ids_proved.set(true);
+            out.facts
+                .dialog_row_ids
+                .replace(source.facts.dialog_row_ids.borrow().clone());
+            out.facts
+                .dialog_row_handlers
+                .replace(source.facts.dialog_row_handlers.borrow().clone());
+        }
         out.locations = source.locations;
         out
     }

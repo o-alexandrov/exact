@@ -274,11 +274,17 @@ pub(crate) fn prove_row_ids(plan: &Plan) {
     if !selected(plan).dialog {
         return;
     }
+    if plan.facts.dialog_row_ids_proved.get() {
+        return;
+    }
     let mut proof = Plan::new(plan);
     proof.idref_sources = plan.idref_sources;
     proof.facts.derive_cache.set(true);
     if let Some(copies) = plan.facts.dialog_copies.get() {
         let _ = proof.facts.dialog_copies.set(copies.clone());
+    }
+    if let Some(decls) = plan.facts.id_declarations.get() {
+        let _ = proof.facts.id_declarations.set(decls.clone());
     }
     if let Some(&guarded) = plan.facts.guarded.get() {
         let _ = proof.facts.guarded.set(guarded);
@@ -313,12 +319,16 @@ pub(crate) fn prove_row_ids(plan: &Plan) {
     plan.facts
         .dialog_row_ids
         .replace(proof.facts.dialog_row_ids.into_inner());
+    if let Some(decls) = proof.facts.id_declarations.into_inner() {
+        let _ = plan.facts.id_declarations.set(decls);
+    }
     if let Some(guarded) = proof.facts.guarded.into_inner() {
         let _ = plan.facts.guarded.set(guarded);
     }
     if let Some(copies) = proof.facts.dialog_copies.into_inner() {
         plan.facts.dialog_copies.get_or_init(|| copies);
     }
+    plan.facts.dialog_row_ids_proved.set(true);
 }
 
 fn body_shows_dialog(plan: &Plan, body: Code) -> bool {

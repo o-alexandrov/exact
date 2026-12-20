@@ -1092,8 +1092,9 @@ pub(crate) fn prune_constant_record_fields(
         if used.is_empty() {
             continue;
         }
-        let name = plan.str(plan.derives[did as usize].name);
-        let Some(exact_plan::Value::Record(fields)) = runner.derive(name) else {
+        let Some(exact_plan::Value::Record(fields)) =
+            runner.derive_by_id(exact_plan::DerivesId(did))
+        else {
             continue;
         };
         if fields.len() < 2 || used.len() >= fields.len() {

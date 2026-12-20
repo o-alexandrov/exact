@@ -382,20 +382,24 @@ impl Site<'_> {
                 }
                 Err(err)
                     if err.contains("value needs finite constant alternatives")
-                        || err.contains("credential alternatives exceeded their work budget") =>
+                        || err.contains("expression probe exceeded its work budget") =>
                 {
                     let js = crate::expr::lower(plan, b.expr, scope)?;
                     crate::expr::Helper::DynCss.require(plan);
                     let prop = crate::projection::styles::css_name(style);
-                    let kind = match crate::projection::styles::disposition(style) {
-                        crate::projection::styles::Disposition::Print(
-                            crate::projection::styles::Printer::Color,
-                        ) => 1u8,
-                        crate::projection::styles::Disposition::Print(
-                            crate::projection::styles::Printer::Length
-                            | crate::projection::styles::Printer::Px,
-                        ) => 2u8,
-                        _ => 0u8,
+                    let kind = if matches!(style, StyleId::Fill | StyleId::Stroke) {
+                        1u8
+                    } else {
+                        match crate::projection::styles::disposition(style) {
+                            crate::projection::styles::Disposition::Print(
+                                crate::projection::styles::Printer::Color,
+                            ) => 1u8,
+                            crate::projection::styles::Disposition::Print(
+                                crate::projection::styles::Printer::Length
+                                | crate::projection::styles::Printer::Px,
+                            ) => 2u8,
+                            _ => 0u8,
+                        }
                     };
                     format!("$css({},{js},{kind})", quote(prop))
                 }
