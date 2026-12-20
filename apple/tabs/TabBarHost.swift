@@ -62,6 +62,8 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
   private var hidden = false
   private var updating = false
   private var pendingSelectionToken: UInt64 = 0
+  private var remoteImages: [String: UIImage] = [:]
+  private var remoteTasks: [String: URLSessionDataTask] = [:]
 
   private static func assocKey() -> UnsafeRawPointer {
     UnsafeRawPointer(Unmanaged.passUnretained(TabBarHostAssocKey.token).toOpaque())
@@ -681,7 +683,50 @@ final class TabBarHost: NSObject, UITabBarControllerDelegate, UINavigationContro
     let traits = tbc.traitCollection
     let points: CGFloat =
       traits.userInterfaceIdiom == .pad && traits.horizontalSizeClass == .regular ? 17 : 23
+    func circularTabImage(_ image: UIImage, diameter: CGFloat) -> UIImage {
+      let size = CGSize(width: diameter, height: diameter)
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = max(1, traits.displayScale)
+      format.opaque = false
+      let drawn = UIGraphicsImageRenderer(size: size, format: format).image { ctx in
+        let rect = CGRect(origin: .zero, size: size)
+        UIBezierPath(ovalIn: rect).addClip()
+        let scale = max(diameter / max(1, image.size.width), diameter / max(1, image.size.height))
+        let w = image.size.width * scale
+        let h = image.size.height * scale
+        image.draw(in: CGRect(x: (diameter - w) * 0.5, y: (diameter - h) * 0.5, width: w, height: h))
+      }
+      return drawn.withRenderingMode(.alwaysOriginal)
+    }
     func tabImage(_ source: String) -> UIImage? {
+      if source.hasPrefix("https://") || source.hasPrefix("http://") {
+        if let cached = remoteImages[source] {
+          return cached
+        }
+        if remoteTasks[source] == nil, let url = URL(string: source) {
+          let diameter = points + 5
+          let task = URLSession.shared.dataTask(with: url) { [weak self] data, _, _ in
+            guard let data, let raw = UIImage(data: data), raw.size.width > 0, raw.size.height > 0
+            else { return }
+            DispatchQueue.main.async {
+              guard let self, let tbc = self.tabController else { return }
+              self.remoteTasks.removeValue(forKey: source)
+              let rendered = circularTabImage(raw, diameter: diameter)
+              self.remoteImages[source] = rendered
+              for (idx, spec) in self.currentItems.enumerated() where spec.symbol == source {
+                if #available(iOS 18.0, *), idx < tbc.tabs.count {
+                  tbc.tabs[idx].image = rendered
+                } else if idx < self.slotControllers.count {
+                  self.slotControllers[idx].tabBarItem?.image = rendered
+                }
+              }
+            }
+          }
+          remoteTasks[source] = task
+          task.resume()
+        }
+        return session.symbolImage("person.crop.circle", points: points)
+      }
       guard source.hasPrefix("assets/") else {
         return session.symbolImage(source, points: points)
       }
