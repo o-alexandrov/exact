@@ -291,6 +291,9 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::Refreshing => Attribute("data-exact-refreshing", Printer::Boolean, Target::Any),
         P::ShowsScrollIndicator | P::Selectable | P::Focusable | P::ScrollLocked | P::NativeViewModuleName |
         P::NativeViewProps | P::ScrollTop | P::ScrollFollowEnd | P::SwipeIndicator |
+        P::Atoms | P::AtomStyles | P::AtomFaces => {
+            Inert("native host-shell property has no HTML attribute equivalent on the web")
+        }
         P::ScrollLeft | P::EmojiPicker | P::NavigationSource | P::ListItemKey |
         P::EstimatedItemWidth | P::InitialItemCount |
         P::NavigationSplit | P::ScrollRestoration | P::ScrollStart | P::Action | P::ScrollDocument |
@@ -308,8 +311,8 @@ pub(crate) const fn disposition(id: PropId) -> Disposition {
         P::SeekforwardOffset | P::ColorSpace | P::ColorType | P::StatusBarStyle | P::StatusBarAnimation |
         P::ListRows | P::Wakelock | P::MidiInputs | P::NavigationInitialDetent |
         P::Start | P::End | P::TextReservation |
-        P::Decorations | P::DecorationStyles | P::Partition | P::AppleAllowsBackForwardNavigationGestures | P::AppleAllowsMagnification | P::AppleInactiveSchedulingPolicy | P::Atoms |
-        P::AtomStyles | P::AtomFaces | P::Orientationlock |
+        P::Decorations | P::DecorationStyles | P::Partition | P::AppleAllowsBackForwardNavigationGestures | P::AppleAllowsMagnification | P::AppleInactiveSchedulingPolicy |
+        P::Orientationlock |
         P::ParagraphDirs | P::NavigationHistory | P::ReturnPresses | P::SystemBarsHidden |
         P::SvgRelativeFontWeight | P::GlassInteractive | P::Tip | P::TipMessage |
         P::TipImage | P::TipDone => Behaviour("this property needs host behaviour beyond an HTML attribute"),
