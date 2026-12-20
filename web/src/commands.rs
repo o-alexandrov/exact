@@ -190,6 +190,7 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
             }
             let name = plan.str(exact_plan::StrId(instruction.args[0] as u32));
             match name {
+                "setLocale" => {}
                 "setMode" => seen.window = true,
                 "setScheme" => seen.scheme = true,
                 "openWindow" => seen.open_window = true,
@@ -245,6 +246,7 @@ pub(crate) fn selected<'a>(plan: &'a Plan) -> &'a Selection {
                     | "close"
                     | "blur"
                     | "scrollIntoView"
+                    | "setLocale"
             )
         });
         seen
@@ -511,6 +513,7 @@ pub(crate) fn lower(
             return Ok(format!("browserCommands.push([setRootFontSize,{value}]);"));
         }
         ("haptic", [kind]) => return Ok(format!("browserCommands.push([hapticCue,{kind}]);")),
+        ("setLocale", [_]) => return Ok(";".into()),
         ("blur", []) => return Ok("browserCommands.push([blurActive]);".into()),
         ("blur", [id]) => return Ok(format!("browserCommands.push([blurActive,{id}]);")),
         ("focus" | "selectText", _) => {
