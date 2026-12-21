@@ -47,7 +47,7 @@ struct ActivationOutput {
     cold_control: Option<bool>,
     boot: crate::tx_lazy::Boot,
     row_helpers: String,
-    css_uses_delta: Vec<(usize, usize)>,
+    css_uses_delta: Vec<(String, usize)>,
     // Census deltas
     route_selectors: BTreeMap<(String, String), usize>,
     mode_css: BTreeMap<(String, usize), String>,
@@ -100,20 +100,35 @@ fn script_flags(facts: &Facts) -> ScriptFlags<&Cell<bool>> {
 #[derive(Default)]
 pub(crate) struct ActivationCache {
     entries: HashMap<ActivationInput, ActivationOutput>,
+    in_flight: std::collections::HashSet<ActivationInput>,
     #[cfg(test)]
     pub(crate) hits: usize,
     #[cfg(test)]
     pub(crate) misses: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct SharedActivationCache {
+    state: std::sync::Mutex<ActivationCache>,
+    ready: std::sync::Condvar,
+}
+
+impl SharedActivationCache {
+    #[cfg(test)]
+    pub(crate) fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, ActivationCache>> {
+        self.state.lock()
+    }
+}
+
 impl ActivationCache {
     /// Whether `resource::script` can be safely memoized for this build mode.
     /// Development builds collect inspector and edit records while emitting the view.
     pub(crate) fn eligible(plan: &Plan, census: &Census) -> bool {
-        !census.development
+        let dev_ready = !census.development || census.inspector.is_some();
+        dev_ready
             && census.paint.is_none()
             && census.edit_scripts.is_none()
-            && census.sites.is_empty()
+            && (census.sites.is_empty() || census.inspector.is_some())
             && census.embed.is_none()
             && census.fragment.is_none()
             && plan.facts.cold_region.is_none()
@@ -160,30 +175,44 @@ impl ActivationCache {
     }
 
     pub(crate) fn run(plan: &Plan, page: &mut Page, census: &mut Census) -> Result<(), String> {
-        let Some(cache_rc) = Self::eligible(plan, census)
+        let can_cache = census.paint.is_none()
+            && census.edit_scripts.is_none()
+            && census.embed.is_none()
+            && census.fragment.is_none()
+            && plan.facts.cold_region.is_none();
+        let Some(cache_rc) = (can_cache && (Self::eligible(plan, census) || census.development))
             .then(|| census.activation_cache.clone())
             .flatten()
         else {
             return crate::resource::script(plan, page, census);
         };
         let key = Self::key(plan, page, census);
-        {
-            let cache = cache_rc.borrow();
-            if let Some(output) = cache.entries.get(&key) {
-                apply_output(plan, page, census, output);
-                drop(cache);
-                #[cfg(test)]
-                {
-                    cache_rc.borrow_mut().hits += 1;
+        let eligible = Self::eligible(plan, census);
+        let mut claimed = false;
+        if eligible {
+            let mut cache = cache_rc.state.lock().unwrap();
+            loop {
+                if let Some(output) = cache.entries.get(&key) {
+                    apply_output(plan, page, census, output);
+                    #[cfg(test)]
+                    {
+                        cache.hits += 1;
+                    }
+                    return Ok(());
                 }
-                return Ok(());
+                if !cache.in_flight.contains(&key) {
+                    cache.in_flight.insert(key.clone());
+                    claimed = true;
+                    break;
+                }
+                cache = cache_rc.ready.wait(cache).unwrap();
             }
         }
         let prev_mode_css = census.mode_css.clone();
         let prev_emitted_handlers = census.emitted_handlers;
         let prev_css_uses = census.css_sheet.snapshot_uses();
-        crate::resource::script(plan, page, census)?;
-        if census.refusals.is_empty() {
+        let res = crate::resource::script(plan, page, census);
+        if res.is_ok() && census.refusals.is_empty() {
             let output = capture_output(
                 plan,
                 page,
@@ -192,14 +221,22 @@ impl ActivationCache {
                 prev_emitted_handlers,
                 &prev_css_uses,
             );
-            let mut cache = cache_rc.borrow_mut();
+            let mut cache = cache_rc.state.lock().unwrap();
             #[cfg(test)]
             {
                 cache.misses += 1;
             }
-            cache.entries.insert(key, output);
+            cache.entries.insert(key.clone(), output);
+            if claimed {
+                cache.in_flight.remove(&key);
+                cache_rc.ready.notify_all();
+            }
+        } else if claimed {
+            let mut cache = cache_rc.state.lock().unwrap();
+            cache.in_flight.remove(&key);
+            cache_rc.ready.notify_all();
         }
-        Ok(())
+        res
     }
 }
 
@@ -419,7 +456,7 @@ mod tests {
 
         assert_eq!(c_on.publication_work.row_label_scans.get(), 1);
         assert_eq!(c_off.publication_work.row_label_scans.get(), 1);
-        let cache = c_on.activation_cache.as_ref().unwrap().borrow();
+        let cache = c_on.activation_cache.as_ref().unwrap().lock().unwrap();
         assert!(
             cache.hits >= 5,
             "6 concrete /docs/:slug pages with folded tx_constant_derives must hit ActivationCache (hits={}, misses={})",
