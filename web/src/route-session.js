@@ -75,7 +75,7 @@ function routeMove(op,live,raw,d,arrival){
   }
   /*replace{*/else if(op==='replace'){
     const last=stack.length-1,old=stack[last];
-    if(last===0&&old[1]!==d.row.name)throw Error('replace cannot change the root route');
+    if(last===0&&old[1]!==d.row.name){let root=d.row;while(!root.notfound&&root.parent!=null)root=routeRows[root.parent];if(root.notfound||root.name!==old[3])throw Error('replace cannot change the root route');}
     const next=mint(d.row,d.url/*visit-params{*/,d.params/*}else{*//*}visit-params*//*tabs{*/,old[3]/*}else{*//*}tabs*/,d.fragment||'',old[0]);
     if(old[1]!==next[1]/*path-params{*/||next[4].some((v,i)=>v!==old[4][i])/*}else{*//*}path-params*//*id-queries{*/||d.row.idQ?.some(([k,def])=>(routeQ(old[2],k)??def)!==(routeQ(d.url,k)??def))/*}else{*//*}id-queries*/)next[0]=out.next++;
     out.stack=stack.slice();out.stack[last]=next;
