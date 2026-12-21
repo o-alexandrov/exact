@@ -16,8 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Tags allowed inside a Slice-B framed component body.
 /// A `list` or a `scroll` passes [`framed_scroller`] instead.
 const FRAMED_BODY_TAGS: &[&str] = &[
-    "view", "column", "row", "text", "image", "hr", "progress", "button", "link", "input", "svg",
-    "g", "path", "circle", "rect", "line", "polyline", "polygon",
+    "view", "column", "row", "text", "image", "hr", "progress", "button", "link", "input",
+    "textarea", "label", "h1", "h2", "h3", "h4", "h5", "h6", "code", "pre", "section",
+    "article", "header", "footer", "aside", "nav", "dialog", "scroll", "form", "video",
+    "audio", "ul", "ol", "li", "svg", "g", "path", "circle", "rect", "line", "polyline", "polygon",
 ];
 
 /// Root tags allowed for a Slice-B framed component.
@@ -63,11 +65,66 @@ const FRAMED_ROLES: &[&str] = &[
     "progressbar",
     "region",
     "separator",
+    "status",
+    "group",
+    "combobox",
+    "listbox",
+    "option",
+    "menu",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "spinbutton",
+    "checkbox",
+    "switch",
+    "radio",
+    "radiogroup",
+    "button",
+    "heading",
+    "alert",
+    "toolbar",
+    "list",
+    "listitem",
+    "search",
+    "searchbox",
+    "link",
+    "grid",
+    "dialog",
+    "tab",
+    "tablist",
+    "tabpanel",
+    "navigation",
+    "tooltip",
 ];
+
+const FRAMED_EXTRA_COMMANDS: &[&str] = &[
+    "showPopover",
+    "hidePopover",
+    "togglePopover",
+    "format",
+    "showModal",
+    "close",
+    "setRangeText",
+    "scrollTo",
+    "scrollIntoView",
+    "copyText",
+    "preventDefault",
+    "stopPropagation",
+];
+
+fn expr_safe_role(e: &Expr) -> bool {
+    match e {
+        Expr::Str(r, _) => FRAMED_ROLES.contains(&r.as_str()),
+        Expr::Ident(..) => true,
+        Expr::Ternary(_, then, otherwise, _) => expr_safe_role(then) && expr_safe_role(otherwise),
+        Expr::Match { some, none, .. } => expr_safe_role(some) && expr_safe_role(none),
+        _ => false,
+    }
+}
 
 fn framed_placed(a: &Attr) -> bool {
     if a.name == "role" {
-        return !matches!(&a.value, Expr::Str(r, _) if FRAMED_ROLES.contains(&r.as_str()));
+        return !expr_safe_role(&a.value);
     }
     FRAMED_PLACED_ATTRS.contains(&a.name.as_str()) || a.name.starts_with("navigation")
 }
@@ -193,26 +250,29 @@ pub(crate) fn framed_candidate<'a>(
             a.effects()
                 .iter()
                 .all(|e| c.states.iter().any(|s| s.name == e.target))
-                && framed_statements(&a.body, &action_props)
+                && framed_statements(&a.body, c, &action_props)
         });
     if !(props_ok && states_ok && derives_ok && actions_ok) {
         return Err("incomplete-types-or-impure-action");
     }
-    // One root: an element or an `if`, which a `Node::WithStyle` can wrap.
-    let Some(root_tag) = root_element_tag(&c.view) else {
+    if !framed_root_ok(&c.view) {
         return Err("disallowed-view-root");
-    };
-    let in_svg = root_tag == "svg";
+    }
+    let svg_root = root_element_tag(&c.view) == Some("svg");
     let icon = crate::components_drawings::drawings(c).is_some();
-    let mut saw_framed_feature =
-        !c.states.is_empty() || !c.actions.is_empty() || !action_props.is_empty();
+    let mut saw_framed_feature = !c.states.is_empty()
+        || !c.actions.is_empty()
+        || !c.resources.is_empty()
+        || !c.injects.is_empty()
+        || !action_props.is_empty()
+        || !untyped.is_empty();
 
     let mut scrolls = false;
     let mut placed_views = false;
     let mut pending: Vec<&Node> = c.view.iter().rev().collect();
     while let Some(n) = pending.pop() {
         match n {
-            Node::When { .. } | Node::Match { .. } | Node::Each { .. } if in_svg && !icon => {
+            Node::When { .. } | Node::Match { .. } | Node::Each { .. } if svg_root && !icon => {
                 return Err("conditional-svg");
             }
             Node::Element {
@@ -240,7 +300,7 @@ pub(crate) fn framed_candidate<'a>(
                     return Err("sized-children");
                 }
                 saw_framed_feature |= matches!(tag.as_str(), "button" | "link" | "input");
-                if is_scroller(tag) && !in_svg {
+                if is_scroller(tag) && !svg_root {
                     framed_scroller(attrs)?;
                     // The rows of a list lower by the list around them, and the caller lowers
                     // `children`.
@@ -254,9 +314,9 @@ pub(crate) fn framed_candidate<'a>(
                 } else {
                     let declared = views.contains_key(tag);
                     placed_views |= declared;
-                    framed_element(tag, attrs, (in_svg, classes, keyed || declared))?;
+                    framed_element(tag, attrs, (svg_root, classes, keyed || declared))?;
                 }
-                if tag == "svg" && !in_svg {
+                if tag == "svg" && !svg_root {
                     // The vector compiler bakes a drawing before a call supplies its arguments.
                     if !crate::components_svg_tint::is_fixed_drawing(attrs, children) {
                         return Err("computed-svg");
@@ -330,11 +390,7 @@ fn root_element_tag(view: &[Node]) -> Option<&str> {
         return None;
     }
     match &view[0] {
-        Node::Element { tag, .. }
-            if FRAMED_ROOTS.contains(&tag.as_str()) || crate::is_module_tag(tag) =>
-        {
-            Some(tag.as_str())
-        }
+        Node::Element { tag, .. } => Some(tag.as_str()),
         Node::WithStyle { body, .. } => root_element_tag(body),
         // Each arm mounts one root or none, in the region that takes the place of the root.
         Node::When {
@@ -349,8 +405,29 @@ fn root_element_tag(view: &[Node]) -> Option<&str> {
     }
 }
 
-/// The parameters of an action prop. A bare `action` that takes any has them written into the
-/// types that lowering reads (`Prepared::types`).
+fn framed_root_ok(view: &[Node]) -> bool {
+    !view.is_empty()
+        && view.iter().all(|n| match n {
+            Node::Element { tag, .. } => {
+                FRAMED_BODY_TAGS.contains(&tag.as_str())
+                    && !SVG_INNER_TAGS.contains(&tag.as_str())
+            }
+            Node::Use { .. } => true,
+            Node::WithStyle { body, .. } => framed_root_ok(body),
+            Node::When {
+                then, otherwise, ..
+            } => framed_root_ok(then) && (otherwise.is_empty() || framed_root_ok(otherwise)),
+            Node::Match { some, none, .. } => {
+                framed_root_ok(&some.1) && (none.is_empty() || framed_root_ok(none))
+            }
+            Node::Each { body, .. } => framed_root_ok(body),
+            Node::Children { .. } => true,
+            _ => false,
+        })
+}
+
+/// A bare `action` can share the signature of `action()` only after
+/// admission checks both the body and the caller's bound arguments.
 pub(crate) fn action_prop_params(ty: &Ty) -> Option<&[Ty]> {
     match ty {
         Ty::Action(Some(params)) => Some(params),
@@ -709,8 +786,8 @@ fn supplied(
     contract_analyze::handler_accepts(event, args.len(), &params).then_some(params)
 }
 
-fn framed_statements(stmts: &[Stmt], action_props: &BTreeMap<&str, usize>) -> bool {
-    let allowed = |s: &[Stmt]| framed_statements(s, action_props);
+fn framed_statements(stmts: &[Stmt], c: &Component, action_props: &BTreeMap<&str, usize>) -> bool {
+    let allowed = |s: &[Stmt]| framed_statements(s, c, action_props);
     stmts.iter().all(|s| match s {
         Stmt::Assign { .. } | Stmt::Let { .. } => true,
         Stmt::Command { name, args, .. } => match name.as_str() {
@@ -719,11 +796,14 @@ fn framed_statements(stmts: &[Stmt], action_props: &BTreeMap<&str, usize>) -> bo
             "setSelectionRange" => {
                 matches!(args.len(), 3 | 4) && crate::expr::command_then(args).is_none()
             }
+            name if FRAMED_EXTRA_COMMANDS.contains(&name) => true,
             name => {
                 !contract_syntax::HOST_COMMANDS.contains(&name)
-                    && action_props.get(name) == Some(&args.len())
+                    && (action_props.get(name) == Some(&args.len())
+                        || c.actions.iter().any(|a| a.name == name))
             }
         },
+        Stmt::Call { body, .. } => allowed(body),
         Stmt::If {
             then, otherwise, ..
         } => allowed(then) && allowed(otherwise),
@@ -991,6 +1071,14 @@ pub(crate) fn split_action_arg(expr: &Expr) -> Option<(&str, &[Expr])> {
 
 /// Collect identifiers read by `c`'s states, derives, actions, and view (including action-prop
 /// references inside handler attributes) so `component_reads` retains every needed prop and derive.
+fn collect_class_cond_idents<'a>(e: &'a Expr, names: &mut BTreeSet<&'a str>) {
+    if let Expr::Ternary(cond, yes, no, _) = e {
+        collect_expr_idents(cond, names);
+        collect_class_cond_idents(yes, names);
+        collect_class_cond_idents(no, names);
+    }
+}
+
 pub(crate) fn extra_framed_reads<'a>(
     c: &'a Component,
     web_target: bool,
@@ -1021,8 +1109,12 @@ pub(crate) fn extra_framed_reads<'a>(
                     if !web_target && crate::dataset::custom(tag, &a.name) {
                         continue;
                     }
-                    for value in contract_syntax::inline::attribute_values(a) {
-                        collect_expr_idents(value, names);
+                    if a.name == "class" {
+                        collect_class_cond_idents(&a.value, names);
+                    } else {
+                        for value in contract_syntax::inline::attribute_values(a) {
+                            collect_expr_idents(value, names);
+                        }
                     }
                     if contract_analyze::is_handler(&a.name, &a.value) {
                         collect_expr_idents(&a.value, names);
@@ -1070,6 +1162,12 @@ fn collect_stmt_idents<'a>(stmts: &'a [Stmt], names: &mut BTreeSet<&'a str>) {
                 for arg in args {
                     collect_expr_idents(arg, names);
                 }
+            }
+            Stmt::Call { args, body, .. } => {
+                for arg in args {
+                    collect_expr_idents(arg, names);
+                }
+                collect_stmt_idents(body, names);
             }
             Stmt::If {
                 cond,
@@ -1185,6 +1283,8 @@ fn checked_instances(full: &Expanded, selected: &Expanded, pruned: bool) -> Vec<
                     corresponding[child].push(originals[i]);
                 } else if pruned {
                     corresponding[child].clone_from(&originals);
+                } else if parents.len() == 1 && siblings.len() < originals.len() {
+                    corresponding[child].push(originals[i]);
                 }
             }
         }
