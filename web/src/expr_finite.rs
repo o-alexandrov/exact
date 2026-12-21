@@ -388,6 +388,7 @@ pub(super) fn finite_lower(
         cx: &mut VisitCx<'_, '_>,
         map: &mut impl FnMut(&Value) -> Checked<String>,
     ) -> Checked<String> {
+        cx.scope.spend(64)?;
         if let Some((condition, yes, no)) = value.choice.as_deref() {
             let cond_key = condition.key().to_owned();
             if let Some(taken) = condition.taken {
@@ -408,7 +409,9 @@ pub(super) fn finite_lower(
             if dimension {
                 path.remove(&cond_key);
             }
-            Ok(condition.select(&yes, &no))
+            let out = condition.select(&yes, &no);
+            cx.scope.spend(out.len())?;
+            Ok(out)
         } else if let Some(value) = &value.value {
             map(value)
         } else if let Some((id, owner)) = value.lazy_derive {
