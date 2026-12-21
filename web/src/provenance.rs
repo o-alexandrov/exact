@@ -155,6 +155,9 @@ impl<'a> NodeRanges<'a> {
 
     pub(crate) fn range(&mut self, node: usize, app: &Path) -> Result<Range, String> {
         use std::collections::btree_map::Entry;
+        if self.map.is_empty() {
+            return Ok(Range::in_text("exact:ssr-empty.contract", "", 0, 0));
+        }
         let (file, at) = node_span(self.map, node)?;
         let lines = match self.files.entry(file) {
             Entry::Occupied(e) => e.into_mut(),
