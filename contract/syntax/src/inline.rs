@@ -744,16 +744,17 @@ impl Ctx<'_> {
         if children.is_empty() {
             return false;
         }
-        let mut pending = vec![(children, self.popover_child)];
+        let mut pending: Vec<(&[Node], bool, Option<&Fill>)> =
+            vec![(children, self.popover_child, self.fill.as_deref())];
         let mut seen = BTreeSet::new();
-        while let Some((nodes, popover)) = pending.pop() {
+        while let Some((nodes, popover, fill)) = pending.pop() {
             for node in nodes {
                 let child_popover = match node {
                     Node::Element { attrs, .. } => is_popover(attrs),
                     _ => popover,
                 };
                 for list in node.child_lists().filter(|list| !list.is_empty()) {
-                    pending.push((list, child_popover));
+                    pending.push((list, child_popover, fill));
                 }
                 match node {
                     Node::Use { name, span, .. } if !self.retained(name, *span, popover) => {
@@ -765,11 +766,25 @@ impl Ctx<'_> {
                             if !c.states.is_empty() {
                                 return true;
                             }
-                            pending.push((&c.view, popover));
+                            pending.push((&c.view, popover, None));
                         }
                     }
-                    Node::Children { .. } | Node::Slot { .. } if self.fill.is_some() => {
-                        return true
+                    Node::Children { .. } => {
+                        if let Some(f) = fill {
+                            if !f.nodes.is_empty() {
+                                pending.push((&f.nodes, popover, f.outer.as_deref()));
+                            }
+                        }
+                    }
+                    Node::Slot { name, .. } => {
+                        if let Some(f) = fill {
+                            let slot_nodes = name
+                                .as_deref()
+                                .map_or(Some(&f.nodes), |n| f.named.get(n));
+                            if let Some(sn) = slot_nodes.filter(|sn| !sn.is_empty()) {
+                                pending.push((sn, popover, f.outer.as_deref()));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -882,7 +897,10 @@ fn inline_when(
     let cond = subst_expr(cond, subst);
     let negated = Expr::Unary(crate::ast::UnOp::Not, Box::new(cond.clone()), span);
     let decided = use_node::decided_arm(written, &cond, then, otherwise);
-    let prune = matches!(ctx.mode, Expansion::Pruned);
+    // Large apps with hundreds of component declarations hit quadratic expansion blowup
+    // if every constant-false variant arm is expanded before pruning; prune decided arms
+    // directly during expansion once the file exceeds 64 component declarations.
+    let prune = matches!(ctx.mode, Expansion::Pruned) || ctx.file.components.len() > 64;
     ctx.decided_arms |= !prune && decided.is_some();
     let (then, otherwise): (&[Node], &[Node]) = match decided.filter(|_| prune) {
         Some(true) => (then, &[]),
