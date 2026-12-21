@@ -141,6 +141,17 @@ fn recipe_for_plan(directory: &str, plan: &CoreArchivePlan, links: Option<&str>)
     }
     if let Some(links) = links {
         force(&mut args, "EXACT_CORE_LINKS", links);
+    } else if std::env::var_os("EXACT_IOS_LIVE_SERVER").is_some()
+        || std::env::var_os("EXACT_IOS_FAST_DEV").is_some()
+    {
+        args.extend(strings(&[
+            "--config",
+            "profile.release.panic=\"abort\"",
+            "--config",
+            "profile.release.lto=\"off\"",
+            "--config",
+            "profile.release.codegen-units=16",
+        ]));
     }
     push_rustflags(&mut args, &rustflags(plan, links.is_some()));
     // Cargo compiles the app's own library apart, and rustc refuses two builds of `std` in one link.
@@ -306,6 +317,26 @@ fn rustflags(plan: &CoreArchivePlan, linked: bool) -> Vec<&'static str> {
             (plan.uikit.brightness, "exact_window_requests"),
             (plan.sounds, "exact_sounds"),
             (plan.uses_no_std(), NO_STD),
+        ]));
+    } else if !linked
+        && (std::env::var_os("EXACT_IOS_LIVE_SERVER").is_some()
+        || std::env::var_os("EXACT_IOS_FAST_DEV").is_some()
+    ) {
+        flags.extend(["--cfg", SELECTS, "--cfg", DYNAMIC]);
+        flags.extend(cfgs([
+            (plan.uikit.delivery_check, "exact_delivery_check"),
+            (!plan.timer_delays, "exact_literal_timers"),
+            (plan.uikit.button_metrics, "exact_button_metrics"),
+            (plan.uikit.key_routes, "exact_key_routes"),
+            (plan.uikit.bar_menus, "exact_bar_menus"),
+            (plan.uikit.arrangement, "exact_arrangement"),
+            (plan.uikit.hatches, "exact_hatches"),
+            (plan.file_picker, "exact_file_input"),
+            (plan.bound_path, "exact_bound_path"),
+            (plan.date_picker, "exact_date_input"),
+            (plan.uikit.orientationlock, "exact_orientationlock"),
+            (plan.playback.audio, "exact_audio"),
+            (plan.wakelock, "exact_wakelock"),
         ]));
     }
     flags.extend(plan_cfgs(plan));

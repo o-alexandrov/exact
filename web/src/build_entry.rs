@@ -147,6 +147,50 @@ fn build_cached(
             cache.app_bundle = census.app_bundle.unwrap_or_default();
         }
     }
+    if options.development && result.exit_code == 0 && std::env::var_os("EXACT_DEV_EMIT_IOS").is_some() {
+        if let Ok(app_dir) = options.app.canonicalize() {
+            let entry = app_dir.join("app.contract");
+            match session.compile_path_ported_for_target(&entry, "ios") {
+                Ok(contract::PortCompiled::Ordinary(ios_plan, ios_map)) => {
+                    let _ = std::fs::write(options.out.join("ios.plan"), ios_plan.encode());
+                    let sources = exact_core_plan::app_sources(&ios_plan);
+                    if !sources.is_empty() && app_dir.join("app.ts").is_file() {
+                        if let Ok(Some(declarations)) = ios_map.publication_declarations(&ios_plan, true, false) {
+                            let expected = exact_core_plan::app_sources(
+                                declarations.widget_sources.as_ref().unwrap_or(&ios_plan),
+                            );
+                            if let Ok(settings) = ios_map.app_settings() {
+                                let env = exact_js_ts_build::PublicEnv::for_app(
+                                    settings,
+                                    ios_map.api_bases().keys().cloned(),
+                                );
+                                let actor = ios_map.admitted_manifest().and_then(|(m, _)| m.data_actor());
+                                match exact_js_ts_build::calls::compile_app(
+                                    &app_dir,
+                                    &declarations.text,
+                                    &expected,
+                                    false,
+                                    &env,
+                                    actor,
+                                ) {
+                                    Ok(ibc) => {
+                                        let _ = std::fs::write(options.out.join("ios.ibc"), ibc);
+                                    }
+                                    Err(err) => {
+                                        eprintln!("exact dev: skipped ios.ibc ({err})");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(errs) => {
+                    eprintln!("exact dev: skipped ios.plan ({} errors)", errs.len());
+                }
+            }
+        }
+    }
     result
 }
 

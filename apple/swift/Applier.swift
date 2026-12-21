@@ -3,6 +3,9 @@ import UIKit
 
 @inline(never)
 func loadBundledPlan() throws -> Data {
+  if let live = LiveDevReloader.shared.overridePlan() {
+    return live
+  }
   guard let url = Bundle.main.url(forResource: "hello", withExtension: "plan") else {
     throw NSError(domain: "embed a compiled plan; rebuild the bundle", code: 1)
   }
