@@ -863,7 +863,7 @@ pub(super) fn lower_ops(
                     let js = scope.item(plan, i.args[0]).ok_or_else(unlowered)?;
                     let scalar = crate::derive::scalar_page_item(plan, scope, i.args[0]);
                     let item = entry(js, scalar || scope.fixed_fields && id == 0);
-                    Some(if scope.finite_items {
+                    Some(if scope.finite_items || scope.string_choices {
                         alternatives::item_alternatives(plan, scope, i.args[0], item)?
                     } else {
                         item
@@ -1030,7 +1030,7 @@ pub(super) fn lower_ops(
                     if record.failure && id == 1 && !crate::resource::sources::has_messages(plan) {
                         return Err("the page has no message for this failure".into());
                     }
-                    let known = (record.value.is_some() || scope.credential_alternatives.is_some())
+                    let known = (record.value.is_some() || scope.credential_alternatives.is_some() || scope.string_choices)
                         .then(|| alternatives::field(&record, id as usize));
                     let printed = record.project(plan, id);
                     Some(match known {
@@ -1128,9 +1128,8 @@ pub(super) fn lower_ops(
                             }
                         }
                     }
-                    let known = scope
-                        .credential_alternatives
-                        .is_some()
+                    let known = (scope.credential_alternatives.is_some()
+                        || scope.string_choices)
                         .then(|| alternatives::call(plan, id, &stack))
                         .flatten();
                     let list = stack.iter().nth_back(1);
