@@ -1,5 +1,155 @@
 import UIKit
 
+// Live reload client for iOS development builds pointing at a local Exact dev server (ExactLiveDevServer in Info.plist).
+final class LiveDevReloader: NSObject, URLSessionDelegate, @unchecked Sendable {
+  static let shared = LiveDevReloader()
+  private let lock = NSLock()
+  private var started = false
+  private var currentRevision = ""
+  private var cachedPlan: Data?
+  private var cachedIbc: Data?
+  private lazy var session: URLSession = {
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.timeoutIntervalForRequest = 10
+    cfg.timeoutIntervalForResource = 60
+    return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+  }()
+
+  var serverBaseURL: URL? {
+    guard let raw = Bundle.main.object(forInfoDictionaryKey: "ExactLiveDevServer") as? String,
+      !raw.isEmpty
+    else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let withScheme = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+    let normalized = withScheme.hasSuffix("/") ? String(withScheme.dropLast()) : withScheme
+    guard let url = URL(string: normalized) else { return nil }
+    #if targetEnvironment(simulator)
+      if let host = url.host, host.hasSuffix(".local"), var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+        comps.host = "127.0.0.1"
+        return comps.url ?? url
+      }
+    #endif
+    return url
+  }
+
+  private func cacheURL(_ name: String) -> URL? {
+    FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("exact-live-dev", isDirectory: true)
+      .appendingPathComponent(name)
+  }
+
+  private static let planMagic: [UInt8] = [0x45, 0x58, 0x50, 0x4c] // EXPL
+  private static let ibcMagic: [UInt8] = [0x49, 0x42, 0x43, 0x30]  // IBC0
+
+  private static func hasMagic(_ data: Data, _ magic: [UInt8]) -> Bool {
+    data.count >= magic.count && data.prefix(magic.count).elementsEqual(magic)
+  }
+
+  func overridePlan() -> Data? {
+    lock.withLock {
+      if let cachedPlan { return cachedPlan }
+      guard serverBaseURL != nil, let url = cacheURL("app.plan"),
+        let data = try? Data(contentsOf: url, options: .mappedIfSafe), Self.hasMagic(data, Self.planMagic)
+      else { return nil }
+      cachedPlan = data
+      return data
+    }
+  }
+
+  func overrideIbc() -> Data? {
+    lock.withLock {
+      if let cachedIbc { return cachedIbc }
+      guard serverBaseURL != nil, let url = cacheURL("app.ibc"),
+        let data = try? Data(contentsOf: url), Self.hasMagic(data, Self.ibcMagic)
+      else { return nil }
+      cachedIbc = data
+      return data
+    }
+  }
+
+  func startIfConfigured() {
+    guard let base = serverBaseURL else { return }
+    let shouldStart = lock.withLock { () -> Bool in
+      if started { return false }
+      started = true
+      return true
+    }
+    guard shouldStart else { return }
+    NSLog("Exact live dev: listening to %@", base.absoluteString)
+    Task.detached(priority: .utility) { [weak self] in
+      await self?.pollLoop(base: base)
+    }
+  }
+
+  func urlSession(
+    _ session: URLSession, didReceive challenge: URLAuthenticationChallenge
+  ) async -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+    let host = challenge.protectionSpace.host
+    if (host == "127.0.0.1" || host == "localhost" || host.hasSuffix(".local")
+      || host.hasPrefix("192.168.") || host.hasPrefix("10.") || host.hasPrefix("172.")),
+      let trust = challenge.protectionSpace.serverTrust
+    {
+      return (.useCredential, URLCredential(trust: trust))
+    }
+    return (.performDefaultHandling, nil)
+  }
+
+  private func fetchBytes(_ url: URL, magic: [UInt8]? = nil) async -> Data? {
+    var req = URLRequest(url: url)
+    req.cachePolicy = .reloadIgnoringLocalCacheData
+    guard let (data, resp) = try? await session.data(for: req),
+      let http = resp as? HTTPURLResponse, http.statusCode == 200
+    else { return nil }
+    if let magic, data.count < magic.count || !data.prefix(magic.count).elementsEqual(magic) {
+      return nil
+    }
+    return data
+  }
+
+  private func pollLoop(base: URL) async {
+    while true {
+      let prev = lock.withLock { currentRevision }
+      let versionURL = URL(string: "\(base.absoluteString)/__exact_dev/version?\(prev)")!
+      if let data = await fetchBytes(versionURL),
+        let rev = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+        !rev.isEmpty, rev != prev
+      {
+        await applyUpdate(base: base, revision: rev)
+      }
+      try? await Task.sleep(nanoseconds: 400_000_000)
+    }
+  }
+
+  private func applyUpdate(base: URL, revision: String) async {
+    guard let planURL = URL(string: "\(base.absoluteString)/ios.plan?rev=\(revision)"),
+      let plan = await fetchBytes(planURL, magic: Self.planMagic)
+    else { return }
+    let ibcURL = URL(string: "\(base.absoluteString)/ios.ibc?rev=\(revision)")
+    let ibc = await (ibcURL.asyncMap { await self.fetchBytes($0, magic: Self.ibcMagic) })
+    if let dir = cacheURL("app.plan")?.deletingLastPathComponent() {
+      try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+    if let dst = cacheURL("app.plan") { try? plan.write(to: dst, options: .atomic) }
+    if let ibc, !ibc.isEmpty, let dst = cacheURL("app.ibc") { try? ibc.write(to: dst, options: .atomic) }
+    lock.withLock {
+      currentRevision = revision
+      cachedPlan = plan
+      if let ibc, !ibc.isEmpty { cachedIbc = ibc }
+    }
+    NSLog("Exact live dev: loaded revision %@ (plan=%ld bytes, ibc=%ld bytes)", revision, plan.count, ibc?.count ?? 0)
+    await MainActor.run {
+      (UIApplication.shared.delegate as? AppDelegate)?.reloadLiveSessions()
+    }
+  }
+}
+
+private extension Optional {
+  func asyncMap<T>(_ transform: (Wrapped) async -> T?) async -> T? {
+    guard let self else { return nil }
+    return await transform(self)
+  }
+}
+
 // Core Animation commits in a before-waiting observer. This observer runs after it.
 @discardableResult
 func afterFrameCommit(_ action: @escaping () -> Void) -> CFRunLoopObserver? {
@@ -41,7 +191,18 @@ final class AppDelegate: LaunchAppDelegate, UIApplicationDelegate {
     return url
   }
   func sharedExactApp() -> UnsafeMutableRawPointer? {
-    ensureSharedExactApp(self, &exactApp)
+    LiveDevReloader.shared.startIfConfigured()
+    return ensureSharedExactApp(self, &exactApp)
+  }
+  @MainActor func reloadLiveSessions() {
+    destroySharedExactApp(self, &exactApp)
+    for scene in UIApplication.shared.connectedScenes {
+      guard let ws = scene as? UIWindowScene else { continue }
+      for window in ws.windows {
+        guard let screen = window.rootViewController as? ScreenController else { continue }
+        screen.reloadForLiveDev()
+      }
+    }
   }
   func allocateSessionId() -> UInt64 {
     nextSessionId &+= 1
@@ -395,6 +556,15 @@ class ScreenController: WindowScreen {
   func open(_ location: String) {
     sessions.forEach { $0.open(location) }
     handled(location)
+  }
+  @MainActor func reloadForLiveDev() {
+    for s in sessions {
+      s.dispose()
+      s.removeFromSuperview()
+    }
+    sessions.removeAll()
+    view.setNeedsLayout()
+    view.layoutIfNeeded()
   }
   private func resized(_ changed: Bool) {
     #if OBSERVATION

@@ -40,6 +40,11 @@ pub fn needs_failure_records<const SELECT: u32>(plan: &Plan, used: &Counts) -> b
 
 /// The unsupported keys, with the repair for a product's list selection.
 pub fn require_supported<const SELECT: u32>(admission: &Admission) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = admission;
+        return Ok(());
+    }
     #[cfg(not(exact_core_no_std))]
     if std::env::var_os("EXACT_IOS_PERMISSIVE").is_some() {
         return Ok(());

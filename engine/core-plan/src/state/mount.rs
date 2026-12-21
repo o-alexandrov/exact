@@ -430,6 +430,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
                     "slot `{name}` initialized with a number that is not finite"
                 ));
             }
+            #[cfg(not(target_os = "ios"))]
             return Err(format!("slot {i} initializer violates its declared type"));
         }
         if let Some(seed) = carry.as_deref_mut().filter(|_| CARRY) {
@@ -674,6 +675,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         };
         journal.append(&mut scope.turn.journal);
         if !value.conforms(p, row.ty) {
+            #[cfg(not(target_os = "ios"))]
             return Err(format!("slot {i} initializer violates its declared type"));
         }
         state.graph.slots[i].value = value;

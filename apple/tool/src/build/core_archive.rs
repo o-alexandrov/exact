@@ -229,6 +229,34 @@ fn recipe_for_plan(directory: &str, plan: &CoreArchivePlan, links: Option<&str>)
     }
     if let Some(links) = links {
         force(&mut args, "EXACT_CORE_LINKS", links);
+    } else if std::env::var_os("EXACT_IOS_LIVE_SERVER").is_some()
+        || std::env::var_os("EXACT_IOS_FAST_DEV").is_some()
+    {
+        flags.extend(["--cfg", SELECTS, "--cfg", DYNAMIC]);
+        flags.extend(cfgs([
+            (plan.delivery_check, "exact_delivery_check"),
+            (!plan.timer_delays, "exact_literal_timers"),
+            (plan.button_metrics, "exact_button_metrics"),
+            (plan.select_control, "exact_select_control"),
+            (plan.key_routes, "exact_key_routes"),
+            (plan.bar_menus, "exact_bar_menus"),
+            (plan.arrangement, "exact_arrangement"),
+            (plan.hatches, "exact_hatches"),
+            (plan.file_picker, "exact_file_input"),
+            (plan.bound_path, "exact_bound_path"),
+            (plan.date_picker, "exact_date_input"),
+            (plan.orientationlock, "exact_orientationlock"),
+            (plan.audio, "exact_audio"),
+            (plan.wakelock, "exact_wakelock"),
+        ]));
+        args.extend(strings(&[
+            "--config",
+            "profile.release.panic=\"abort\"",
+            "--config",
+            "profile.release.lto=\"off\"",
+            "--config",
+            "profile.release.codegen-units=16",
+        ]));
     }
     flags.extend(plan_cfgs(plan));
     flags.extend(host_cfgs(plan, links));
