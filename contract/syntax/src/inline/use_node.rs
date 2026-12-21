@@ -1003,7 +1003,7 @@ fn prepare_use<'a>(
     }
     let lift_tasks = !c.tasks.is_empty() && !visit_task && !row_task && !owned::keyed_mount(ctx);
     let panel_work = ctx.fixed_panel() && (lift_tasks || !data_resources.is_empty());
-    let state_owner = if lift_tasks || panel_work {
+    let state_owner = if lift_tasks || panel_work || !owned.is_empty() {
         Owner::Instance
     } else {
         owner
