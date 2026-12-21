@@ -187,11 +187,17 @@ impl SourceMap {
     /// Construct an empty [`SourceMap`] for runtime SSR projection from a precompiled `Plan`.
     pub fn empty() -> Self {
         crate::compile_path_source_mapped(
-            std::path::Path::new("app.contract"),
+            std::path::Path::new("exact:ssr-empty.contract"),
             "component App:\n  view:\n    view\n",
         )
         .expect("empty source map")
         .1
+    }
+
+    /// True when this map was created via [`SourceMap::empty`] for runtime SSR projection.
+    pub fn is_empty(&self) -> bool {
+        self.node(0)
+            .is_some_and(|(p, _)| p == std::path::Path::new("exact:ssr-empty.contract"))
     }
 
     pub(crate) fn check_host_support(&self, target: &str) -> Result<(), Vec<CompileError>> {

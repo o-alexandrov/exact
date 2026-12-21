@@ -970,7 +970,15 @@ pub(crate) fn expression_scoped(
     retained: impl FnOnce() -> Result<String, String>,
 ) -> Result<String, String> {
     if matches!(id, PropId::ScrollTop | PropId::ScrollLeft) {
-        return Ok(format!("'{}':{}", id.name(), retained()?));
+        if value.is_empty() {
+            return Ok("...{}".into());
+        }
+        let expr = retained()?;
+        return Ok(if expr.is_empty() {
+            "...{}".into()
+        } else {
+            format!("'{}':{expr}", id.name())
+        });
     }
     if let Disposition::GroupedRow(name) = disposition(id) {
         return crate::grouped::row(plan, site, value.parse().ok())?
