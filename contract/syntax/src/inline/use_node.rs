@@ -968,6 +968,7 @@ fn prepare_use<'a>(
         child_subst.insert(derive.name.clone(), expr);
     }
     // A keyed mount runs its tasks in the frame that owns this state.
+    // Only lifted timers and lifted requests need slots that the root can reach.
     let row_task = !c.tasks.is_empty()
         && ctx.gates.iter().any(|g| matches!(g, Gate::Row))
         && !ctx
@@ -980,7 +981,7 @@ fn prepare_use<'a>(
     }
     let lift_tasks = !c.tasks.is_empty() && !row_task && !owned::keyed_mount(ctx);
     let panel_work = ctx.fixed_panel() && (lift_tasks || !data_resources.is_empty());
-    let state_owner = if lift_tasks || panel_work {
+    let state_owner = if lift_tasks || panel_work || !owned.is_empty() {
         Owner::Instance
     } else {
         owner
