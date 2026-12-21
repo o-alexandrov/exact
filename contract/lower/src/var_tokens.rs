@@ -329,12 +329,39 @@ pub(crate) fn carry<'a>(
     checked: &Checked<'a>,
     file: &mut FileTokens<'_>,
 ) -> (Option<Checked<'a>>, Vec<(Span, String)>) {
-    let has_candidate = Node::walk(&checked.expanded.root.view).any(|node| match node {
-        Node::Element { attrs, .. } => attrs.iter().any(|a| is_carried_candidate(a, file)),
-        _ => false,
-    });
-    if !has_candidate {
-        return (None, Vec::new());
+    let (tokens_probe, own_probe) = (file.get(), file.own_literals());
+    let mut will_change = false;
+    let mut probe_fallbacks = Vec::new();
+    let mut probe_said: Vec<Span> = Vec::new();
+    for node in Node::walk(&checked.expanded.root.view) {
+        let Node::Element { attrs, .. } = node else {
+            continue;
+        };
+        for a in attrs.iter().filter(|a| is_carried_candidate(a, file)) {
+            let mut written = a.value.clone();
+            let (mut out, mut refused) = (Rewritten::default(), None);
+            value(&mut written, tokens_probe, Mode::Row, &mut out, &mut refused);
+            if refused.is_some() {
+                continue;
+            }
+            if written != a.value {
+                will_change = true;
+                break;
+            }
+            let fresh: Vec<_> = out
+                .fallbacks
+                .into_iter()
+                .filter(|(span, _)| !own_probe.contains(span) && !probe_said.contains(span))
+                .collect();
+            probe_said.extend(fresh.iter().map(|(span, _)| *span));
+            probe_fallbacks.extend(fresh);
+        }
+        if will_change {
+            break;
+        }
+    }
+    if !will_change {
+        return (None, probe_fallbacks);
     }
     let mut next = Checked {
         file: checked.file,
