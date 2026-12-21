@@ -921,6 +921,12 @@ pub(crate) fn binding(
 }
 pub(crate) fn literal(plan: &Plan, site: usize, id: PropId) -> Option<String> {
     let code = binding(plan, site, id)?.expr;
+    let mut ops = exact_plan::bytecode::instructions(plan.code(code));
+    if let (Some(Ok(first)), None) = (ops.next(), ops.next()) {
+        if first.op == exact_plan::Opcode::Str {
+            return Some(plan.str(exact_plan::StrId(first.args[0] as u32)).to_owned());
+        }
+    }
     serde_json::from_str(&lower(plan, code, &Scope::default()).ok()?).ok()
 }
 
@@ -1034,7 +1040,9 @@ pub(crate) fn expression_scoped(
     {
         let typ = binding(plan, site, id).ok_or("a changing input type needs a binding")?;
         crate::expr::finite(plan, typ.expr, scope, &mut |value| match value.as_str() {
-            Some("text" | "password") => Ok(String::new()),
+            Some("text" | "password" | "email" | "url" | "tel" | "search" | "number") => {
+                Ok(String::new())
+            }
             _ => Err("a changing input type needs text or password in every arm".into()),
         })?;
     }
