@@ -205,6 +205,27 @@ fn reach(plan: &Plan, unread: Vec<Code>) -> Reached {
             .iter()
             .flat_map(|df| df.slots.iter().map(|s| s.0)),
     );
+    if !plan.component_defs.is_empty() {
+        codes.extend(
+            plan.derives
+                .iter()
+                .filter(|d| d.owner.is_some())
+                .map(|d| d.body),
+        );
+        for n in plan.nodes.iter() {
+            codes.extend(
+                n.bindings
+                    .iter()
+                    .filter(|&b| !crate::projection::props::inert_binding(&plan.binding(b)))
+                    .map(|b| plan.binding(b).expr),
+            );
+            codes.extend(
+                n.handlers
+                    .iter()
+                    .flat_map(|h| handler_codes(plan, &plan.handler(h))),
+            );
+        }
+    }
     // A tool reads its result and guards even when the view does not.
     for tool in &plan.tools {
         codes.extend(
