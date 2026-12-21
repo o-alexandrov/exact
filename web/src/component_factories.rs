@@ -111,7 +111,7 @@ fn svg_tint_style(
             .iter()
             .nth(index as usize)
             .ok_or("missing tint argument")?;
-        expr::finite(
+        match expr::finite(
             plan,
             plan.arg(arg).expr,
             &Scope::at_use(plan, u),
@@ -122,7 +122,11 @@ fn svg_tint_style(
                 }
                 Ok(String::new())
             },
-        )?;
+        ) {
+            Ok(_) => {}
+            Err(err) if err.contains("value needs finite constant alternatives") => return Ok(None),
+            Err(err) => return Err(err),
+        }
     }
     Ok(match colors.len() {
         0 => None,
