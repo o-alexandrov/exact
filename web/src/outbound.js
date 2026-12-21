@@ -1,6 +1,6 @@
 // Check the browser's parsed destination and never print a refused URL.
 function outbound([method,title,text,raw/*files{*/,paths/*}else{*//*}files*/],refuse=why=>console.warn(method+' did nothing. '+why)/*send{*/,done/*}else{*//*}send*/){
-  if(navigator.userActivation?.isActive===false)return refuse('Call it directly from a press.');
+  if(method!=='openURL'&&navigator.userActivation?.isActive===false)return refuse('Call it directly from a press.');
   try{
     const data={};
     if(title!=null)data.title=title;

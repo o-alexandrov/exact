@@ -971,7 +971,11 @@ pub(crate) fn startup_activation(
     js.push_str("}if(");
     js.push_if(development, "globalThis.exactSessionCold||");
     let call = js.len();
-    js.push_str("!startupBoundary(activate))activate();");
+    if development {
+        js.push_str("!startupBoundary(activate))activate();");
+    } else {
+        js.push_str("!startupBoundary(activate))setTimeout(activate,0);");
+    }
     // The recorder goes on until then.
     js.push_if(!forget.is_empty(), "else r._late=1;");
     if scroll {
