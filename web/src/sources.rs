@@ -937,8 +937,24 @@ pub(crate) fn constant(plan: &Plan, slot: &exact_plan::SlotsRow) -> bool {
         })
     })
 }
+fn needs_delay(plan: &Plan, slot: &exact_plan::SlotsRow) -> bool {
+    let index = plan
+        .slots
+        .iter()
+        .position(|s| s.name == slot.name)
+        .unwrap_or(0) as u64;
+    exact_plan::bytecode::instructions(plan.code(slot.init)).any(|i| {
+        i.is_ok_and(|i| match i.op {
+            exact_plan::Opcode::LoadResource | exact_plan::Opcode::LoadDerive => true,
+            exact_plan::Opcode::LoadSlot => {
+                i.args[0] >= index && plan.router.is_none_or(|r| r.0 as u64 != i.args[0])
+            }
+            _ => false,
+        })
+    })
+}
 pub(crate) fn delayed(plan: &Plan, slot: &exact_plan::SlotsRow) -> bool {
-    (slot.owner.is_some() || slot.late) && !constant(plan, slot)
+    (slot.owner.is_some() || slot.late || needs_delay(plan, slot)) && !constant(plan, slot)
 }
 fn state<'a>(plan: &'a Plan, index: u32) -> Checked<&'a exact_plan::SlotsRow> {
     use exact_plan::Opcode::*;
@@ -960,13 +976,15 @@ fn state<'a>(plan: &'a Plan, index: u32) -> Checked<&'a exact_plan::SlotsRow> {
         let i = instruction.map_err(|e| format!("source state initializer instruction: {e:?}"))?;
         let allowed = match i.op {
             LoadSlot => {
+                let target = &plan.slots[i.args[0] as usize];
                 ((slot.late || slot.owner.is_some())
-                    && plan.slots[i.args[0] as usize].owner.is_none()
-                    && !plan.slots[i.args[0] as usize].late)
+                    && target.owner.is_none()
+                    && !target.late)
                     || i.args[0] < index as u64
                     || plan.router.is_some_and(|r| r.0 as u64 == i.args[0])
+                    || (target.owner.is_none() && constant(plan, target))
             }
-            LoadResource => slot.owner.is_some() || slot.late,
+            LoadResource => true,
             LoadItem | LoadBound | LoadIndex => slot.owner.is_some(),
             StoreSlot | Refresh | Send | Command | NativeProps | PendingMutation
             | FailedMutation | FailureMutation => false,
