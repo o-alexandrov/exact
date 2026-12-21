@@ -1,6 +1,6 @@
 // Check the browser's parsed destination and never print a refused URL.
 function outbound([method,title,text,raw]){
-  if(navigator.userActivation?.isActive===false)return;
+  if(method!=='openURL'&&navigator.userActivation?.isActive===false)return;
   try{
     const data={};
     if(title!=null)data.title=title;

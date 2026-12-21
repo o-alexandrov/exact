@@ -345,7 +345,7 @@ pub(crate) fn value(
     value: String,
     census: &mut crate::census::Census,
 ) -> Result<String, String> {
-    if scope.direct_rows || !is_dynamic(plan, code) || scope.component_def.is_some() {
+    if value.is_empty() || scope.direct_rows || !is_dynamic(plan, code) || scope.component_def.is_some() {
         return Ok(value);
     }
     let value = if census.development {
