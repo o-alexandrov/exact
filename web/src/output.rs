@@ -138,12 +138,11 @@ pub(crate) fn cache_session(
     activations: &BTreeMap<String, std::ops::Range<usize>>,
     lang: &str,
 ) {
-    // Documents of one shell usually share one script: split it once.
-    let mut split = BTreeMap::<String, (String, Option<String>)>::new();
+    // Deduplicate scripts across documents first, then split unique scripts in parallel.
+    let mut unique: BTreeMap<String, String> = BTreeMap::new();
+    let mut doc_keys: Vec<(&str, std::ops::Range<usize>, String)> = Vec::new();
     for (document, range) in activations {
-        let html = files
-            .get_mut(document)
-            .expect("a published document exists");
+        let html = files.get(document).expect("a published document exists");
         let activation = std::str::from_utf8(&html[range.clone()]).expect("generated script");
         let Some(script) = activation
             .strip_prefix("<script>")
@@ -153,28 +152,59 @@ pub(crate) fn cache_session(
             continue;
         };
         let raw = format!("{:x}", Sha256::digest(script.as_bytes()));
-        let mut emitted = BTreeMap::new();
-        let (file, texts) = match split.get(&raw) {
-            Some(known) => known.clone(),
-            None => {
-                let result = crate::session_split::split_session(script, &mut emitted);
-                let body = result.as_ref().map_or(script, |r| r.core.as_str());
-                let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
-                let file = format!("assets/session.{}.js", &digest[..12]);
-                emitted.insert(file.clone(), body.as_bytes().to_vec());
-                let texts = result
-                    .as_ref()
-                    .and_then(|r| pick_locale_url(lang, &r.text_urls))
-                    .map(str::to_owned);
-                split.insert(raw, (file.clone(), texts.clone()));
-                (file, texts)
-            }
+        unique.entry(raw.clone()).or_insert_with(|| script.to_owned());
+        doc_keys.push((document.as_str(), range.clone(), raw));
+    }
+    let unique_vec: Vec<(String, String)> = unique.into_iter().collect();
+    let split_results: Vec<(String, String, Option<String>, BTreeMap<String, Vec<u8>>)> =
+        if unique_vec.len() <= 1 {
+            unique_vec
+                .into_iter()
+                .map(|(raw, script)| split_one_session(raw, &script, lang))
+                .collect()
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = unique_vec
+                    .iter()
+                    .map(|(raw, script)| {
+                        scope.spawn(move || split_one_session(raw.clone(), script, lang))
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
         };
-        let texts = texts.map_or_else(String::new, |url| format!(r#"<script src="{url}"></script>"#));
-        let tag = format!(r#"{texts}<script src="/{file}"></script>"#);
-        html.splice(range.clone(), tag.bytes());
+    let mut split = BTreeMap::<String, (String, Option<String>)>::new();
+    for (raw, file, texts, emitted) in split_results {
+        split.insert(raw, (file, texts));
         files.extend(emitted);
     }
+    for (document, range, raw) in doc_keys {
+        let (file, texts) = &split[&raw];
+        let texts = texts
+            .as_deref()
+            .map_or_else(String::new, |url| format!(r#"<script src="{url}"></script>"#));
+        let tag = format!(r#"{texts}<script src="/{file}"></script>"#);
+        let html = files.get_mut(document).expect("a published document exists");
+        html.splice(range, tag.bytes());
+    }
+}
+
+fn split_one_session(
+    raw: String,
+    script: &str,
+    lang: &str,
+) -> (String, String, Option<String>, BTreeMap<String, Vec<u8>>) {
+    let mut emitted = BTreeMap::new();
+    let result = crate::session_split::split_session(script, &mut emitted);
+    let body = result.as_ref().map_or(script, |r| r.core.as_str());
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+    let file = format!("assets/session.{}.js", &digest[..12]);
+    emitted.insert(file.clone(), body.as_bytes().to_vec());
+    let texts = result
+        .as_ref()
+        .and_then(|r| pick_locale_url(lang, &r.text_urls))
+        .map(str::to_owned);
+    (raw, file, texts, emitted)
 }
 
 fn pick_locale_url<'a>(lang: &str, urls: &'a BTreeMap<String, String>) -> Option<&'a str> {
@@ -472,12 +502,24 @@ pub(crate) fn publish_recorded(
                 .remove(name.as_str())
                 .expect("precomputed revision for in-memory file");
             let brotli = (measure == Measure::ExactBrotli).then(|| compressed[&revision]);
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .and_then(|mut file| file.write_all(bytes))
-                .map_err(write_refusal)?;
+            let cache_dir = parent.join(".asset-cache");
+            let cached = (measure == Measure::RawOnly && bytes.len() >= 4096)
+                .then(|| cache_dir.join(&revision));
+            let linked = cached
+                .as_ref()
+                .is_some_and(|cpath| cpath.is_file() && std::fs::hard_link(cpath, &path).is_ok());
+            if !linked {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .and_then(|mut file| file.write_all(bytes))
+                    .map_err(write_refusal)?;
+                if let Some(ref cpath) = cached {
+                    let _ = std::fs::create_dir_all(&cache_dir);
+                    let _ = std::fs::hard_link(&path, cpath);
+                }
+            }
             (bytes.len() as u64, brotli, revision)
         } else {
             let asset = asset

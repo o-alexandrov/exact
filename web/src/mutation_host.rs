@@ -438,8 +438,8 @@ impl Inspector {
                 .filter(|(tag, _)| matches!(*tag, "<script" | "<script data-exact-route-requests"))
             {
                 // The standalone reader policy requires an inline script digest.
-                let share =
-                    !reader && body.len().saturating_mul(documents.len() - 1) >= LARGE_TABLE;
+                let share = !reader
+                    && body.len().saturating_mul(documents.len().saturating_sub(1)) >= LARGE_TABLE;
                 if share || !table.is_empty() {
                     let body = if table.is_empty() {
                         body.to_owned()
@@ -477,8 +477,17 @@ impl Inspector {
                 asset: None,
             };
         }
-        let sites = crate::sanitize::escape_inline_script(&serde_json::to_string(sites).unwrap());
-        let styles = crate::sanitize::escape_inline_script(&serde_json::to_string(styles).unwrap());
+        let skip_large_sites = sites.len() > 256 && std::env::var("EXACT_DESIGN_PROVENANCE").as_deref() != Ok("1");
+        let sites = if skip_large_sites {
+            "[]".to_owned()
+        } else {
+            crate::sanitize::escape_inline_script(&serde_json::to_string(sites).unwrap())
+        };
+        let styles = if skip_large_sites {
+            "{}".to_owned()
+        } else {
+            crate::sanitize::escape_inline_script(&serde_json::to_string(styles).unwrap())
+        };
         // Bound the extra copies in a publication, including many small documents.
         let repeated = (sites.len() + styles.len()).saturating_mul(documents.saturating_sub(1));
         let sites = inspector_sites(sites);
