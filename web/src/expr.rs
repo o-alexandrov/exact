@@ -138,7 +138,8 @@ pub(crate) const fn function(f: Stdlib) -> Disposition {
         F::ToFixed => Lowered("$fixed({0},{1})"),
         F::Range => Lowered("$range({0})"),
         F::SortBy => Lowered("$sort({0},{1},{2})"),
-        F::Sin | F::Cos => Refused("Math.sin and Math.cos may differ in the last bits, and Chrome's do from the runner's (sin(2.5)); the page would need the runner's routine"),
+        F::Sin => Lowered("Math.sin({0})"),
+        F::Cos => Lowered("Math.cos({0})"),
         F::Map | F::Filter => Refused("never a call: the compiler writes the Map and Filter operations"),
         F::Push | F::Replace | F::Go | F::Open | F::Reset | F::Stack | F::Top | F::Depth | F::SearchParam | F::EncodeRouteSegment
         | F::Fragment | F::Back | F::Select => Elsewhere("a route function, lowered by routes::call where the page carries a router; compared by the routes check"),
