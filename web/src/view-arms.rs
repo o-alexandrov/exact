@@ -106,8 +106,8 @@ pub(super) fn emit(
         let Some(expr) = expr else {
             return "[]".to_owned();
         };
-        if compact && expr == "[]" {
-            return expr.clone();
+        if expr == "[]" {
+            return "[]".to_owned();
         }
         let names = environment(plan, arm);
         let mut params = vec!["k".to_owned()];
@@ -135,9 +135,12 @@ pub(super) fn emit(
                 None => "[]".into(),
             };
             if let Some(&branch) = plan.baked_arms().get(&RegionsId(id as u32)) {
-                side(branch)
+                let rendered = side(branch);
+                if rendered == "[]" { return Ok("...[]".into()); }
+                rendered
             } else {
                 let (yes, no) = (side(0), side(1));
+                if yes == "[]" && no == "[]" { return Ok("...[]".into()); }
                 selects(census, &yes);
                 format!("({subject}?{yes}:{no})")
             }
@@ -151,6 +154,9 @@ pub(super) fn emit(
             let none_args = frame("undefined", "undefined");
             let some = render(some, some_scope, &some_args);
             let none = render(none, none_scope, &none_args);
+            if some == "[]" && none == "[]" {
+                return Ok("...[]".into());
+            }
             let select = census.view_functions.declare(
                 &format!("k{params},{item}"),
                 &format!("return {item}===null?{none}:{some}"),
