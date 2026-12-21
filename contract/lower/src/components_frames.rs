@@ -24,6 +24,10 @@ const FRAMED_BODY_TAGS: &[&str] = &[
     "audio", "ul", "ol", "li", "svg", "g", "path", "circle", "rect", "line", "polyline", "polygon",
 ];
 
+fn is_framed_body_tag(tag: &str, declared_views: &BTreeMap<String, crate::DeclaredView>) -> bool {
+    FRAMED_BODY_TAGS.contains(&tag) || declared_views.contains_key(tag)
+}
+
 pub(crate) const SVG_INNER_TAGS: &[&str] =
     &["g", "path", "circle", "rect", "line", "polyline", "polygon"];
 
@@ -123,6 +127,7 @@ pub(crate) fn framed_candidate<'a>(
     c: &'a Component,
     ct: &ComponentTypes,
     classes: bool,
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
 ) -> Result<(bool, BTreeSet<&'a str>), &'static str> {
     let mut untyped = BTreeSet::new();
     let mut action_props = BTreeMap::new();
@@ -152,7 +157,7 @@ pub(crate) fn framed_candidate<'a>(
     if !(props_ok && states_ok && derives_ok && actions_ok) {
         return Err("incomplete-types-or-impure-action");
     }
-    if !framed_root_ok(&c.view) {
+    if !framed_root_ok(&c.view, declared_views) {
         return Err("disallowed-view-root");
     }
     let svg_root = root_element_tag(&c.view) == Some("svg");
@@ -162,7 +167,7 @@ pub(crate) fn framed_candidate<'a>(
         || !c.injects.is_empty()
         || !action_props.is_empty();
 
-    framed_view_ok(&c.view, svg_root, svg_root, classes, &mut saw_framed_feature)?;
+    framed_view_ok(&c.view, svg_root, svg_root, classes, declared_views, &mut saw_framed_feature)?;
     Ok((saw_framed_feature, untyped))
 }
 
@@ -171,6 +176,7 @@ fn framed_view_ok(
     svg_root: bool,
     in_svg: bool,
     classes: bool,
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
     saw_framed_feature: &mut bool,
 ) -> Result<(), &'static str> {
     for n in nodes {
@@ -192,7 +198,7 @@ fn framed_view_ok(
                 {
                     return Err("native-button");
                 }
-                if !FRAMED_BODY_TAGS.contains(&tag.as_str())
+                if !is_framed_body_tag(tag.as_str(), declared_views)
                     || (!in_svg && SVG_INNER_TAGS.contains(&tag.as_str()))
                     || (in_svg && tag != "svg" && !SVG_INNER_TAGS.contains(&tag.as_str()))
                 {
@@ -208,16 +214,16 @@ fn framed_view_ok(
                     return Err("placed-or-ambient-attr");
                 }
                 let child_in_svg = in_svg || tag == "svg";
-                framed_view_ok(children, svg_root, child_in_svg, classes, saw_framed_feature)?;
+                framed_view_ok(children, svg_root, child_in_svg, classes, declared_views, saw_framed_feature)?;
             }
             Node::Use { children, .. } => {
                 *saw_framed_feature = true;
-                framed_view_ok(children, svg_root, in_svg, classes, saw_framed_feature)?;
+                framed_view_ok(children, svg_root, in_svg, classes, declared_views, saw_framed_feature)?;
             }
             Node::Children { .. } => *saw_framed_feature = true,
             Node::WithStyle { body, .. } => {
                 *saw_framed_feature = true;
-                framed_view_ok(body, svg_root, in_svg, classes, saw_framed_feature)?;
+                framed_view_ok(body, svg_root, in_svg, classes, declared_views, saw_framed_feature)?;
             }
             Node::MatchArms { .. }
             | Node::Empty(_)
@@ -226,7 +232,7 @@ fn framed_view_ok(
             | Node::Hole(_) => return Err("disallowed-body-node"),
             other => {
                 for kids in other.child_lists() {
-                    framed_view_ok(kids, svg_root, in_svg, classes, saw_framed_feature)?;
+                    framed_view_ok(kids, svg_root, in_svg, classes, declared_views, saw_framed_feature)?;
                 }
             }
         }
@@ -245,22 +251,22 @@ fn root_element_tag(view: &[Node]) -> Option<&str> {
     }
 }
 
-fn framed_root_ok(view: &[Node]) -> bool {
+fn framed_root_ok(view: &[Node], declared_views: &BTreeMap<String, crate::DeclaredView>) -> bool {
     !view.is_empty()
         && view.iter().all(|n| match n {
             Node::Element { tag, .. } => {
-                FRAMED_BODY_TAGS.contains(&tag.as_str())
+                is_framed_body_tag(tag.as_str(), declared_views)
                     && !SVG_INNER_TAGS.contains(&tag.as_str())
             }
             Node::Use { .. } => true,
-            Node::WithStyle { body, .. } => framed_root_ok(body),
+            Node::WithStyle { body, .. } => framed_root_ok(body, declared_views),
             Node::When {
                 then, otherwise, ..
-            } => framed_root_ok(then) && (otherwise.is_empty() || framed_root_ok(otherwise)),
+            } => framed_root_ok(then, declared_views) && (otherwise.is_empty() || framed_root_ok(otherwise, declared_views)),
             Node::Match { some, none, .. } => {
-                framed_root_ok(&some.1) && (none.is_empty() || framed_root_ok(none))
+                framed_root_ok(&some.1, declared_views) && (none.is_empty() || framed_root_ok(none, declared_views))
             }
-            Node::Each { body, .. } => framed_root_ok(body),
+            Node::Each { body, .. } => framed_root_ok(body, declared_views),
             Node::Children { .. } => true,
             _ => false,
         })
