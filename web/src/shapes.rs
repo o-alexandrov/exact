@@ -89,12 +89,23 @@ impl ViewFunctions {
         if count < 2 && body.len() < crate::chunk_api::HOIST_THRESHOLD_BYTES {
             return Ok(body);
         }
+        self.hoist_body(plan, scope, action.params.len, &body)
+    }
+
+    /// Hoist an action body with `params` positional parameters into a shared function call.
+    pub fn hoist_body(
+        &mut self,
+        plan: &Plan,
+        scope: &crate::expr::Scope,
+        params: u32,
+        body: &str,
+    ) -> Result<String, String> {
         let mut locals = environment(plan, scope);
-        locals.extend((0..action.params.len).map(|i| format!("p{i}")));
+        locals.extend((0..params).map(|i| format!("p{i}")));
         let mut names = vec!["e", "k", "$ids", crate::window_mode::argument(plan)];
         names.extend(locals.iter().map(String::as_str));
-        let params = crate::chunk_api::missing_session_helpers(&body, &names)?.join(",");
-        Ok(format!("{}({params});", self.declare(&params, &body)))
+        let params = crate::chunk_api::missing_session_helpers(body, &names)?.join(",");
+        Ok(format!("{}({params});", self.declare(&params, body)))
     }
 
     pub fn callback(&mut self, plan: &Plan, scope: &crate::expr::Scope, expr: &str) -> String {

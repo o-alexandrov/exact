@@ -286,8 +286,26 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         Some((_, link)) => (link.operations.lower)(p, &mut state, lower)?,
         None => BTreeSet::new(),
     };
+    let is_late_slot = |row: &exact_plan::SlotsRow| -> bool {
+        row.late || exact_plan::bytecode::instructions(&p.code_at(row.init)).any(|ins| {
+            matches!(
+                ins,
+                Ok(exact_plan::bytecode::Instruction {
+                    op: exact_plan::Opcode::LoadResource
+                        | exact_plan::Opcode::LoadDerive
+                        | exact_plan::Opcode::PendingResource
+                        | exact_plan::Opcode::FailedResource
+                        | exact_plan::Opcode::FailureResource
+                        | exact_plan::Opcode::MoreResource
+                        | exact_plan::Opcode::FailedMoreResource
+                        | exact_plan::Opcode::FailureMoreResource,
+                    ..
+                })
+            )
+        })
+    };
     for (i, row) in p.slots.iter().enumerate() {
-        if row.owner.is_some() || row.late {
+        if row.owner.is_some() || is_late_slot(row) {
             if let Some(seed) = carry.as_deref_mut().filter(|_| CARRY) {
                 seed.boot_inits.push(None);
             }
@@ -307,6 +325,11 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         let mut scope = Image::<DATA>::new(&state, &changes);
         let mut value = if Some(SlotsId(i as u32)) == p.router {
             router.clone().ok_or("missing route table")?
+        } else if Some(SlotsId(i as u32)) == p.locale {
+            let loc = p.locales.first().map(|r| p.str(r.name)).unwrap_or("en-US");
+            Value::str(loc)
+        } else if Some(SlotsId(i as u32)) == p.format {
+            Value::str("")
         } else if let Some(value) = restored_setting(p, &state, i) {
             value
         } else if let Some(value) = changes.get(&i) {
@@ -551,7 +574,7 @@ fn stateful<const DATA: bool, const SELECT: u32, const CARRY: bool>(
         }
     }
     for (i, row) in p.slots.iter().enumerate() {
-        if !row.late {
+        if !is_late_slot(row) || row.owner.is_some() {
             continue;
         }
         let mut scope = Image::<DATA>::new(&state, &changes);

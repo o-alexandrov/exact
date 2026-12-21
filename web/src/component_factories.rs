@@ -61,7 +61,10 @@ pub(crate) fn dynamic_style(
         {
             return Ok(None);
         }
-        return svg_tint_style(plan, def, prop - start, leaf);
+        return match svg_tint_style(plan, def, prop - start, leaf) {
+            Ok(css) => Ok(css),
+            Err(_) => Ok(None),
+        };
     }
     let reads_numeric_prop = ops.iter().any(|i| {
         i.op == Opcode::LoadDerive
@@ -80,7 +83,7 @@ pub(crate) fn dynamic_style(
     let prop = css_name(style_id);
     let expr = match printer {
         Printer::Px | Printer::Length => {
-            format!("'{prop}:'+(({value})===0?'0':({value})+'px')+';'")
+            format!("((v)=>'{prop}:'+(typeof v==='number'?(v===0?'0':v+'px'):v)+';')({value})")
         }
         Printer::Percent => format!("'{prop}:'+({value})+'%;'"),
         Printer::Number => format!("'{prop}:'+({value})+';'"),
@@ -154,6 +157,8 @@ pub(crate) fn ensure_factory(
         return Ok(name);
     }
     census.emitted_component_defs.insert(idx);
+    census.document_component_defs.insert(idx);
+    census.seen_component_defs.insert(idx);
     let def = plan.component_def(def_id);
     let df = plan.def_frame(def_id);
     let has_props = def.props.len > 0;
@@ -307,7 +312,15 @@ fn emit_action_prop_arg(
         } else {
             let mut action_scope = scope.clone();
             action_scope.ordered = true;
-            census.action_expression(plan, ua.target, &action_scope, &site)
+            let body = census.action_expression(plan, ua.target, &action_scope, &site);
+            if scope.flat && body.len() > 64 {
+                census
+                    .view_functions
+                    .hoist_body(plan, &action_scope, total_params as u32, &body)
+                    .unwrap_or(body)
+            } else {
+                body
+            }
         };
     let mut inner = call_body;
     for (ci, val) in curried_vals.into_iter().enumerate().rev() {
@@ -372,6 +385,8 @@ pub(crate) fn emit_use_call(
     if has_slot {
         let slot_expr = match uf.and_then(|f| f.slot_arm) {
             Some(slot_arm) => {
+                census.document_slot_arms.insert(slot_arm.0);
+                census.seen_slot_arms.insert(slot_arm.0);
                 // Evaluate slot fill in the caller's lexical scope (preserving caller `$p`/`$a`/`$s`
                 // and item bindings) and hoist to a top-level view function when `scope.flat` is
                 // active so nested closures never accumulate across deep slot-wrapper chains.

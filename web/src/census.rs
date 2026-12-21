@@ -38,6 +38,10 @@ pub(crate) struct Census {
     pub(crate) shared_buttons: BTreeSet<usize>,
     pub(crate) view_functions: crate::shapes::ViewFunctions,
     pub(crate) emitted_component_defs: BTreeSet<u32>,
+    pub(crate) document_component_defs: BTreeSet<u32>,
+    pub(crate) seen_component_defs: BTreeSet<u32>,
+    pub(crate) document_slot_arms: BTreeSet<u32>,
+    pub(crate) seen_slot_arms: BTreeSet<u32>,
     pub(crate) member_tables: Option<String>,
     pub(crate) literal_regions: bool,
     pub(crate) region_view_code: String,
@@ -544,11 +548,45 @@ impl Census {
                 .count(),
             false => recorded,
         };
-        let planned = if plan.facts.route_arms.is_some() || !plan.baked_arms().is_empty() {
+        let mut planned = if plan.facts.route_arms.is_some() || !plan.baked_arms().is_empty() {
             crate::regions::handler_count(plan)
         } else {
             plan.handlers.len()
         };
+        if !plan.component_defs.is_empty() && count == recorded && count < planned {
+            let unemitted_arms: BTreeSet<_> = plan
+                .component_defs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !self.document_component_defs.contains(&(*i as u32)))
+                .map(|(_, d)| d.arm)
+                .chain(
+                    plan.component_use_frames
+                        .iter()
+                        .filter_map(|uf| uf.slot_arm)
+                        .filter(|sa| !self.document_slot_arms.contains(&sa.0)),
+                )
+                .collect();
+            let unemitted_def_handlers = plan
+                .nodes
+                .iter()
+                .filter(|n| {
+                    crate::regions::included(plan, n.parent, n.arm)
+                        && !crate::bindings::dead_length_site(plan, n)
+                        && Plan::in_arms(plan, n.parent, n.arm, |aid| unemitted_arms.contains(&aid))
+                })
+                .flat_map(|n| n.handlers.iter())
+                .filter(|id| {
+                    (plan.facts.cold_region.is_none()
+                        || plan.handler(*id).event != exact_plan::EventKind::Navigate)
+                        && !self
+                            .emitted
+                            .get(&format!("handler {}", id.0))
+                            .is_some_and(|classes| !classes.contains("build"))
+                })
+                .count();
+            planned = planned.saturating_sub(unemitted_def_handlers);
+        }
         let dead = if crate::bindings::dead_length_arms(plan).is_empty() {
             0
         } else {
@@ -619,6 +657,40 @@ impl Census {
                     && !active::depends(plan, plan.binding(id).expr)
                 {
                     self.record(key, "build");
+                }
+            }
+        }
+        if !plan.component_defs.is_empty() {
+            let unemitted_arms: BTreeSet<_> = plan
+                .component_defs
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !self.seen_component_defs.contains(&(*i as u32)))
+                .map(|(_, d)| d.arm)
+                .chain(
+                    plan.component_use_frames
+                        .iter()
+                        .filter_map(|uf| uf.slot_arm)
+                        .filter(|sa| !self.seen_slot_arms.contains(&sa.0)),
+                )
+                .collect();
+            for node in plan.nodes.iter() {
+                if !Plan::in_arms(plan, node.parent, node.arm, |aid| {
+                    unemitted_arms.contains(&aid)
+                }) {
+                    continue;
+                }
+                for id in node.bindings.iter() {
+                    let key = format!("binding {}", id.0);
+                    if !self.emitted.contains_key(&key) {
+                        self.record(key, "build");
+                    }
+                }
+                for id in node.handlers.iter() {
+                    let key = format!("handler {}", id.0);
+                    if !self.emitted.contains_key(&key) {
+                        self.record(key, "build");
+                    }
                 }
             }
         }
