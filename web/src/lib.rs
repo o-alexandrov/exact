@@ -783,7 +783,14 @@ fn prepare_inner(
             Default::default(),
         )
     } else if routed {
-        let (routes, table, shells) = routes::documents(&plan, exact_paths, map.wrote_notfound())?;
+        let dev_shell = options.development
+            && options.fragment.is_none()
+            && census.embed.is_none()
+            && !census.edit_only
+            && snapshot.is_none()
+            && std::env::var("EXACT_DEV_ALL_ROUTES").as_deref() != Ok("1");
+        let (routes, table, shells) =
+            routes::documents(&plan, exact_paths, map.wrote_notfound(), dev_shell)?;
         (routes, Some(table), shells)
     } else {
         // The server finds these pages by their files and needs the table for redirects alone.
@@ -796,9 +803,11 @@ fn prepare_inner(
             Default::default(),
         )
     };
-    if let Some(table) = route_table.as_mut().filter(|_| routed) {
-        head::populate_cold_urls(&plan, manifest, &mut routes, &shells, table)
-            .map_err(|(code, why, fix)| refusal(code, why, fix))?;
+    if !options.development {
+        if let Some(table) = route_table.as_mut().filter(|_| routed) {
+            head::populate_cold_urls(&plan, manifest, &mut routes, &shells, table)
+                .map_err(|(code, why, fix)| refusal(code, why, fix))?;
+        }
     }
     if let Some(snapshot) = &snapshot {
         for url in &snapshot.url_states {
@@ -858,8 +867,10 @@ fn prepare_inner(
     let can_split = !matches!(cold_entries, ColdEntries::Full)
         && !client_shell
         && !plan.facts.replies.enabled();
-    let cache_session =
-        client_shell && standalone && !options.development && !plan.facts.replies.has_streams();
+    let cache_session = standalone
+        && !options.development
+        && !plan.facts.replies.has_streams()
+        && (client_shell || (routed && plan.nodes.len() > 2048));
     // The one script of a client shell is a file already.
     let shares_reader = plan.facts.replies.reads()
         && standalone
@@ -1181,7 +1192,7 @@ fn prepare_inner(
     if census.agent_manifest && options.fragment.is_none() && !census.edit_only {
         agent_manifest::attach(&compiled, &mut files, &collected.fingerprints)?;
     }
-    if options.development && !census.edit_only {
+    if options.development && !census.edit_only && (plan.nodes.len() <= 2048 || std::env::var("EXACT_DESIGN_PROVENANCE").as_deref() == Ok("1")) {
         let table = provenance::Provenance {
             version: 1,
             inputs_sha256: hash.clone(),
@@ -1264,7 +1275,7 @@ fn prepare_inner(
         None
     };
     OpenStage::Publish.report(options, census)?;
-    let lowering_witness = Some(witness::build_witness_for_files(&compiled, &files, &hash));
+    let lowering_witness = (!options.development).then(|| witness::build_witness_for_files(&compiled, &files, &hash));
     let server = census
         .prepare_requests
         .then(|| {
