@@ -575,7 +575,9 @@ pub(super) fn finite_lower(
         } else if let Some(id) = cx.scope.numeric_style.filter(|_| numeric) {
             *cx.traps = true;
             numeric_css(cx.plan, id, value, dimension, cx.scope.block_gutter, map)
-        } else if let Some(Swatch { id, reset, arm }) = &cx.scope.swatch {
+        } else if let Some(Swatch { id, reset, arm }) =
+            cx.scope.swatch.as_ref().filter(|_| cx.scope.component_def.is_none())
+        {
             *cx.traps = true;
             let name = crate::projection::styles::css_name(*id);
             let row = match id {
