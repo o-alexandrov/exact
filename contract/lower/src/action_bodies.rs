@@ -50,6 +50,38 @@ pub(super) fn prune(plan: &mut Plan, sites: Option<&mut Sites>, instances: &[u32
     for frame in &mut plan.component_def_frames {
         frame.action_props.start -= removed;
     }
+    // Rewrite CallActionProp targets inside framed component local action bodies.
+    if removed > 0 && !plan.component_def_frames.is_empty() {
+        let mut ranges = Vec::new();
+        for action in &plan.actions {
+            if action.body.len != 0 {
+                ranges.push(action.body);
+            }
+        }
+        ranges.sort_by_key(|c| (c.offset, c.len));
+        ranges.dedup();
+        let code = plan.code_mut();
+        let mut patches: Vec<(usize, [u8; 4])> = Vec::new();
+        for c in ranges {
+            let start = c.offset as usize;
+            let end = start + c.len as usize;
+            let mut reader = exact_plan::bytes::Reader::new(&code[start..end]);
+            while reader.position() < c.len as usize {
+                let Ok(ins) = exact_plan::bytecode::decode(&mut reader) else {
+                    break;
+                };
+                if ins.op == exact_plan::Opcode::CallActionProp {
+                    let old_id = ins.args[0] as usize;
+                    if let Some(new_id) = ids.get(old_id).and_then(|x| *x) {
+                        patches.push((start + ins.pc + 1, new_id.0.to_le_bytes()));
+                    }
+                }
+            }
+        }
+        for (at, bytes) in patches {
+            code[at..at + 4].copy_from_slice(&bytes);
+        }
+    }
     let mut retained = keep.iter();
     plan.actions.retain(|_| *retained.next().unwrap());
     if let Some(sites) = sites {
