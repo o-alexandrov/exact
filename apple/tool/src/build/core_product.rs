@@ -656,6 +656,11 @@ impl Selected {
             self.config.uikit.later_rows = exact_core_plan::lists::opens_long_pages(plan);
             let mut gaps = exact_core_link::ProductGaps::default();
             self.config.development = self.development;
+            let fast_dynamic = std::env::var_os("EXACT_IOS_LIVE_SERVER").is_some()
+                || std::env::var_os("EXACT_IOS_FAST_DEV").is_some();
+            if fast_dynamic {
+                // Dynamic links admit any edited plan reloaded from the dev server without relinking Rust.
+            } else {
             let links = self.config.emit_links(
                 plan,
                 self.is_tier2(),
@@ -671,6 +676,7 @@ impl Selected {
             if !self.development && !self.config.worlds {
                 let any = self.config.any_expression;
                 self.delivery = Some(delivery::LinkedValues::collect(plan, images, any)?);
+            }
             }
         }
         header.clear();

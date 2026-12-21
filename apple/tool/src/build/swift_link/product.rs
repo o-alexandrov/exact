@@ -324,9 +324,19 @@ pub(super) fn link_and_finalize(
             archive_icon,
         )?;
     }
-    let plist = ctx
+    let mut plist = ctx
         .own
         .named(exact_apple_stamp::plist::render_info_plist(&opts));
+    if let Ok(live) = std::env::var("EXACT_IOS_LIVE_SERVER") {
+        let trimmed = live.trim();
+        if !trimmed.is_empty() {
+            let escaped = super::xml_escape(trimmed);
+            plist = plist.replace(
+                "</dict></plist>",
+                &format!("<key>ExactLiveDevServer</key><string>{escaped}</string></dict></plist>"),
+            );
+        }
+    }
     if ctx.manifest.json.get("share_target").is_some() {
         share_target::package(ctx, &opts, &entitlements)?;
     }
