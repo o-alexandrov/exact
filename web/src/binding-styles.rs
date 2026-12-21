@@ -345,7 +345,16 @@ impl Site<'_> {
         {
             dyn_css
         } else if let Some(stops) = stops {
-            super::stops::print(plan, b.expr, &style_scope, &stops, &mut leaf)?
+            match super::stops::print(plan, b.expr, &style_scope, &stops, &mut leaf) {
+                Ok(css) => css,
+                Err(err) if err.contains("value needs finite constant alternatives") => {
+                    let js = crate::expr::lower(plan, b.expr, scope)?;
+                    crate::expr::Helper::DynCss.require(plan);
+                    let prop = crate::projection::styles::css_name(style);
+                    format!("$css({},{js},2)", quote(prop))
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             match crate::expr::finite(plan, b.expr, &style_scope, &mut leaf) {
                 Ok((css, _)) => css,
