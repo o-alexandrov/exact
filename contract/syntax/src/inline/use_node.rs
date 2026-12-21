@@ -842,7 +842,7 @@ fn prepare_use<'a>(
     }
     // A timer runs outside every arm's frame. Resource arguments and
     // state initializers must agree on which slots it can reach.
-    let state_owner = if c.tasks.is_empty() {
+    let state_owner = if c.tasks.is_empty() && owned.is_empty() {
         owner
     } else {
         Owner::Instance
