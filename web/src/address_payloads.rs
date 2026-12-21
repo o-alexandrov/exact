@@ -248,7 +248,9 @@ pub(super) fn attach(graph: &mut Graph, plan: &Plan) -> Result<(), String> {
                 | Carried::Focus
                 | Carried::Toggle
                 | Carried::Message
-                | Carried::Drag => {}
+                | Carried::Drag
+                | Carried::DragHover
+                | Carried::ScrollDrag => {}
             }
         }
     }
