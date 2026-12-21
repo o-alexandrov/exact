@@ -1012,7 +1012,7 @@ fn lower_checked(
                     let js = scope.row_item(plan, i.args[0]).ok_or_else(unlowered)?;
                     let scalar = crate::derive::scalar_page_item(plan, scope, i.args[0]);
                     let item = entry(js, scalar || scope.fixed_fields && id == 0);
-                    Some(if scope.finite_items {
+                    Some(if scope.finite_items || scope.string_choices {
                         alternatives::item_alternatives(plan, scope, i.args[0], item)?
                     } else {
                         item
@@ -1164,7 +1164,7 @@ fn lower_checked(
                         projection: Some((record.js.clone(), id)),
                         ..entry(format!("{}[{id}]", record.js), false)
                     };
-                    let project = record.value.is_some() || scope.credential_alternatives.is_some();
+                    let project = record.value.is_some() || scope.credential_alternatives.is_some() || scope.string_choices;
                     Some(if project {
                         alternatives::attach(printed, alternatives::field(&record, id as usize))
                     } else {
@@ -1222,9 +1222,8 @@ fn lower_checked(
                             }
                         }
                     }
-                    let known = scope
-                        .credential_alternatives
-                        .is_some()
+                    let known = (scope.credential_alternatives.is_some()
+                        || scope.string_choices)
                         .then(|| alternatives::call(plan, id, &stack))
                         .flatten();
                     let mut printed = Entry {
