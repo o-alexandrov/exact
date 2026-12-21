@@ -439,6 +439,7 @@ fn lower_expanded(
             full_ex,
             capture != CaptureSites::Verification,
             tier.compiles_frames(),
+            &cx.declared_views,
             census.as_mut(),
             #[cfg(test)]
             &mut crate::components::AdmissionWork::default(),
