@@ -828,14 +828,22 @@ fn prepare_inner(
             Default::default(),
         )
     } else if routed {
-        let (routes, table, shells) = routes::documents(&plan, exact_paths)?;
+        let dev_shell = options.development
+            && options.fragment.is_none()
+            && census.embed.is_none()
+            && !census.edit_only
+            && snapshot.is_none()
+            && std::env::var("EXACT_DEV_ALL_ROUTES").as_deref() != Ok("1");
+        let (routes, table, shells) = routes::documents(&plan, exact_paths, dev_shell)?;
         (routes, Some(table), shells)
     } else {
         (routes::literal_documents(&plan)?, None, Default::default())
     };
-    if let Some(table) = &mut route_table {
-        head::populate_cold_urls(&plan, manifest, &mut routes, &shells, table)
-            .map_err(|(code, why, fix)| refusal(code, why, fix))?;
+    if !options.development {
+        if let Some(table) = &mut route_table {
+            head::populate_cold_urls(&plan, manifest, &mut routes, &shells, table)
+                .map_err(|(code, why, fix)| refusal(code, why, fix))?;
+        }
     }
     if let Some(snapshot) = &snapshot {
         for url in &snapshot.url_states {
@@ -894,8 +902,10 @@ fn prepare_inner(
     // Live readers use a per-document policy. Split regions require a separate module policy.
     let can_split = !client_shell && !plan.facts.replies.has_streams();
     let standalone = options.fragment.is_none() && census.embed.is_none();
-    let cache_session =
-        client_shell && standalone && !options.development && !plan.facts.replies.has_streams();
+    let cache_session = standalone
+        && !options.development
+        && !plan.facts.replies.has_streams()
+        && (client_shell || (routed && plan.nodes.len() > 2048));
     let full_documents =
         can_split && standalone && snapshot.is_none() && !routes::split::selected(&plan);
     let supports_regions = full_documents && !drawing::Drawings::any_surface(&plan);
@@ -1106,7 +1116,7 @@ fn prepare_inner(
     if census.agent_manifest && options.fragment.is_none() && !census.edit_only {
         agent_manifest::attach(&compiled, &mut files, &collected.fingerprints)?;
     }
-    if options.development && !census.edit_only {
+    if options.development && !census.edit_only && (plan.nodes.len() <= 2048 || std::env::var("EXACT_DESIGN_PROVENANCE").as_deref() == Ok("1")) {
         let table = provenance::Provenance {
             version: 1,
             inputs_sha256: hash.clone(),
@@ -1148,7 +1158,7 @@ fn prepare_inner(
         return Err(refusal);
     }
     OpenStage::Publish.report(options, census)?;
-    let lowering_witness = Some(witness::build_witness_for_files(&compiled, &files, &hash));
+    let lowering_witness = (!options.development).then(|| witness::build_witness_for_files(&compiled, &files, &hash));
     Ok(Prepared {
         regions: census.regions.clone(),
         reader_policies: if plan.facts.replies.editor || !plan.facts.replies.sites.is_empty() {
