@@ -188,6 +188,9 @@ fn admits(event: EventKind, name: &str) -> bool {
                     | E::Copy
                     | E::Cut
                     | E::Paste
+                    | E::Drop
+                    | E::Dragenter
+                    | E::Dragleave
             )
         || name == "stopPropagation" && matches!(event, E::Focusin | E::Focusout)
 }

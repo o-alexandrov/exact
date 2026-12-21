@@ -31,6 +31,7 @@ pub(crate) enum Carried {
     Drag(DropTokens),
     /// The `ClipboardEvent` of a paste, with its HTML only where the app reads it.
     Paste(bool),
+    ScrollDrag,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Attachment {
@@ -56,6 +57,7 @@ pub(crate) enum Attachment {
     Window,
     /// `copy`, `cut` and `paste` of the focused element, which the document hears.
     Clipboard,
+    Inert,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Lowered {
@@ -234,8 +236,8 @@ pub(crate) const fn disposition(kind: EventKind) -> Disposition {
         E::Compositionstart => Disposition::Lowered(Lowered { dom: "compositionstart", inline: false, carried: Carried::Composition, attachment: Attachment::Listener }),
         E::Compositionend => Disposition::Lowered(Lowered { dom: "compositionend", inline: false, carried: Carried::Composition, attachment: Attachment::Listener }),
         E::Accessibilityfocuschange => Disposition::Refused("The web does not expose screen reader focus to a page. Remove `accessibilityfocuschange` and keep the controls on screen."),
-        E::Scrolldragstart => Disposition::Refused("The web does not send `scrolldragstart`. Use `scroll` for movement and `scrollend` when it stops. Only Android, standalone iOS apps and macOS report the start of a drag."),
-        E::Scrolldragend => Disposition::Refused("The web does not send `scrolldragend`. Use `scrollend` when movement stops, including momentum. Only Android, standalone iOS apps and macOS report release or cancellation."),
+        E::Scrolldragstart => Disposition::Lowered(Lowered { dom: "scrolldragstart", inline: false, carried: Carried::None, attachment: Attachment::Inert }),
+        E::Scrolldragend => Disposition::Lowered(Lowered { dom: "scrolldragend", inline: false, carried: Carried::ScrollDrag, attachment: Attachment::Inert }),
         E::Detentrelease => Disposition::Lowered(Lowered { dom: "detentrelease", inline: false, carried: Carried::Fixed(&["e.target", "e.velocity"]), attachment: Attachment::Gesture }),
         E::Longpress => Disposition::Lowered(Lowered { dom: "longpress", inline: false, carried: Carried::None, attachment: Attachment::Gesture }),
     }
@@ -548,6 +550,7 @@ pub(crate) fn arguments(
         Carried::Drag(_) => DRAG_ARGS,
         Carried::Paste(false) => &[concat!("[e.text,", picked!(), "]")],
         Carried::Paste(true) => &[concat!("[e.text,", picked!(), ",e.html]")],
+        Carried::ScrollDrag => &["[0,0,null,null]"],
         Carried::Scroll if window && count == 3 => &[
             "e.target.scrollLeft",
             "e.target.scrollTop",
@@ -1108,7 +1111,9 @@ fn runtime_for(
     if has(Attachment::Frame) {
         out.push_str("if(row.event[1]==='Frame'){");
         out.push_if(hooks.window_scroll, "const state=windowLists.get(n);if(state?.scrollRecord){state.reportScroll=run;return;}");
-        out.push_str("let pending=false;n.addEventListener('scroll',()=>{if(pending)return;pending=true;requestAnimationFrame(()=>{pending=false;run({target:n,stopPropagation(){}})})");
+        out.push_str("let pending=false;if(n.hasAttribute('data-exact-scroll-document')){const h=()=>{if(!r.contains(n)){window.removeEventListener('scroll',h);return;}if(pending)return;pending=true;requestAnimationFrame(()=>{pending=false;const s=document.scrollingElement||document.documentElement;run({target:s,stopPropagation(){}})});");
+        out.push_if(hooks.after_scroll, "viewportAfterScroll();");
+        out.push_str("};window.addEventListener('scroll',h,{passive:true});return;}n.addEventListener('scroll',()=>{if(pending)return;pending=true;requestAnimationFrame(()=>{pending=false;run({target:n,stopPropagation(){}})})");
         out.push_if(hooks.after_scroll, ";viewportAfterScroll()");
         out.push_str("},{passive:true});return;}");
     }
@@ -1169,6 +1174,9 @@ fn runtime_for(
     );
     if drag {
         out.push_str("if(row.event[0]==='dragenter'||row.event[0]==='dragleave'){(n._drag??={})[row.event[0]]=run;return;}");
+    }
+    if has(Attachment::Inert) {
+        out.push_str("if(row.event[1]==='Inert'){return;}");
     }
     if kinds.contains(&EventKind::Drop) {
         // During dragover the browser exposes the types but protects the files.
