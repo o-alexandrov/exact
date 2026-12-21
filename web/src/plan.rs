@@ -901,6 +901,35 @@ impl<'p> Plan<'p> {
 
     // Plan validation requires a node or region to share its parent's arm.
     // Follow only region edges to visit each enclosing arm once, innermost first.
+    /// True when the ancestor chain from `(parent, arm)` passes through an arm matching `matches`.
+    pub(crate) fn in_arms(
+        plan: &exact_plan::Plan,
+        mut parent: Option<exact_plan::NodesId>,
+        mut arm: Option<exact_plan::ArmsId>,
+        mut matches: impl FnMut(exact_plan::ArmsId) -> bool,
+    ) -> bool {
+        loop {
+            while let Some(aid) = arm {
+                if matches(aid) {
+                    return true;
+                }
+                let region = plan.region(plan.arm(aid).region);
+                if region.parent.is_some() {
+                    parent = region.parent;
+                    break;
+                }
+                arm = region.arm;
+            }
+            if let Some(pid) = parent {
+                let pn = plan.node(pid);
+                parent = pn.parent;
+                arm = pn.arm;
+            } else {
+                return false;
+            }
+        }
+    }
+
     pub(crate) fn arm_path(
         &self,
         mut arm: Option<ArmsId>,

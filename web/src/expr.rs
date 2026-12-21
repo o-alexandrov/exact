@@ -1453,18 +1453,15 @@ fn lower_checked(
         (true, 0)
             if action
                 && ops.iter().all(|i| {
-                    matches!(
+                    !matches!(
                         i.op,
-                        Opcode::Bool
-                            | Opcode::Number
-                            | Opcode::Str
-                            | Opcode::Unit
-                            | Opcode::BindLocal
-                            | Opcode::LoadLocal
-                            | Opcode::LoadParam
-                            | Opcode::DropLocal
-                            | Opcode::Pop
-                            | Opcode::Return
+                        Opcode::StoreSlot
+                            | Opcode::Refresh
+                            | Opcode::MoreResource
+                            | Opcode::RetryResource
+                            | Opcode::Send
+                            | Opcode::CallActionProp
+                            | Opcode::Command
                     )
                 }) =>
         {

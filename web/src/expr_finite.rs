@@ -443,7 +443,7 @@ pub(super) fn finite_lower(
         } else if let Some(id) = cx.scope.numeric_style.filter(|_| !value.unbounded_text) {
             *cx.traps = true;
             numeric_css(id, value, dimension, map)
-        } else if let Some((id, reset)) = &cx.scope.swatch {
+        } else if let Some((id, reset)) = cx.scope.swatch.as_ref().filter(|_| cx.scope.component_def.is_none()) {
             *cx.traps = true;
             let name = crate::projection::styles::css_name(*id);
             let mut tokens = String::new();

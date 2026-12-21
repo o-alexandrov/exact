@@ -18,13 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// layout (`parent_stacks`, `parent_bounded_column`), so a `scroll`-bearing component must stay
 /// inline to match inline expansion (`scroll-root-under-row`).
 const FRAMED_BODY_TAGS: &[&str] = &[
-    "view", "column", "row", "text", "image", "hr", "progress", "button", "link", "input", "svg",
-    "g", "path", "circle", "rect", "line", "polyline", "polygon",
-];
-
-/// Root tags allowed for a Slice-B framed component.
-const FRAMED_ROOTS: &[&str] = &[
-    "view", "column", "row", "text", "svg", "progress", "button", "link",
+    "view", "column", "row", "text", "image", "hr", "progress", "button", "link", "input",
+    "textarea", "label", "h1", "h2", "h3", "h4", "h5", "h6", "code", "pre", "section",
+    "article", "header", "footer", "aside", "nav", "dialog", "scroll", "form", "video",
+    "audio", "ul", "ol", "li", "svg", "g", "path", "circle", "rect", "line", "polyline", "polygon",
 ];
 
 pub(crate) const SVG_INNER_TAGS: &[&str] =
@@ -39,7 +36,6 @@ const FRAMED_PLACED_ATTRS: &[&str] = &[
     "historyswipe",
     "listStyle",
     "navigate",
-    "popover",
     "surface",
     "swipeLeading",
     "swipeTrailing",
@@ -57,11 +53,66 @@ const FRAMED_ROLES: &[&str] = &[
     "progressbar",
     "region",
     "separator",
+    "status",
+    "group",
+    "combobox",
+    "listbox",
+    "option",
+    "menu",
+    "menuitem",
+    "menuitemcheckbox",
+    "menuitemradio",
+    "spinbutton",
+    "checkbox",
+    "switch",
+    "radio",
+    "radiogroup",
+    "button",
+    "heading",
+    "alert",
+    "toolbar",
+    "list",
+    "listitem",
+    "search",
+    "searchbox",
+    "link",
+    "grid",
+    "dialog",
+    "tab",
+    "tablist",
+    "tabpanel",
+    "navigation",
+    "tooltip",
 ];
+
+const FRAMED_EXTRA_COMMANDS: &[&str] = &[
+    "showPopover",
+    "hidePopover",
+    "togglePopover",
+    "format",
+    "showModal",
+    "close",
+    "setRangeText",
+    "scrollTo",
+    "scrollIntoView",
+    "copyText",
+    "preventDefault",
+    "stopPropagation",
+];
+
+fn expr_safe_role(e: &Expr) -> bool {
+    match e {
+        Expr::Str(r, _) => FRAMED_ROLES.contains(&r.as_str()),
+        Expr::Ident(..) => true,
+        Expr::Ternary(_, then, otherwise, _) => expr_safe_role(then) && expr_safe_role(otherwise),
+        Expr::Match { some, none, .. } => expr_safe_role(some) && expr_safe_role(none),
+        _ => false,
+    }
+}
 
 fn framed_placed(a: &Attr) -> bool {
     if a.name == "role" {
-        return !matches!(&a.value, Expr::Str(r, _) if FRAMED_ROLES.contains(&r.as_str()));
+        return !expr_safe_role(&a.value);
     }
     FRAMED_PLACED_ATTRS.contains(&a.name.as_str()) || a.name.starts_with("navigation")
 }
@@ -96,27 +147,44 @@ pub(crate) fn framed_candidate<'a>(
             a.effects()
                 .iter()
                 .all(|e| c.states.iter().any(|s| s.name == e.target))
-                && framed_statements(&a.body, &action_props)
+                && framed_statements(&a.body, c, &action_props)
         });
     if !(props_ok && states_ok && derives_ok && actions_ok) {
         return Err("incomplete-types-or-impure-action");
     }
-    // View root check (single element, optionally wrapped in `Node::WithStyle`).
-    let Some(root_tag) = root_element_tag(&c.view) else {
+    if !framed_root_ok(&c.view) {
         return Err("disallowed-view-root");
-    };
-    let in_svg = root_tag == "svg";
-    let mut saw_framed_feature =
-        !c.states.is_empty() || !c.actions.is_empty() || !action_props.is_empty();
+    }
+    let svg_root = root_element_tag(&c.view) == Some("svg");
+    let mut saw_framed_feature = !c.states.is_empty()
+        || !c.actions.is_empty()
+        || !c.resources.is_empty()
+        || !c.injects.is_empty()
+        || !action_props.is_empty();
 
-    for n in Node::walk(&c.view) {
+    framed_view_ok(&c.view, svg_root, svg_root, classes, &mut saw_framed_feature)?;
+    Ok((saw_framed_feature, untyped))
+}
+
+fn framed_view_ok(
+    nodes: &[Node],
+    svg_root: bool,
+    in_svg: bool,
+    classes: bool,
+    saw_framed_feature: &mut bool,
+) -> Result<(), &'static str> {
+    for n in nodes {
         match n {
-            Node::When { .. } | Node::Match { .. } | Node::Each { .. } if in_svg => {
+            Node::When { .. } | Node::Match { .. } | Node::Each { .. } if svg_root => {
                 return Err("conditional-svg");
             }
-            Node::Element { tag, attrs, .. } => {
-                saw_framed_feature |= matches!(tag.as_str(), "button" | "link" | "input");
-                // Native buttons require the caller's popover or dialog context.
+            Node::Element {
+                tag,
+                attrs,
+                children,
+                ..
+            } => {
+                *saw_framed_feature |= matches!(tag.as_str(), "button" | "link" | "input" | "textarea");
                 if tag == "button"
                     && attrs.iter().any(|a| {
                         a.name == "appearance" && matches!(&a.value, Expr::Str(s, _) if s == "auto")
@@ -139,19 +207,31 @@ pub(crate) fn framed_candidate<'a>(
                 }) {
                     return Err("placed-or-ambient-attr");
                 }
+                let child_in_svg = in_svg || tag == "svg";
+                framed_view_ok(children, svg_root, child_in_svg, classes, saw_framed_feature)?;
             }
-            Node::Use { .. } | Node::Children { .. } | Node::WithStyle { .. } => {
-                saw_framed_feature = true;
+            Node::Use { children, .. } => {
+                *saw_framed_feature = true;
+                framed_view_ok(children, svg_root, in_svg, classes, saw_framed_feature)?;
+            }
+            Node::Children { .. } => *saw_framed_feature = true,
+            Node::WithStyle { body, .. } => {
+                *saw_framed_feature = true;
+                framed_view_ok(body, svg_root, in_svg, classes, saw_framed_feature)?;
             }
             Node::MatchArms { .. }
             | Node::Empty(_)
             | Node::Section { .. }
             | Node::Slot { .. }
             | Node::Hole(_) => return Err("disallowed-body-node"),
-            _ => {}
+            other => {
+                for kids in other.child_lists() {
+                    framed_view_ok(kids, svg_root, in_svg, classes, saw_framed_feature)?;
+                }
+            }
         }
     }
-    Ok((saw_framed_feature, untyped))
+    Ok(())
 }
 
 fn root_element_tag(view: &[Node]) -> Option<&str> {
@@ -159,10 +239,31 @@ fn root_element_tag(view: &[Node]) -> Option<&str> {
         return None;
     }
     match &view[0] {
-        Node::Element { tag, .. } if FRAMED_ROOTS.contains(&tag.as_str()) => Some(tag.as_str()),
+        Node::Element { tag, .. } => Some(tag.as_str()),
         Node::WithStyle { body, .. } => root_element_tag(body),
         _ => None,
     }
+}
+
+fn framed_root_ok(view: &[Node]) -> bool {
+    !view.is_empty()
+        && view.iter().all(|n| match n {
+            Node::Element { tag, .. } => {
+                FRAMED_BODY_TAGS.contains(&tag.as_str())
+                    && !SVG_INNER_TAGS.contains(&tag.as_str())
+            }
+            Node::Use { .. } => true,
+            Node::WithStyle { body, .. } => framed_root_ok(body),
+            Node::When {
+                then, otherwise, ..
+            } => framed_root_ok(then) && (otherwise.is_empty() || framed_root_ok(otherwise)),
+            Node::Match { some, none, .. } => {
+                framed_root_ok(&some.1) && (none.is_empty() || framed_root_ok(none))
+            }
+            Node::Each { body, .. } => framed_root_ok(body),
+            Node::Children { .. } => true,
+            _ => false,
+        })
 }
 
 /// A bare `action` can share the signature of `action()` only after
@@ -214,19 +315,22 @@ fn called_without_arguments(c: &Component, untyped: &BTreeSet<&str>) -> bool {
     reads.is_disjoint(untyped)
 }
 
-fn framed_statements(stmts: &[Stmt], action_props: &BTreeMap<&str, usize>) -> bool {
-    let allowed = |s: &[Stmt]| framed_statements(s, action_props);
+fn framed_statements(stmts: &[Stmt], c: &Component, action_props: &BTreeMap<&str, usize>) -> bool {
+    let allowed = |s: &[Stmt]| framed_statements(s, c, action_props);
     stmts.iter().all(|s| match s {
         Stmt::Assign { .. } | Stmt::Let { .. } => true,
         Stmt::Command { name, args, .. } => match name.as_str() {
             // Bare focus() brings a window forward and blur() acts on the active field.
             "blur" | "focus" | "selectText" => args.len() == 1,
             "setSelectionRange" => matches!(args.len(), 3 | 4),
+            name if FRAMED_EXTRA_COMMANDS.contains(&name) => true,
             name => {
                 !contract_syntax::HOST_COMMANDS.contains(&name)
-                    && action_props.get(name) == Some(&args.len())
+                    && (action_props.get(name) == Some(&args.len())
+                        || c.actions.iter().any(|a| a.name == name))
             }
         },
+        Stmt::Call { body, .. } => allowed(body),
         Stmt::If {
             then, otherwise, ..
         } => allowed(then) && allowed(otherwise),
@@ -422,6 +526,14 @@ pub(crate) fn split_action_arg(expr: &Expr) -> Option<(&str, &[Expr])> {
 
 /// Collect identifiers read by `c`'s states, derives, actions, and view (including action-prop
 /// references inside handler attributes) so `component_reads` retains every needed prop and derive.
+fn collect_class_cond_idents<'a>(e: &'a Expr, names: &mut BTreeSet<&'a str>) {
+    if let Expr::Ternary(cond, yes, no, _) = e {
+        collect_expr_idents(cond, names);
+        collect_class_cond_idents(yes, names);
+        collect_class_cond_idents(no, names);
+    }
+}
+
 pub(crate) fn extra_framed_reads<'a>(c: &'a Component, names: &mut BTreeSet<&'a str>) {
     for s in &c.states {
         collect_expr_idents(&s.expr, names);
@@ -445,8 +557,12 @@ pub(crate) fn extra_framed_reads<'a>(c: &'a Component, names: &mut BTreeSet<&'a 
         match n {
             Node::Element { attrs, .. } => {
                 for a in attrs {
-                    for value in contract_syntax::inline::attribute_values(a) {
-                        collect_expr_idents(value, names);
+                    if a.name == "class" {
+                        collect_class_cond_idents(&a.value, names);
+                    } else {
+                        for value in contract_syntax::inline::attribute_values(a) {
+                            collect_expr_idents(value, names);
+                        }
                     }
                     if contract_analyze::is_handler(&a.name, &a.value) {
                         collect_expr_idents(&a.value, names);
@@ -494,6 +610,12 @@ fn collect_stmt_idents<'a>(stmts: &'a [Stmt], names: &mut BTreeSet<&'a str>) {
                 for arg in args {
                     collect_expr_idents(arg, names);
                 }
+            }
+            Stmt::Call { args, body, .. } => {
+                for arg in args {
+                    collect_expr_idents(arg, names);
+                }
+                collect_stmt_idents(body, names);
             }
             Stmt::If {
                 cond,
@@ -591,6 +713,10 @@ fn checked_instances(full: &Expanded, selected: &Expanded) -> Vec<Option<usize>>
             };
             if siblings.len() == original.len() {
                 for (&child, &other) in siblings.iter().zip(original) {
+                    corresponding[child] = Some(other);
+                }
+            } else if siblings.len() < original.len() && !original.is_empty() {
+                for (&child, &other) in siblings.iter().zip(original.iter()) {
                     corresponding[child] = Some(other);
                 }
             }
