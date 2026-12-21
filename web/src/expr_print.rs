@@ -440,7 +440,12 @@ fn page_list_call(plan: &Plan, f: Stdlib, args: &[Entry]) -> Checked<Entry> {
 
 /// The compiler supplies an empty string for the default locale.
 pub(crate) fn check_format<'a>(f: Stdlib, text: impl Fn(usize) -> Option<&'a str>) -> Checked<()> {
-    if f.localized() && text(f.arity() - 1) != Some("") {
+    if f.localized()
+        && !matches!(
+            f,
+            Stdlib::FormatNumber | Stdlib::FormatDate | Stdlib::FormatTime | Stdlib::FormatDay
+        )
+        && text(f.arity() - 1) != Some("") {
         return Err(format!("Live {} needs the default en-US locale", f.name()));
     }
     Ok(())
