@@ -1056,7 +1056,27 @@ impl Routes {
                     fragment: fragment.as_str()?.into(),
                 });
             }
-            if !stack.first().is_some_and(|e| e.name == name || self.rooted) {
+            let first_same_tab = |entry_name: &str| {
+                self.table
+                    .routes
+                    .iter()
+                    .position(|row| row.name == entry_name)
+                    .and_then(|pos| {
+                        if self.table.routes[pos].notfound {
+                            return None;
+                        }
+                        let mut cur = pos;
+                        while let Some(p) = self.table.routes[cur].parent {
+                            cur = p;
+                        }
+                        Some(self.table.routes[cur].name.as_str() == name)
+                    })
+                    .unwrap_or(false)
+            };
+            if !stack
+                .first()
+                .is_some_and(|e| e.name == name || self.rooted || first_same_tab(&e.name))
+            {
                 return None;
             }
             tabs.push(Tab {

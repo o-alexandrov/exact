@@ -581,7 +581,18 @@ pub fn replace_entity(
         Ok(index) => index,
         Err(err) => return (r, Some(err)),
     };
-    if r.tabs[index].stack.len() == 1 && d.name != r.tabs[index].stack[0].name {
+    let same_tab = table
+        .routes
+        .iter()
+        .position(|row| row.name == d.name)
+        .and_then(|pos| {
+            if table.routes[pos].notfound { return None; }
+            let mut cur = pos;
+            while let Some(p) = table.routes[cur].parent { cur = p; }
+            Some(table.routes[cur].name.as_str() == r.tabs[index].name)
+        })
+        .unwrap_or(false);
+    if r.tabs[index].stack.len() == 1 && d.name != r.tabs[index].stack[0].name && !same_tab {
         return (
             r,
             Some(refusal("replace cannot change the tab's root route")),
