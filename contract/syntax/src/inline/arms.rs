@@ -173,7 +173,10 @@ fn open_when<'a>(
     // Large apps with hundreds of component declarations hit quadratic expansion blowup
     // if every constant-false variant arm is expanded before pruning; prune decided arms
     // directly during expansion once the file exceeds 64 component declarations.
-    let prunes = ctx.mode.prunes() || ctx.file.components.len() > 64;
+    let large_file = ctx.file.components.len() > 64;
+    let prunes = ctx.mode.prunes()
+        || large_file
+        || ctx.file.vnext().and_then(|v| v.target_platform.as_deref()).is_some();
     if let Some(selected) = settled(&cond).filter(|_| ctx.folds([then, otherwise])) {
         if !ctx.mode.owning() {
             return Err(if selected { then } else { otherwise });
@@ -188,7 +191,7 @@ fn open_when<'a>(
             depth: ctx.gates.len() + 1 + usize::from(routes::asks_guards(then)),
         })
     });
-    let decided = decided_arm(written, &cond, then, otherwise);
+    let decided = decided_arm(ctx, written, &cond, then, otherwise, large_file);
     ctx.decided_arms |= !prunes && decided.is_some();
     let (then, otherwise): (&[Node], &[Node]) = match decided.filter(|_| prunes) {
         Some(true) => (then, &[]),

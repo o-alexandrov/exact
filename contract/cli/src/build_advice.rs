@@ -119,9 +119,11 @@ pub(crate) fn compile_in(
         }));
     }
     let mut sources = sources;
+    let mut file = file;
     if let Some(Some(t)) = publication {
         sources.target_platform = Some(t.to_owned());
         cx.target_platform = Some(t.to_owned());
+        file.names.vnext_mut().target_platform = Some(t.to_owned());
     }
     let compiled = crate::lowered::compile_loaded_lowered(
         cx,
