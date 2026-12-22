@@ -273,9 +273,12 @@ pub(crate) fn shared_inputs<'a>(
                         inputs.images.insert(node.span(), (&c.name, false));
                         false
                     }
-                    PropSyntax::Symbol => !crate::components_frames::is_non_literal_symbol_expr(
-                        value, &props, &derives,
-                    ),
+                    PropSyntax::Symbol => {
+                        !crate::components_frames::is_non_literal_symbol_expr(
+                            value, &props, &derives,
+                        ) && !crate::components_frames::no_symbol_literal_in_uses(file, &c.name, value)
+                            && !crate::components_frames::is_platform_dead_in_view(file, c, node)
+                    }
                     _ => true,
                 })
                 && reads_input(value)
