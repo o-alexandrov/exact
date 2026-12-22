@@ -93,7 +93,11 @@ impl Tools {
         let platform = platform_checker();
         Ok(Self {
             bundler: executable(Path::new("bin/esbuild")).ok_or_else(|| missing("bin/esbuild"))?,
-            checker: executable(Path::new("lib/tsc"))
+            checker: env::var_os("EXACT_USE_TSC")
+                .is_none()
+                .then(check::find_bun)
+                .flatten()
+                .or_else(|| executable(Path::new("lib/tsc")))
                 .or_else(|| executable(&platform))
                 .or_else(|| executable(Path::new("bin/tsc")))
                 .ok_or_else(|| missing(&format!("lib/tsc, {} or bin/tsc", platform.display())))?,
