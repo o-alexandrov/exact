@@ -68,6 +68,20 @@ struct DevCache {
     app_bundle: exact_js_ts_build::AppBundleCache,
     app_code: crate::app_data::code::Cache,
     surfaces: Option<crate::world::Compile>,
+    last_ts_fast: Option<LastTsFast>,
+}
+
+struct LastTsFast {
+    out: PathBuf,
+    plan_bytes_sha256: [u8; 32],
+    app_id: String,
+    settings: BTreeMap<String, Option<String>>,
+    api_bases: BTreeMap<String, String>,
+    contract_dts: String,
+    names: Vec<String>,
+    file_picker: bool,
+    save_file: bool,
+    account: bool,
 }
 
 impl DevSession {
@@ -129,69 +143,250 @@ fn build_cached(
         census.surfaces = crate::world::Compiler::new(cache.surfaces);
     }
     let start = Instant::now();
-    let prepared = prepare_for(
-        options,
-        &mut census,
-        None,
-        ColdEntries::Automatic,
-        drawing::Transport::Worker,
-        None,
-        Some(session),
-        &mut Path::canonicalize,
-    );
+    let prev_plan_hits = session.cache_stats().plan_hits;
+    let compiled;
+    let mut compiled_ref: Option<&Compiled> = None;
+    let checked = match options.app.canonicalize() {
+        Ok(app)
+            if options
+                .fragment
+                .as_ref()
+                .is_none_or(|id| crate::static_pages::valid_root(id)) =>
+        {
+            let entry = app.join("app.contract");
+            match session.compile_path_mapped_with_omissions(&entry, options.development) {
+                Ok(pair) => {
+                    compiled = pair;
+                    compiled_ref = Some(&compiled);
+                    Ok(Some(&compiled))
+                }
+                Err(errors) => Err(errors
+                    .into_iter()
+                    .map(|error| {
+                        crate::diagnostic::compiler_refusal(error, &entry, &app, Some(session))
+                    })
+                    .collect()),
+            }
+        }
+        _ => Ok(None),
+    };
+    let plan_reused = session.cache_stats().plan_hits > prev_plan_hits;
+    if options.development && plan_reused {
+        if let (Some(cache), Some((plan, _))) = (cache.as_deref_mut(), compiled_ref) {
+            if let Some(prev) = &cache.last_ts_fast {
+                use sha2::{Digest, Sha256};
+                let sha: [u8; 32] = Sha256::digest(plan.encode()).into();
+                if sha == prev.plan_bytes_sha256
+                    && prev.out.join("index.html").is_file()
+                    && prev.out.join("exact-app-modules").is_dir()
+                {
+                    if let Ok(app_dir) = options.app.canonicalize() {
+                        let mut app_bundle = census.app_bundle.take().unwrap_or_default();
+                        let bundled = exact_js_ts_build::bundle_app_sources(
+                            &app_dir,
+                            &prev.app_id,
+                            &prev.settings,
+                            &prev.api_bases,
+                            &prev.contract_dts,
+                            &prev.names,
+                            prev.file_picker,
+                            prev.save_file,
+                            prev.account,
+                            Some(&mut app_bundle),
+                            |path| session.record_input_lookup(path),
+                        );
+                        if let Ok(files) = bundled {
+                            if copy_dev_gen_without_modules(&prev.out, &options.out).is_ok()
+                                && write_app_modules(&options.out, &files).is_ok()
+                            {
+                                cache.assets = census.asset_cache.unwrap_or_default();
+                                cache.app_bundle = app_bundle;
+                                if let Some(prev_mut) = cache.last_ts_fast.as_mut() {
+                                    prev_mut.out = options.out.clone();
+                                }
+                                spawn_ios_emit(options, &app_dir);
+                                return Envelope::new(
+                                    Some("build"),
+                                    Outcome::new(
+                                        json!({"fast_ts": true}),
+                                        "dev fast TS rebuild\n",
+                                    ),
+                                    Receipt {
+                                        tool: "exact-static-web".into(),
+                                        version: env!("CARGO_PKG_VERSION").into(),
+                                        argv: Vec::new(),
+                                        input: json!({
+                                            "app": options.app,
+                                            "out": options.out,
+                                            "dev": options.development,
+                                            "fast_ts": true,
+                                        }),
+                                        elapsed_ms: 0,
+                                    },
+                                    false,
+                                );
+                            }
+                        }
+                        census.app_bundle = Some(app_bundle);
+                    }
+                }
+            }
+        }
+    }
+    let prepared = match checked {
+        Ok(checked) => prepare_for(
+            options,
+            &mut census,
+            None,
+            ColdEntries::Automatic,
+            drawing::Transport::Worker,
+            checked,
+            Some(session),
+            &mut Path::canonicalize,
+        ),
+        Err(errors) => Err(errors),
+    };
     let result = publish(options, &mut census, measure, start, prepared);
     if let Some(cache) = cache {
         cache.app_code = census.app_code.unwrap_or_default();
         if result.exit_code == 0 {
             cache.assets = census.asset_cache.unwrap_or_default();
             cache.app_bundle = census.app_bundle.unwrap_or_default();
+            if options.development {
+                if let Some((plan, map)) = compiled_ref {
+                    if let (Ok((contract_dts, names)), Ok(settings)) = (
+                        crate::app_data::types::signatures(plan, map),
+                        map.app_settings(),
+                    ) {
+                        use sha2::{Digest, Sha256};
+                        let plan_bytes_sha256: [u8; 32] = Sha256::digest(plan.encode()).into();
+                        let web_plan = crate::plan::Plan::new(plan);
+                        let file_drop = web_plan.view_handlers().any(|h| {
+                            h.event == exact_plan::EventKind::Drop
+                                && web_plan.action(h.action).params.len > h.args.len
+                        });
+                        let file_picker = file_drop
+                            || web_plan.view_nodes().any(|(site, node)| {
+                                node.node_type == exact_kernel_style::NodeType::Control as u8
+                                    && crate::projection::props::literal(
+                                        &web_plan,
+                                        site,
+                                        exact_kernel_style::PropId::Type,
+                                    )
+                                    .as_deref()
+                                        == Some("file")
+                            });
+                        cache.last_ts_fast = Some(LastTsFast {
+                            out: options.out.clone(),
+                            plan_bytes_sha256,
+                            app_id: census.app_id.clone().unwrap_or_default(),
+                            settings,
+                            api_bases: map.api_bases().clone(),
+                            contract_dts,
+                            names,
+                            file_picker,
+                            save_file: crate::commands::reaches_command(&web_plan, "saveFile"),
+                            account: crate::admission::auth::declared(&web_plan),
+                        });
+                    }
+                }
         }
     }
     if options.development && result.exit_code == 0 && std::env::var_os("EXACT_DEV_EMIT_IOS").is_some() {
         if let Ok(app_dir) = options.app.canonicalize() {
-            let entry = app_dir.join("app.contract");
-            match session.compile_path_ported_for_target(&entry, "ios") {
-                Ok(contract::PortCompiled::Ordinary(ios_plan, ios_map)) => {
-                    let _ = std::fs::write(options.out.join("ios.plan"), ios_plan.encode());
-                    let sources = exact_core_plan::app_sources(&ios_plan);
-                    if !sources.is_empty() && app_dir.join("app.ts").is_file() {
-                        if let Ok(Some(declarations)) = ios_map.publication_declarations(&ios_plan, true, false) {
-                            let expected = exact_core_plan::app_sources(
-                                declarations.widget_sources.as_ref().unwrap_or(&ios_plan),
+            spawn_ios_emit(options, &app_dir);
+        }
+    }
+    result
+}
+
+fn copy_dev_gen_without_modules(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        if entry.file_name() == "exact-app-modules" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            copy_dev_gen_without_modules(&from, &to)?;
+        } else if meta.is_file() {
+            if std::fs::hard_link(&from, &to).is_err() {
+                std::fs::copy(&from, &to)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_app_modules(out: &Path, files: &BTreeMap<String, Vec<u8>>) -> std::io::Result<()> {
+    let root = out.join("exact-app-modules");
+    std::fs::create_dir_all(&root)?;
+    for (name, bytes) in files {
+        let target = root.join(name);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(target, bytes)?;
+    }
+    Ok(())
+}
+
+fn spawn_ios_emit(options: &Build, app_dir: &Path) {
+    if std::env::var_os("EXACT_DEV_EMIT_IOS").is_none() {
+        return;
+    }
+    let app_dir = app_dir.to_owned();
+    let out = options.out.clone();
+    std::thread::spawn(move || {
+        let mut session = contract::CompileSession::new();
+        let entry = app_dir.join("app.contract");
+        match session.compile_path_ported_for_target(&entry, "ios") {
+            Ok(contract::PortCompiled::Ordinary(ios_plan, ios_map)) => {
+                let _ = std::fs::write(out.join("ios.plan"), ios_plan.encode());
+                let sources = exact_core_plan::app_sources(&ios_plan);
+                if !sources.is_empty() && app_dir.join("app.ts").is_file() {
+                    if let Ok(Some(declarations)) =
+                        ios_map.publication_declarations(&ios_plan, true, false)
+                    {
+                        let expected = exact_core_plan::app_sources(
+                            declarations.widget_sources.as_ref().unwrap_or(&ios_plan),
+                        );
+                        if let Ok(settings) = ios_map.app_settings() {
+                            let env = exact_js_ts_build::PublicEnv::for_app(
+                                settings,
+                                ios_map.api_bases().keys().cloned(),
                             );
-                            if let Ok(settings) = ios_map.app_settings() {
-                                let env = exact_js_ts_build::PublicEnv::for_app(
-                                    settings,
-                                    ios_map.api_bases().keys().cloned(),
-                                );
-                                let actor = ios_map.admitted_manifest().and_then(|(m, _)| m.data_actor());
-                                match exact_js_ts_build::calls::compile_app(
-                                    &app_dir,
-                                    &declarations.text,
-                                    &expected,
-                                    false,
-                                    &env,
-                                    actor,
-                                ) {
-                                    Ok(ibc) => {
-                                        let _ = std::fs::write(options.out.join("ios.ibc"), ibc);
-                                    }
-                                    Err(err) => {
-                                        eprintln!("exact dev: skipped ios.ibc ({err})");
-                                    }
+                            let actor = ios_map
+                                .admitted_manifest()
+                                .and_then(|(m, _)| m.data_actor());
+                            match exact_js_ts_build::calls::compile_app(
+                                &app_dir,
+                                &declarations.text,
+                                &expected,
+                                false,
+                                &env,
+                                actor,
+                            ) {
+                                Ok(ibc) => {
+                                    let _ = std::fs::write(out.join("ios.ibc"), ibc);
+                                }
+                                Err(err) => {
+                                    eprintln!("exact dev: skipped ios.ibc ({err})");
                                 }
                             }
                         }
                     }
                 }
-                Ok(_) => {}
-                Err(errs) => {
-                    eprintln!("exact dev: skipped ios.plan ({} errors)", errs.len());
-                }
+            }
+            Ok(_) => {}
+            Err(errs) => {
+                eprintln!("exact dev: skipped ios.plan ({} errors)", errs.len());
             }
         }
-    }
-    result
+    });
 }
 
 /// Build a recorded publication with explicit measurement policy (`LLP 1243.001` D1).
