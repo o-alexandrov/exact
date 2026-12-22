@@ -58,6 +58,33 @@ pub fn types(
     let small = work.small(req.contract_dts.len(), harness.len());
     fs::write(stage.join("__exact_check.ts"), harness)?;
     fs::write(stage.join("__exact_tsconfig.json"), config.to_string())?;
+    if checker.file_stem().and_then(|s| s.to_str()) == Some("bun") {
+        let mut command = Command::new(checker);
+        command
+            .args([
+                "check",
+                "--no-script",
+                "--no-pretty",
+                "-p",
+                "__exact_tsconfig.json",
+            ])
+            .current_dir(stage);
+        let out = output(&mut command)?;
+        let raw = String::from_utf8_lossy(&out.stdout);
+        if !out.status.success() {
+            return Err(diagnostic(
+                stage,
+                req,
+                source,
+                first,
+                raw.lines()
+                    .chain(String::from_utf8_lossy(&out.stderr).lines()),
+                roots,
+                &work.mounts,
+            ));
+        }
+        return tool_digest("bun", checker, output);
+    }
     let mut command = Command::new(checker);
     command
         .args([
@@ -111,6 +138,20 @@ pub fn types(
         }
     }
     tool_digest("tsc", checker, output)
+}
+
+pub(crate) fn find_bun() -> Option<PathBuf> {
+    if let Ok(paths) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join("bun");
+            if let Ok(resolved) = candidate.canonicalize() {
+                if resolved.is_file() {
+                    return Some(resolved);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn checker_input(line: &str, stage: &Path, checker_dir: Option<&Path>) -> Option<PathBuf> {
