@@ -17,8 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// pure-display bodies; `LLP 1243.002` D4). A `canvas` or a bare `button` changes only the
 /// look of a button ([`Lowerer::drawn_apart`](crate::Lowerer::drawn_apart)).
 const BAD_TAGS: &[&str] = &[
-    "dl", "g", "ol", "option", "p", "select", "svg", "table", "text", "time",
-    "tr", "ul",
+    "dl", "g", "option", "p", "select", "svg", "text", "time",
 ];
 /// The element tags a compiled body may hold. Their lowering reads `parent_tag` only for
 /// a paragraph, `select`, table or SVG parent, which [`PLAIN`] and [`BAD_TAGS`] exclude.
@@ -33,6 +32,7 @@ const BODY_TAGS: &[&str] = &[
 const PLAIN: &[&str] = &[
     "view", "column", "row", "button", "link", "scroll", "main", "header", "section", "nav",
     "article", "aside", "footer", "form", "dialog", "label", "fieldset", "legend",
+    "list", "ul", "ol", "li", "td", "th",
 ];
 /// What a body's root may be: its own lowering then reads `parent_tag` only to ask
 /// whether it is a paragraph, which no use under a [`PLAIN`] container is in.
