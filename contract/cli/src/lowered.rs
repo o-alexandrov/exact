@@ -291,6 +291,9 @@ pub(crate) fn compile_publication_in(
         sources.allow_web_options = target == Some("web");
         sources.target_platform = target.map(str::to_owned);
         cx.target_platform = sources.target_platform.clone();
+        if let Some(t) = &sources.target_platform {
+            file.names.vnext_mut().target_platform = Some(t.clone());
+        }
         // All shipping targets (`CoreEngine` on Apple/Android/Desktop and `exact-static-web`)
         // execute Format-6 `FRAMES_FORMAT_DIGEST` framed components natively (`LLP 1243.002` D2/D3).
         // Collection-port builds still keep components inline inside `CollectionPlan` (via
