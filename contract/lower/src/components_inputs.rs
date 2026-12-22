@@ -135,9 +135,11 @@ pub(crate) fn shared_inputs<'a>(
                 .and_then(|tag| tag.positional)
                 .is_some_and(|prop| match values::prop_syntax(tag, prop) {
                     PropSyntax::Value => false,
-                    PropSyntax::Symbol => !crate::components_frames::is_non_literal_symbol_expr(
-                        value, &props, &derives,
-                    ),
+                    PropSyntax::Symbol => {
+                        !crate::components_frames::is_non_literal_symbol_expr(
+                            value, &props, &derives,
+                        ) && !crate::components_frames::no_symbol_literal_in_uses(file, &c.name, value)
+                    }
                     _ => true,
                 })
                 && reads_input(value)

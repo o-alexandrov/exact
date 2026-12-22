@@ -116,6 +116,9 @@ pub(crate) struct Compiled<'a> {
     pub(crate) active_def: Option<ComponentDefsId>,
     /// Each lowered declaration's name tables, for choices compiled after it.
     mappings: BTreeMap<u32, Mappings<'a>>,
+    /// The root's lowered slot IDs while lowering component bodies (so root-provided
+    /// injects like `frameClock` resolve to the exact `SlotsId` in `self.b.plan().slots`).
+    root_slots: Vec<SlotsId>,
 }
 
 impl<'a> Compiled<'a> {
@@ -505,6 +508,7 @@ impl<'a> Lowerer<'a> {
     pub(crate) fn lower_component_bodies(&mut self) -> Result<(), LowerError> {
         let mut root = Mappings::new(self.root);
         self.swap_mappings(&mut root);
+        self.components.root_slots = root.slots.clone();
         let flags = (self.menu_parent, self.button_context);
         // Each call can put the body in a different element.
         let flex = self.parent_horizontal_flex.take();
@@ -514,6 +518,7 @@ impl<'a> Lowerer<'a> {
         self.parent_horizontal_flex = flex;
         self.labels = labels;
         self.components.active_def = None;
+        self.components.root_slots.clear();
         self.swap_mappings(&mut root);
         lowered
     }
@@ -755,6 +760,26 @@ impl<'a> Lowerer<'a> {
             .get(&(name.to_owned(), span, popover))
             .map(|&context| ContextKey { style, ..context })
             .and_then(|context| self.components.defs.get(&(name.to_owned(), context)))
+            .or_else(|| {
+                self.components.defs.get(&(
+                    name.to_owned(),
+                    crate::components::ContextKey {
+                        popover_child: popover,
+                        a11y_merged: false,
+                        style,
+                    },
+                ))
+            })
+            .or_else(|| {
+                self.components.defs.get(&(
+                    name.to_owned(),
+                    crate::components::ContextKey {
+                        popover_child: false,
+                        a11y_merged: false,
+                        style,
+                    },
+                ))
+            })
         else {
             return err(
                 "lower-uninlined-use",
@@ -775,14 +800,80 @@ impl<'a> Lowerer<'a> {
             .zip(&props)
             .filter(|(_, row)| row.is_some())
         {
-            let Some(arg) = args.iter().find(|a| a.name == prop.name) else {
+            if let Some(arg) = args.iter().find(|a| a.name == prop.name) {
+                codes.push(self.expr_code(&arg.value, scope, locals)?);
+            } else if component.injects.iter().any(|inj| inj.name == prop.name) {
+                // Nested use inside a framed body: forward from parent's own inject/provide
+                // or read the root's provided state slot directly.
+                if scope.lookup(&prop.name).is_some() {
+                    let ident = Expr::Ident(prop.name.clone(), span);
+                    codes.push(self.expr_code(&ident, scope, locals)?);
+                } else if let Some(slot_expr) = self
+                    .root
+                    .provides
+                    .iter()
+                    .find(|p| p.name == prop.name)
+                    .map(|p| &p.expr)
+                {
+                    let inner = match slot_expr {
+                        Expr::Typed(e, ..) => e.as_ref(),
+                        other => other,
+                    };
+                    if let Expr::Ident(sname, _) = inner {
+                        if let Some((contract_types::Ref::Slot(si), _)) =
+                            self.sharing.root_scope.lookup(sname)
+                        {
+                            let slot_id = self
+                                .components
+                                .root_slots
+                                .get(si as usize)
+                                .copied()
+                                .unwrap_or(exact_plan::SlotsId(si));
+                            let mut asm = exact_plan::asm::Asm::default();
+                            asm.load_slot(slot_id);
+                            codes.push(self.b.code(asm));
+                        } else {
+                            return err(
+                                "lower-missing-prop",
+                                format!("missing prop `{}` on `{name}`", prop.name),
+                                span,
+                            );
+                        }
+                    } else {
+                        return err(
+                            "lower-missing-prop",
+                            format!("missing prop `{}` on `{name}`", prop.name),
+                            span,
+                        );
+                    }
+                } else if let Some((contract_types::Ref::Slot(si), _)) =
+                    self.sharing.root_scope.lookup(&prop.name)
+                {
+                    // Root `provide` bindings are consumed during syntax expansion, so the
+                    // root's own state slot with the same name is looked up via `root_scope`.
+                    let slot_id = self
+                        .components
+                        .root_slots
+                        .get(si as usize)
+                        .copied()
+                        .unwrap_or(exact_plan::SlotsId(si));
+                    let mut asm = exact_plan::asm::Asm::default();
+                    asm.load_slot(slot_id);
+                    codes.push(self.b.code(asm));
+                } else {
+                    return err(
+                        "lower-missing-prop",
+                        format!("missing prop `{}` on `{name}`", prop.name),
+                        span,
+                    );
+                }
+            } else {
                 return err(
                     "lower-missing-prop",
                     format!("missing prop `{}` on `{name}`", prop.name),
                     span,
                 );
-            };
-            codes.push(self.expr_code(&arg.value, scope, locals)?);
+            }
         }
         if grouped {
             let group = fieldset::condition(scope, span).unwrap_or(Expr::Bool(false, span));
@@ -805,7 +896,15 @@ impl<'a> Lowerer<'a> {
             if aid.is_none() {
                 continue;
             }
-            let Some(arg) = args.iter().find(|a| a.name == prop.name) else {
+            let forwarded;
+            let (arg_val, arg_span) = if let Some(arg) = args.iter().find(|a| a.name == prop.name) {
+                (&arg.value, arg.span)
+            } else if component.injects.iter().any(|inj| inj.name == prop.name)
+                && self.action_names.contains_key(prop.name.as_str())
+            {
+                forwarded = Expr::Ident(prop.name.clone(), span);
+                (&forwarded, span)
+            } else {
                 return err(
                     "lower-missing-prop",
                     format!("missing action prop `{}` on `{name}`", prop.name),
@@ -813,7 +912,7 @@ impl<'a> Lowerer<'a> {
                 );
             };
             let Some((aname, curried_exprs)) =
-                crate::components_frames::split_action_arg(&arg.value)
+                crate::components_frames::split_action_arg(arg_val)
             else {
                 return err(
                     "lower-action-prop",
@@ -821,14 +920,14 @@ impl<'a> Lowerer<'a> {
                         "action prop `{}` on `{name}` must name an action or `action(args)`",
                         prop.name
                     ),
-                    arg.span,
+                    arg_span,
                 );
             };
             let Some(&ai) = self.action_names.get(aname) else {
                 return err(
                     "lower-unknown-action",
                     format!("`{aname}` is not an action in scope"),
-                    arg.span,
+                    arg_span,
                 );
             };
             let target = self.actions[ai];
