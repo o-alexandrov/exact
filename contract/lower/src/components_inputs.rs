@@ -139,6 +139,7 @@ pub(crate) fn shared_inputs<'a>(
                         !crate::components_frames::is_non_literal_symbol_expr(
                             value, &props, &derives,
                         ) && !crate::components_frames::no_symbol_literal_in_uses(file, &c.name, value)
+                            && !crate::components_frames::is_platform_dead_in_view(file, c, node)
                     }
                     _ => true,
                 })
