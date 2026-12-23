@@ -398,7 +398,8 @@ pub fn spawn_ios_emit_for_dir(app_dir: &Path, out: &Path) {
         let mut session = contract::CompileSession::new();
         let entry = app_dir.join("app.contract");
         match session.compile_path_ported_for_target(&entry, "ios") {
-            Ok(contract::PortCompiled::Ordinary(ios_plan, ios_map)) => {
+            Ok(contract::PortCompiled::Ordinary(mut ios_plan, ios_map)) => {
+                ios_map.select_native_scroll_views(&mut ios_plan, "ios", |_, _| ());
                 let tmp_plan = out.join("ios.plan.tmp");
                 if std::fs::write(&tmp_plan, ios_plan.encode()).is_ok() {
                     let _ = std::fs::rename(&tmp_plan, out.join("ios.plan"));
