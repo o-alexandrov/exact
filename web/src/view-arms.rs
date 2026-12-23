@@ -547,7 +547,14 @@ pub(super) fn regions(
                 if scope.flat && !plan.facts.development && scope.uses_route_frames(plan) {
                     inner.enclosing_list = inputs.clone();
                 }
-                *body = Some(super::nested(plan, None, Some(a), census, inner, split)?);
+                #[cfg(not(test))]
+                let cached = census.preemitted_arms.remove(&a);
+                #[cfg(test)]
+                let cached: Option<String> = None;
+                *body = Some(match cached {
+                    Some(pre) => pre,
+                    None => super::nested(plan, None, Some(a), census, inner, split)?,
+                });
             }
         }
         if census.literal_regions && arms.iter().all(|(arm, _)| arm.is_none()) {

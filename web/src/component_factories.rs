@@ -28,7 +28,103 @@ use exact_core_engine::style_snapshot::SsrOccurrence;
 use exact_kernel_style::StyleId;
 use exact_plan::{BindingsRow, ComponentUsesId, DerivesId, Opcode, TypeKind};
 
-/// Pre-emit all framed `component_defs` in parallel during `--dev` builds.
+#[cfg(not(test))]
+enum ParallelWork {
+    Def(usize),
+    Arm(exact_plan::ArmsId),
+}
+
+#[cfg(not(test))]
+fn collect_parallel_arms(
+    plan: &Plan,
+    census: &Census,
+    weights: &mut [u32],
+    parent: Option<exact_plan::NodesId>,
+    arm: Option<exact_plan::ArmsId>,
+    def_arms: &std::collections::HashSet<u32>,
+) -> u32 {
+    let mut w = 0u32;
+    let (nodes, regions, uses, _) = plan.children_all(parent, arm);
+    w += (nodes.len() + uses.len()) as u32;
+    for &nid in nodes {
+        let node = plan.node(exact_plan::NodesId(nid as u32));
+        w += collect_parallel_arms(
+            plan,
+            census,
+            weights,
+            Some(exact_plan::NodesId(nid as u32)),
+            node.arm,
+            def_arms,
+        );
+    }
+    let dead = crate::bindings::dead_length_arms(plan);
+    for &rid in regions {
+        let region = &plan.regions[rid];
+        let selected = plan.route_arm(rid as u32);
+        for (n, a) in region.arms.iter().enumerate() {
+            if def_arms.contains(&a.0)
+                || !plan.baked_arm(a)
+                || dead.contains(&a)
+                || selected.is_some_and(|s| s != n)
+            {
+                continue;
+            }
+            let aw = collect_parallel_arms(plan, census, weights, None, Some(a), def_arms);
+            weights[a.0 as usize] = aw;
+            w += aw;
+        }
+    }
+    w
+}
+
+#[cfg(not(test))]
+fn pick_disjoint_arms(
+    plan: &Plan,
+    weights: &[u32],
+    parent: Option<exact_plan::NodesId>,
+    arm: Option<exact_plan::ArmsId>,
+    def_arms: &std::collections::HashSet<u32>,
+    min_w: u32,
+    max_w: u32,
+    out: &mut Vec<(u32, exact_plan::ArmsId)>,
+) {
+    let (nodes, regions, _, _) = plan.children_all(parent, arm);
+    for &nid in nodes {
+        let node = plan.node(exact_plan::NodesId(nid as u32));
+        pick_disjoint_arms(
+            plan,
+            weights,
+            Some(exact_plan::NodesId(nid as u32)),
+            node.arm,
+            def_arms,
+            min_w,
+            max_w,
+            out,
+        );
+    }
+    let dead = crate::bindings::dead_length_arms(plan);
+    for &rid in regions {
+        let region = &plan.regions[rid];
+        let selected = plan.route_arm(rid as u32);
+        for (n, a) in region.arms.iter().enumerate() {
+            if def_arms.contains(&a.0)
+                || !plan.baked_arm(a)
+                || dead.contains(&a)
+                || selected.is_some_and(|s| s != n)
+            {
+                continue;
+            }
+            let aw = weights[a.0 as usize];
+            if aw >= min_w && aw <= max_w {
+                out.push((aw, a));
+            } else if aw > max_w {
+                pick_disjoint_arms(plan, weights, None, Some(a), def_arms, min_w, max_w, out);
+            }
+        }
+    }
+}
+
+/// Pre-emit framed `component_defs` and large disjoint root view arms in parallel during `--dev` builds.
 #[cfg(not(test))]
 pub(crate) fn parallel_preemit_defs(
     plan: &Plan,
@@ -38,26 +134,77 @@ pub(crate) fn parallel_preemit_defs(
     emit_body: fn(&Plan, exact_plan::ArmsId, &mut Census, &Scope, bool) -> Result<String, String>,
 ) -> Result<(), String> {
     let n = plan.component_defs.len();
-    if n < 16 || !census.development || census.paint.is_some() || !census.sites.is_empty() {
+    if !census.development || census.paint.is_some() || !census.sites.is_empty() {
         return Ok(());
     }
+    let tx_const_map: std::collections::BTreeMap<u32, String> =
+        (*plan.facts.tx_constant_derives).clone();
     let threads = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(1)
         .min(8)
-        .min(n / 8)
         .max(1);
     if threads <= 1 {
         return Ok(());
     }
+
+    let mut work: Vec<(u32, ParallelWork)> = Vec::new();
+    let mut def_arms = std::collections::HashSet::with_capacity(n);
+    for (idx, d) in plan.component_defs.iter().enumerate() {
+        def_arms.insert(d.arm.0);
+        work.push((12, ParallelWork::Def(idx)));
+    }
+    let can_split_arms = !split
+        && !census.literal_regions
+        && !census.shared_region_url
+        && !plan.facts.tx_split
+        && !census.region_template
+        && plan.nodes.len() >= 200;
+    if can_split_arms {
+        let mut weights = vec![0u32; plan.arms.len()];
+        let total = collect_parallel_arms(plan, census, &mut weights, None, None, &def_arms);
+        if total >= 200 {
+            let max_w = (total / (threads as u32)).max(60);
+            let min_w = 24u32;
+            let mut picked = Vec::new();
+            pick_disjoint_arms(plan, &weights, None, None, &def_arms, min_w, max_w, &mut picked);
+            if std::env::var_os("EXACT_DEV_PROFILE").is_some() {
+                eprintln!(
+                    "[exact-profile]       parallel_preemit: {} defs + {} arms (total_w={total}, threads={threads})",
+                    n,
+                    picked.len()
+                );
+            }
+            for (w, a) in picked {
+                work.push((w, ParallelWork::Arm(a)));
+            }
+        }
+    }
+    if work.len() < 8 {
+        return Ok(());
+    }
+    // LPT scheduling: assign heaviest items first to the lightest worker bucket.
+    work.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut buckets: Vec<Vec<ParallelWork>> = (0..threads).map(|_| Vec::new()).collect();
+    let mut bucket_loads = vec![0u64; threads];
+    for (w, item) in work {
+        let best = bucket_loads
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, load)| *load)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        bucket_loads[best] += u64::from(w.max(1));
+        buckets[best].push(item);
+    }
+
     let all_defs: std::collections::BTreeSet<u32> = (0..n as u32).collect();
     let raw: &exact_plan::Plan = plan;
     let facts_maker = plan.facts.worker();
     let census_maker = census.worker();
     let flat_view = plan.facts.flat_view.get();
-    if !plan.facts.viewport_bake.is_empty() || !plan.facts.tx_constant_derives.is_empty() {
-        return Ok(());
-    }
+    let binding_graph = plan.facts.binding_graph.get();
+    let derive_cache = plan.facts.derive_cache.get();
     let route_inputs = plan.facts.route_inputs.clone();
     let route_arms = plan.facts.route_arms.clone();
     let live_style_choice = plan.facts.live_style_choice;
@@ -68,70 +215,111 @@ pub(crate) fn parallel_preemit_defs(
     let scope_instances = scope.instances;
     let scope_qualified_keys = scope.qualified_keys;
     let scope_guarded_resource = scope.guarded_resource;
-    let chunk = n.div_ceil(threads);
     let results: Vec<Result<_, String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                let start = t * chunk;
-                let end = ((t + 1) * chunk).min(n);
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .enumerate()
+            .map(|(t, items)| {
                 let route_inputs = route_inputs.clone();
                 let route_arms = route_arms.clone();
+                let tx_const_map = tx_const_map.clone();
                 let all_defs = &all_defs;
                 std::thread::Builder::new()
                     .stack_size(16 * 1024 * 1024)
                     .spawn_scoped(s, move || -> Result<_, String> {
                         let mut local_facts = facts_maker();
                         local_facts.flat_view.set(flat_view);
+                        local_facts.binding_graph.set(binding_graph);
+                        local_facts.derive_cache.set(derive_cache);
                         local_facts.route_inputs = route_inputs;
                         local_facts.route_arms = route_arms;
+                        if !tx_const_map.is_empty() {
+                            local_facts.tx_constant_derives =
+                                crate::plan::ConstantDerives::new(tx_const_map);
+                        }
                         local_facts.live_style_choice = live_style_choice;
                         local_facts.live_length = live_length;
                         local_facts.embed_non_doc.set(embed_non_doc);
                         let local_plan = Plan::with_facts(raw, local_facts);
                         let mut local_census = census_maker(t);
                         local_census.view_functions =
-                            crate::shapes::ViewFunctions::with_prefix(format!("d{t}_"));
+                            crate::shapes::ViewFunctions::with_prefix(format!("w{t}_"));
                         local_census.emitted_component_defs = all_defs.clone();
-                        for idx in start..end {
-                            let def_id = exact_plan::ComponentDefsId(idx as u32);
-                            let def = local_plan.component_def(def_id);
-                            let df = local_plan.def_frame(def_id);
-                            let has_props = !def.props.is_empty();
-                            let has_actions = df.is_some_and(|f| !f.action_props.is_empty());
-                            let has_slot = local_plan
-                                .component_slots
-                                .iter()
-                                .any(|sl| sl.def == def_id);
-                            let carrier_region = local_plan.arm(def.arm).region.0;
-                            let mut def_scope = Scope::default();
-                            def_scope.turns = scope_turns;
-                            def_scope.flat = scope_flat;
-                            def_scope.instances =
-                                scope_instances || df.is_some_and(|f| f.slots.len > 0);
-                            def_scope.qualified_keys = scope_qualified_keys;
-                            def_scope.guarded_resource = scope_guarded_resource;
-                            def_scope.component_def =
-                                Some((idx as u32, def.props.start, def.props.len, carrier_region));
-                            def_scope.component_def_has_actions = has_actions;
-                            def_scope.component_def_has_slot = has_slot;
-                            def_scope = def_scope.with(None, None, false).in_region(carrier_region);
-                            let body =
-                                emit_body(&local_plan, def.arm, &mut local_census, &def_scope, split)?;
-                            let timers =
-                                def_timers(&local_plan, def_id, &def_scope, &mut local_census)?;
-                            let body = if timers.is_empty() {
-                                format!("return {body}")
-                            } else {
-                                format!("const $view={body};{timers}return $view")
-                            };
-                            let mut params = String::from("k");
-                            params.push_if(has_props, ",$p");
-                            params.push_if(has_actions, ",$f");
-                            params.push_if(has_slot, ",$s");
-                            let factory = format!("_c{idx}");
-                            local_census
-                                .view_functions
-                                .declare_named(&factory, &params, &body);
+                        let mut local_arms: Vec<(exact_plan::ArmsId, String)> = Vec::new();
+                        for item in items {
+                            match item {
+                                ParallelWork::Def(idx) => {
+                                    let def_id = exact_plan::ComponentDefsId(idx as u32);
+                                    let def = local_plan.component_def(def_id);
+                                    let df = local_plan.def_frame(def_id);
+                                    let has_props = !def.props.is_empty();
+                                    let has_actions = df.is_some_and(|f| !f.action_props.is_empty());
+                                    let has_slot = local_plan
+                                        .component_slots
+                                        .iter()
+                                        .any(|sl| sl.def == def_id);
+                                    let carrier_region = local_plan.arm(def.arm).region.0;
+                                    let mut def_scope = Scope::default();
+                                    def_scope.turns = scope_turns;
+                                    def_scope.flat = scope_flat;
+                                    def_scope.instances =
+                                        scope_instances || df.is_some_and(|f| f.slots.len > 0);
+                                    def_scope.qualified_keys = scope_qualified_keys;
+                                    def_scope.guarded_resource = scope_guarded_resource;
+                                    def_scope.component_def = Some((
+                                        idx as u32,
+                                        def.props.start,
+                                        def.props.len,
+                                        carrier_region,
+                                    ));
+                                    def_scope.component_def_has_actions = has_actions;
+                                    def_scope.component_def_has_slot = has_slot;
+                                    def_scope =
+                                        def_scope.with(None, None, false).in_region(carrier_region);
+                                    let body = emit_body(
+                                        &local_plan,
+                                        def.arm,
+                                        &mut local_census,
+                                        &def_scope,
+                                        split,
+                                    )?;
+                                    let timers = def_timers(
+                                        &local_plan,
+                                        def_id,
+                                        &def_scope,
+                                        &mut local_census,
+                                    )?;
+                                    let body = if timers.is_empty() {
+                                        format!("return {body}")
+                                    } else {
+                                        format!("const $view={body};{timers}return $view")
+                                    };
+                                    let mut params = String::from("k");
+                                    params.push_if(has_props, ",$p");
+                                    params.push_if(has_actions, ",$f");
+                                    params.push_if(has_slot, ",$s");
+                                    let factory = format!("_c{idx}");
+                                    local_census
+                                        .view_functions
+                                        .declare_named(&factory, &params, &body);
+                                }
+                                ParallelWork::Arm(arm_id) => {
+                                    let mut arm_scope = Scope::at_arm(&local_plan, Some(arm_id));
+                                    arm_scope.turns = scope_turns;
+                                    arm_scope.flat = scope_flat;
+                                    arm_scope.instances = scope_instances;
+                                    arm_scope.qualified_keys = scope_qualified_keys;
+                                    arm_scope.guarded_resource = scope_guarded_resource;
+                                    let body = emit_body(
+                                        &local_plan,
+                                        arm_id,
+                                        &mut local_census,
+                                        &arm_scope,
+                                        split,
+                                    )?;
+                                    local_arms.push((arm_id, body));
+                                }
+                            }
                         }
                         let view_fns = std::mem::take(&mut local_census.view_functions);
                         let mode_css = std::mem::take(&mut local_census.mode_css);
@@ -149,14 +337,15 @@ pub(crate) fn parallel_preemit_defs(
                             local_insets,
                             paired_paint,
                             delta,
+                            local_arms,
                         ))
                     })
-                    .expect("spawn def worker")
+                    .expect("spawn view worker")
             })
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().expect("def worker panicked"))
+            .map(|h| h.join().expect("view worker panicked"))
             .collect()
     });
     for res in results {
@@ -169,6 +358,7 @@ pub(crate) fn parallel_preemit_defs(
             local_insets,
             paired_paint,
             delta,
+            local_arms,
         ) = res?;
         plan.facts.merge_view_worker_delta(local_facts);
         census.view_functions.merge_from(view_fns);
@@ -178,6 +368,9 @@ pub(crate) fn parallel_preemit_defs(
         census.local_insets = census.local_insets.max(local_insets);
         census.paired_paint |= paired_paint;
         census.merge_worker(delta, 0);
+        for (arm_id, body) in local_arms {
+            census.preemitted_arms.insert(arm_id, body);
+        }
     }
     census.emitted_component_defs.extend(0..n as u32);
     Ok(())
