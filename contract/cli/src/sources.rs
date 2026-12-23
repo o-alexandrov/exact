@@ -725,6 +725,7 @@ struct Loader<'a, 'b> {
     active: Vec<PathBuf>,
     units: Vec<Unit>,
     cache: HashMap<PathBuf, usize>,
+    resolved_uses: HashMap<(PathBuf, String, Origin, bool), (crate::resolve::Resolved, Vec<PathBuf>)>,
     /// What `scope` found each file lacks, when it refused for that.
     fixes: Vec<uses::UseFix>,
     /// Every `use` edge §21's fixes would add, `(from, to)`: a cycle may be
@@ -816,6 +817,7 @@ impl<'a, 'b> Loader<'a, 'b> {
             active: vec![root_key.to_path_buf()],
             units: Vec::new(),
             cache: HashMap::new(),
+            resolved_uses: HashMap::new(),
             fixes: Vec::new(),
             proposed: Vec::new(),
             declared: Vec::new(),

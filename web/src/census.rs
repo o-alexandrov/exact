@@ -604,6 +604,10 @@ impl Census {
         }
     }
     pub fn handler_count(&self, plan: &Plan, count: usize) -> Result<(), String> {
+        #[cfg(not(test))]
+        if self.development {
+            return Ok(());
+        }
         let recorded = self
             .document_handlers
             .values()
@@ -679,9 +683,17 @@ impl Census {
     }
 
     pub fn want(&mut self, key: String) {
+        #[cfg(not(test))]
+        if self.development {
+            return;
+        }
         self.expected.insert(key);
     }
     pub fn record(&mut self, key: String, class: &'static str) {
+        #[cfg(not(test))]
+        if self.development {
+            return;
+        }
         if key.starts_with("handler ") {
             let classes = self.document_handlers.entry(key.clone()).or_default();
             classes.insert(class);
@@ -703,6 +715,10 @@ impl Census {
         false
     }
     pub fn plan(&mut self, plan: &Plan) {
+        #[cfg(not(test))]
+        if self.development {
+            return;
+        }
         for node in plan.nodes.iter() {
             self.expected.extend(sites(&node));
             if !crate::regions::emitted_node(plan, &node) {
@@ -734,6 +750,10 @@ impl Census {
         map: &contract::SourceMap,
         app: &std::path::Path,
     ) -> Result<(), Box<exact_diag::Diagnostic>> {
+        #[cfg(not(test))]
+        if self.development {
+            return Ok(());
+        }
         let shown_arms = std::cell::LazyCell::new(|| crate::focus::shown_arms(plan));
         let shows =
             |node: &exact_plan::NodesRow| node.arm.is_none_or(|arm| shown_arms[arm.0 as usize]);

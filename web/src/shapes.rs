@@ -29,6 +29,54 @@ pub(crate) struct Shapes {
 /// The environment keeps version inputs first and the lexical frame at the end.
 /// Slots in the session stay live. Items, indices and the instance key keep
 /// the values they had when the view prepared the record.
+fn fast_referenced_names(body: &str, candidates: &[&str]) -> Vec<String> {
+    let bytes = body.as_bytes();
+    let is_id_start = |b: u8| b.is_ascii_alphabetic() || b == b'_' || b == b'$';
+    let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut found = Vec::new();
+    let mut i = 0;
+    let mut prev_dot = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_dot = false;
+            continue;
+        }
+        if is_id_start(b) {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_id_cont(bytes[i]) {
+                i += 1;
+            }
+            if !prev_dot {
+                let ident = &body[start..i];
+                if candidates.contains(&ident) && !found.iter().any(|s: &String| s == ident) {
+                    found.push(ident.to_owned());
+                }
+            }
+            prev_dot = false;
+            continue;
+        }
+        prev_dot = b == b'.';
+        i += 1;
+    }
+    found.sort();
+    found
+}
+
 #[derive(Default)]
 pub(crate) struct ViewFunctions {
     bodies: Vec<String>,
@@ -164,7 +212,7 @@ impl ViewFunctions {
         locals.extend((0..params).map(|i| format!("p{i}")));
         let mut names = vec!["e", "k", "$ids", crate::window_mode::argument(plan)];
         names.extend(locals.iter().map(String::as_str));
-        let params = crate::chunk_api::missing_session_helpers(body, &names)?.join(",");
+        let params = fast_referenced_names(body, &names).join(",");
         Ok(format!("{}({params});", self.declare(&params, body)))
     }
 
