@@ -437,6 +437,8 @@ fn lower_expanded<'a>(
     let env_census = crate::components_census::env_enabled();
     let mut census = (env_census || options.capture_framing_census)
         .then(|| crate::FramingCensus::new(checked.file));
+    let prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
+    let t_sel = prof.then(std::time::Instant::now);
     let mut admit = |checked: &Checked<'_>,
                      expanded: &contract_syntax::Expanded,
                      census: Option<&mut crate::FramingCensus>,
@@ -521,6 +523,10 @@ fn lower_expanded<'a>(
             )?;
         }
     }
+    if let Some(t) = t_sel {
+        eprintln!("[exact-profile]   lower.selective_prepare: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let t_lws = prof.then(std::time::Instant::now);
     // Collection origins keep both arms.
     let ordinary = origin.is_none();
     let excluded = full_ex.folded_arms || full_ex.decided_arms;
@@ -588,6 +594,9 @@ fn lower_expanded<'a>(
         #[cfg(test)]
         None,
     );
+    if let Some(t) = t_lws {
+        eprintln!("[exact-profile]   lower.lower_with_sites: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     let expand = |o: &LowerOptions| !cx.apart.is_empty() || cx.in_box.len() > o.in_box.len();
     if let Some(mut options) = again.filter(expand) {
         options.in_box.append(&mut cx.in_box);

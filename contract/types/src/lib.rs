@@ -1089,7 +1089,12 @@ fn check_with_sites(
     posts::check_targets(file, &types.shapes.ambiguous, &mut sink);
     // Each component's calls of its own actions, expanded in its own scope
     // before any body is checked (LLP 1089 D7): a child's body holds them.
+    let prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
+    let t_step = prof.then(std::time::Instant::now);
     let (mut called, refused) = contract_syntax::inline::calls::expand_file(file);
+    if let Some(t) = t_step {
+        eprintln!("[exact-profile]   types.calls_expand_file: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     if !refused.is_empty() {
         for e in refused {
             sink.push(TypeError::new(e.id, e.message, e.span));
@@ -1097,8 +1102,12 @@ fn check_with_sites(
         // Unexpanded action calls still look like unknown host commands.
         return (Err(sink.errors), sink.holes);
     }
+    let t_step = prof.then(std::time::Instant::now);
     vnext::check_children(&called, &mut types, &mut sink);
     prop_defaults::check(&mut called, &mut types, &mut sink);
+    if let Some(t) = t_step {
+        eprintln!("[exact-profile]   types.check_children ({} comps): {:.1}ms", called.components.len(), t.elapsed().as_secs_f64() * 1000.0);
+    }
     // The root is checked against its inlined view, so a handler's real call
     // site (behind a child's prop) types the action's parameters.
     // The expanded root (LLP 1017 P4c): the inlined view plus every stateful
@@ -1108,6 +1117,7 @@ fn check_with_sites(
     // Classify strictly closed-interface components that can stay unexpanded during frontend
     // checking (`LLP 1243.002` D4 / Wave 4), preventing O(2^D) slot blowup and O(U * |C|)
     // expansion cost before lowering.
+    let t_step = prof.then(std::time::Instant::now);
     let unexpanded = if allow_unexpanded && sink.errors.is_empty() {
         closed::select_unexpanded(&called, &types)
     } else {
@@ -1120,6 +1130,9 @@ fn check_with_sites(
     } else {
         contract_syntax::inline::expand_checked_for_verification(&called)
     };
+    if let Some(t) = t_step {
+        eprintln!("[exact-profile]   types.expand_checked (unexpanded={}): {:.1}ms", unexpanded.len(), t.elapsed().as_secs_f64() * 1000.0);
+    }
     for e in refused {
         sink.push(TypeError::new(e.id, e.message, e.span));
     }
@@ -1138,7 +1151,12 @@ fn check_with_sites(
     if called.components.len() > 1 || !called.components[0].injects.is_empty() {
         types.shapes.expanded_comparison = Some(Arc::default());
     }
+    let t_step = prof.then(std::time::Instant::now);
     let independent = vnext::check_root(file, &mut types, &expanded, &mut sink);
+    if let Some(t) = t_step {
+        eprintln!("[exact-profile]   types.check_root: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let t_step = prof.then(std::time::Instant::now);
     types.components[0].surfaces = sink.surfaces.take().unwrap_or_default();
     enums::check_authored_root(&called, &expanded, &mut types, &mut sink);
     persist::check(file, &types, &expanded, &mut sink);
@@ -1151,6 +1169,9 @@ fn check_with_sites(
     // What lowering lowers: each caller's names renamed apart from what its
     // callees read, after the checks spoke in the author's (LLP 1089 D7).
     contract_syntax::hygiene(&mut expanded, file);
+    if let Some(t) = t_step {
+        eprintln!("[exact-profile]   types.check_file_and_hygiene: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     let holes = sink.holes;
     if sink.errors.is_empty() {
         selection::drop_unread_fields(&mut types.shapes);
