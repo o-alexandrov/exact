@@ -1385,6 +1385,10 @@ fn compile_file_as_shared<'a>(
         record_reads: cache_key.is_some(),
         in_box: Default::default(),
         target_platform: cx.target_platform.clone(),
+        admit_dropped_hint: matches!(capture, CaptureSites::Publication { omissions: true })
+            .then(|| cx.cache.as_deref().map(|c| c.last_admit_dropped.clone()))
+            .flatten()
+            .unwrap_or_default(),
     };
     let mut captured = contract_lower::LowerCapture::default();
     let dev_fast = matches!(capture, CaptureSites::Publication { omissions: true });
@@ -1515,6 +1519,7 @@ fn compile_file_as_shared<'a>(
     if let (Some(key), Ok((LoweredPlan::Ordinary(plan), sites))) = (cache_key, &result) {
         if let (Some(cache), Some(reads)) = (cx.cache.as_deref_mut(), captured.reads.take()) {
             cache.last_framed = std::mem::take(&mut captured.fully_framed);
+            cache.last_admit_dropped = std::mem::take(&mut captured.admit_dropped);
             cache.lowered = Some(Box::new(crate::cache::Lowered {
                 file: authored.clone(),
                 key,
