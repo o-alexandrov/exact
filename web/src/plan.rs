@@ -727,6 +727,7 @@ impl Facts {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct ViewWorkerDelta {
     expr_helpers: crate::expr::Helpers,
     flags: [bool; 25],
