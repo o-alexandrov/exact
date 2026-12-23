@@ -163,8 +163,8 @@ pub(crate) fn parallel_preemit_defs(
         let mut weights = vec![0u32; plan.arms.len()];
         let total = collect_parallel_arms(plan, census, &mut weights, None, None, &def_arms);
         if total >= 200 {
-            let max_w = (total / (threads as u32)).max(60);
-            let min_w = 24u32;
+            let max_w = (total / (threads as u32 * 3)).max(36);
+            let min_w = 18u32;
             let mut picked = Vec::new();
             pick_disjoint_arms(plan, &weights, None, None, &def_arms, min_w, max_w, &mut picked);
             if std::env::var_os("EXACT_DEV_PROFILE").is_some() {
@@ -197,6 +197,16 @@ pub(crate) fn parallel_preemit_defs(
         buckets[best].push(item);
     }
 
+    let shared_ink = plan
+        .facts
+        .ink_boundaries
+        .get_or_init(|| crate::mode::ink_reach(plan).map(std::sync::Arc::new))
+        .as_ref()
+        .map_err(Clone::clone)?
+        .clone();
+    let shared_dead_length = crate::bindings::dead_length_arms(plan).clone();
+    let shared_outlet = crate::resource_heading::outlet_key(plan);
+    let _ = plan.children_all(None, None);
     let all_defs: std::collections::BTreeSet<u32> = (0..n as u32).collect();
     let raw: &exact_plan::Plan = plan;
     let facts_maker = plan.facts.worker();
@@ -222,6 +232,8 @@ pub(crate) fn parallel_preemit_defs(
                 let route_inputs = route_inputs.clone();
                 let route_arms = route_arms.clone();
                 let tx_const_map = tx_const_map.clone();
+                let shared_ink = shared_ink.clone();
+                let shared_dead_length = shared_dead_length.clone();
                 let all_defs = &all_defs;
                 std::thread::Builder::new()
                     .stack_size(16 * 1024 * 1024)
@@ -230,6 +242,9 @@ pub(crate) fn parallel_preemit_defs(
                         local_facts.flat_view.set(flat_view);
                         local_facts.binding_graph.set(binding_graph);
                         local_facts.derive_cache.set(derive_cache);
+                        let _ = local_facts.ink_boundaries.set(Ok(shared_ink));
+                        let _ = local_facts.dead_length_arms.set(shared_dead_length);
+                        let _ = local_facts.outlet_key.set(shared_outlet);
                         local_facts.route_inputs = route_inputs;
                         local_facts.route_arms = route_arms;
                         if !tx_const_map.is_empty() {
