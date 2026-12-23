@@ -79,6 +79,7 @@ fn fast_referenced_names(body: &str, candidates: &[&str]) -> Vec<String> {
 
 #[derive(Default)]
 pub(crate) struct ViewFunctions {
+    prefix: String,
     bodies: Vec<String>,
     interned: HashMap<(String, String), String>,
     action_uses: Option<HashMap<exact_plan::Code, usize>>,
@@ -131,9 +132,33 @@ impl ViewFunctions {
         self.bodies.extend(declarations);
     }
 
+    pub fn with_prefix(prefix: String) -> Self {
+        Self {
+            prefix,
+            ..Self::default()
+        }
+    }
+
+    pub fn merge_from(&mut self, other: Self) {
+        if other.retained && !self.retained {
+            self.retained = true;
+            self.bodies.extend(other.bodies);
+        } else if other.retained && self.retained {
+            let retained_decl = crate::tokens::retained(true);
+            for b in other.bodies {
+                if b != retained_decl {
+                    self.bodies.push(b);
+                }
+            }
+        } else {
+            self.bodies.extend(other.bodies);
+        }
+        self.literals |= other.literals;
+    }
+
     pub fn constant(&mut self, value: &str, template: Option<&mut String>) -> String {
         let prefix = template.as_ref().map_or("j", |_| "routeMemberTable");
-        let name = format!("{prefix}{}", self.bodies.len());
+        let name = format!("{prefix}{}{}", self.prefix, self.bodies.len());
         let declaration = format!("const {name}={value};");
         if let Some(template) = template {
             template.push_str(&declaration);
@@ -147,7 +172,7 @@ impl ViewFunctions {
         if let Some(existing) = self.interned.get(&key) {
             return existing.clone();
         }
-        let name = format!("j{}", self.bodies.len());
+        let name = format!("j{}{}", self.prefix, self.bodies.len());
         self.declare_named(&name, params, body);
         self.interned.insert(key, name.clone());
         name

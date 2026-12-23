@@ -560,6 +560,116 @@ impl Facts {
         )
     }
 
+    pub(crate) fn into_view_worker_delta(self) -> ViewWorkerDelta {
+        let live = self.live_rows.into_inner();
+        ViewWorkerDelta {
+            expr_helpers: self.expr_helpers.get(),
+            flags: [
+                self.expr_finite.get(),
+                self.list_maximum.get(),
+                self.view_each.get(),
+                self.covered_regions.get(),
+                self.member_collection.get(),
+                self.member_version.get(),
+                self.visit_resource_inputs.get(),
+                self.binding_graph.get(),
+                self.derive_cache.get(),
+                self.route_href.get(),
+                self.fragment_href.get(),
+                self.route_encode.get(),
+                self.embed_non_doc.get(),
+                self.dynamic_setter.get(),
+                self.transition_css.get(),
+                self.container_units.get(),
+                self.emitted_press_haptic.get(),
+                self.scoped_dialog.get(),
+                self.unscoped_dialog.get(),
+                self.range_selection.get(),
+                self.fixed_text_range.get(),
+                self.range_prior.get(),
+                self.filtered_text.get(),
+                self.filtered_rows.get(),
+                self.route_blur.get(),
+            ],
+            local_insets: self.local_insets.get(),
+            part_rules: self.part_rules.into_inner(),
+            dialog_row_ids: self.dialog_row_ids.into_inner(),
+            dialog_row_handlers: self.dialog_row_handlers.into_inner(),
+            outer_item_reads: self.outer_item_reads.into_inner(),
+            derive_functions: self.derive_functions.into_inner(),
+            printed_fns: self.printed_fns.into_inner(),
+            action_functions: self.action_functions.into_inner(),
+            live_flags: [
+                live.image,
+                live.media,
+                live.needs_href,
+                live.motion,
+                live.symbols,
+                live.artwork,
+                live.kept,
+            ],
+        }
+    }
+
+    pub(crate) fn merge_view_worker_delta(&self, d: ViewWorkerDelta) {
+        self.expr_helpers.set(self.expr_helpers.get().union(d.expr_helpers));
+        let cells = [
+            &self.expr_finite,
+            &self.list_maximum,
+            &self.view_each,
+            &self.covered_regions,
+            &self.member_collection,
+            &self.member_version,
+            &self.visit_resource_inputs,
+            &self.binding_graph,
+            &self.derive_cache,
+            &self.route_href,
+            &self.fragment_href,
+            &self.route_encode,
+            &self.embed_non_doc,
+            &self.dynamic_setter,
+            &self.transition_css,
+            &self.container_units,
+            &self.emitted_press_haptic,
+            &self.scoped_dialog,
+            &self.unscoped_dialog,
+            &self.range_selection,
+            &self.fixed_text_range,
+            &self.range_prior,
+            &self.filtered_text,
+            &self.filtered_rows,
+            &self.route_blur,
+        ];
+        for (cell, flag) in cells.into_iter().zip(d.flags) {
+            if flag {
+                cell.set(true);
+            }
+        }
+        self.local_insets.set(self.local_insets.get().max(d.local_insets));
+        self.part_rules.borrow_mut().extend(d.part_rules);
+        self.dialog_row_ids.borrow_mut().extend(d.dialog_row_ids);
+        self.dialog_row_handlers.borrow_mut().extend(d.dialog_row_handlers);
+        self.outer_item_reads.borrow_mut().extend(d.outer_item_reads);
+        self.derive_functions.borrow_mut().extend(d.derive_functions);
+        self.printed_fns.borrow_mut().extend(d.printed_fns);
+        self.action_functions.borrow_mut().extend(d.action_functions);
+        let mut live = self.live_rows.borrow_mut();
+        live.image |= d.live_flags[0];
+        live.media |= d.live_flags[1];
+        live.needs_href |= d.live_flags[2];
+        live.motion |= d.live_flags[3];
+        live.symbols |= d.live_flags[4];
+        live.artwork |= d.live_flags[5];
+        live.kept |= d.live_flags[6];
+    }
+
+    pub(crate) fn append_shared_functions(&self, out: &mut String) {
+        self.action_functions
+            .borrow()
+            .values()
+            .for_each(|b| out.push_str(b));
+    }
+
     fn share_view_with(&self, target: &mut Self) {
         target.replies.clone_from(&self.replies);
         target.asset_dims.clone_from(&self.asset_dims);
@@ -609,6 +719,20 @@ impl Facts {
     pub(crate) fn blur_redirects(&self) -> bool {
         self.route_blur.get() && !self.tx_split
     }
+}
+
+pub(crate) struct ViewWorkerDelta {
+    expr_helpers: crate::expr::Helpers,
+    flags: [bool; 25],
+    local_insets: u32,
+    part_rules: BTreeSet<String>,
+    dialog_row_ids: BTreeMap<usize, String>,
+    dialog_row_handlers: BTreeSet<u32>,
+    outer_item_reads: BTreeSet<(exact_plan::RegionsId, exact_plan::RegionsId)>,
+    derive_functions: BTreeMap<u32, String>,
+    printed_fns: crate::expr::fns::Printed,
+    action_functions: BTreeMap<(u32, u32), String>,
+    live_flags: [bool; 7],
 }
 
 #[derive(Clone)]

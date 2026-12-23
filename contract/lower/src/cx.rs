@@ -70,6 +70,8 @@ pub struct LowerOptions {
     /// Optional concrete target platform (`"web"`, `"ios"`, `"macos"`, `"android"`) for
     /// compile-time platform constant folding and dead-branch elimination.
     pub target_platform: Option<String>,
+    /// Components dropped during the previous dev compile's framing fixpoint (skips redundant iterations).
+    pub admit_dropped_hint: std::collections::BTreeSet<String>,
 }
 
 /// Lowering outputs requested by design tools and live previews.
@@ -97,6 +99,8 @@ pub struct LowerCapture {
     pub unnamed_calls: BTreeMap<Span, Vec<Span>>,
     /// Framed components whose every use site was retained (safe as unexpanded hint in dev).
     pub fully_framed: std::collections::BTreeSet<String>,
+    /// Candidate components dropped during the framing fixpoint (hint for next dev compile).
+    pub admit_dropped: std::collections::BTreeSet<String>,
 }
 
 /// Inputs read during lowering, after source and manifest loading.
@@ -241,6 +245,8 @@ pub(crate) struct LowerCx {
     pub in_canvas: std::collections::BTreeSet<String>,
     /// Concrete target platform (`"web"`, `"ios"`, `"macos"`, `"android"`) when known.
     pub target_platform: Option<String>,
+    /// Candidate components dropped by the previous dev compile's framing fixpoint.
+    pub admit_dropped_hint: std::collections::BTreeSet<String>,
 }
 
 impl LowerCx {
@@ -263,6 +269,7 @@ impl LowerCx {
             capture_framing_census: options.capture_framing_census,
             in_canvas: options.in_canvas,
             target_platform: options.target_platform,
+            admit_dropped_hint: options.admit_dropped_hint,
             ..Self::default()
         }
     }
@@ -291,6 +298,7 @@ impl LowerCx {
             icon_paths: self.icon_paths.take().unwrap_or_default(),
             reads: self.reads.take(),
             fully_framed: std::collections::BTreeSet::new(),
+            admit_dropped: std::collections::BTreeSet::new(),
             retention: self.retention.take(),
             synthetic_candidates: std::mem::take(&mut self.candidates),
             rows: std::mem::take(&mut self.rows),

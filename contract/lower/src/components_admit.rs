@@ -420,6 +420,7 @@ pub(crate) struct Prepared {
     pub(crate) site_contexts: SiteContexts,
     pub(crate) a11y_templates: BTreeMap<String, Option<Expr>>,
     pub(crate) fully_framed: BTreeSet<String>,
+    pub(crate) admit_dropped: BTreeSet<String>,
 }
 
 /// Select pure display components with two or more uses reachable from the entry,
@@ -433,6 +434,7 @@ pub(crate) fn prepare(
     work: &mut AdmissionWork,
 ) -> Option<Prepared> {
     let no_views = BTreeMap::new();
+    let no_dropped = BTreeSet::new();
     prepare_with_expanded_tier(
         checked.file,
         &checked.types,
@@ -440,6 +442,7 @@ pub(crate) fn prepare(
         capture_callers,
         false,
         &no_views,
+        &no_dropped,
         None,
         &mut BTreeSet::new(),
         &Default::default(),
@@ -484,6 +487,7 @@ pub(crate) fn prepare_with_expanded_tier(
     capture_callers: bool,
     allow_frames: bool,
     declared_views: &BTreeMap<String, crate::DeclaredView>,
+    admit_dropped_hint: &BTreeSet<String>,
     mut census: Option<&mut crate::FramingCensus>,
     apart: &mut BTreeSet<String>,
     options: &crate::LowerOptions,
@@ -828,6 +832,10 @@ pub(crate) fn prepare_with_expanded_tier(
         .collect();
     // The look of a button that stays in a call cannot be compared.
     let boxed = |name: &str| options.in_canvas.contains(name) || !expanded.unexpanded.is_empty();
+    let initial_keep = keep.clone();
+    if !admit_dropped_hint.is_empty() {
+        keep.retain(|name| !admit_dropped_hint.contains(name) || expanded.unexpanded.contains(name));
+    }
     let admit_prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
     let mut admit_iters = 0usize;
     let mut partially_inlined: BTreeSet<String> = BTreeSet::new();
@@ -1094,6 +1102,11 @@ pub(crate) fn prepare_with_expanded_tier(
             .filter(|name| !partially_inlined.contains(*name))
             .cloned()
             .collect();
+        let admit_dropped: BTreeSet<String> = initial_keep
+            .iter()
+            .filter(|name| !keep.contains(*name))
+            .cloned()
+            .collect();
         return Some(Prepared {
             types: crate::components_frames::with_signatures(
                 file,
@@ -1107,6 +1120,7 @@ pub(crate) fn prepare_with_expanded_tier(
             site_contexts,
             a11y_templates,
             fully_framed,
+            admit_dropped,
         });
     }
 }
