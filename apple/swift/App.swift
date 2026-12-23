@@ -109,7 +109,7 @@ final class LiveDevReloader: NSObject, URLSessionDelegate, @unchecked Sendable {
   private func pollLoop(base: URL) async {
     while true {
       let prev = lock.withLock { currentRevision }
-      let versionURL = URL(string: "\(base.absoluteString)/__exact_dev/version?\(prev)")!
+      let versionURL = URL(string: "\(base.absoluteString)/__exact_dev/ios-version?\(prev)")!
       if let data = await fetchBytes(versionURL),
         let rev = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
         !rev.isEmpty, rev != prev

@@ -348,7 +348,10 @@ fn spawn_ios_emit(options: &Build, app_dir: &Path) {
         let entry = app_dir.join("app.contract");
         match session.compile_path_ported_for_target(&entry, "ios") {
             Ok(contract::PortCompiled::Ordinary(ios_plan, ios_map)) => {
-                let _ = std::fs::write(out.join("ios.plan"), ios_plan.encode());
+                let tmp_plan = out.join("ios.plan.tmp");
+                if std::fs::write(&tmp_plan, ios_plan.encode()).is_ok() {
+                    let _ = std::fs::rename(&tmp_plan, out.join("ios.plan"));
+                }
                 let sources = exact_core_plan::app_sources(&ios_plan);
                 if !sources.is_empty() && app_dir.join("app.ts").is_file() {
                     if let Ok(Some(declarations)) =
@@ -374,7 +377,10 @@ fn spawn_ios_emit(options: &Build, app_dir: &Path) {
                                 actor,
                             ) {
                                 Ok(ibc) => {
-                                    let _ = std::fs::write(out.join("ios.ibc"), ibc);
+                                    let tmp_ibc = out.join("ios.ibc.tmp");
+                                    if std::fs::write(&tmp_ibc, ibc).is_ok() {
+                                        let _ = std::fs::rename(&tmp_ibc, out.join("ios.ibc"));
+                                    }
                                 }
                                 Err(err) => {
                                     eprintln!("exact dev: skipped ios.ibc ({err})");
@@ -383,6 +389,7 @@ fn spawn_ios_emit(options: &Build, app_dir: &Path) {
                         }
                     }
                 }
+                let _ = std::fs::write(out.join("ios.ready"), b"1");
             }
             Ok(_) => {}
             Err(errs) => {
