@@ -142,7 +142,7 @@ pub(crate) fn parallel_preemit_defs(
     let threads = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(1)
-        .min(8)
+        .min(12)
         .max(1);
     if threads <= 1 {
         return Ok(());
@@ -168,13 +168,7 @@ pub(crate) fn parallel_preemit_defs(
             let min_w = 18u32;
             let mut picked = Vec::new();
             pick_disjoint_arms(plan, &weights, None, None, &def_arms, min_w, max_w, &mut picked);
-            if std::env::var_os("EXACT_DEV_PROFILE").is_some() {
-                eprintln!(
-                    "[exact-profile]       parallel_preemit: {} defs + {} arms (total_w={total}, threads={threads})",
-                    n,
-                    picked.len()
-                );
-            }
+            let _ = &picked;
             for (w, a) in picked {
                 work.push((w, ParallelWork::Arm(a)));
             }
@@ -183,6 +177,7 @@ pub(crate) fn parallel_preemit_defs(
     if work.len() < 8 {
         return Ok(());
     }
+    let work_items = work.len();
     // LPT scheduling: assign heaviest items first to the lightest worker bucket.
     work.sort_by(|a, b| b.0.cmp(&a.0));
     let mut buckets: Vec<Vec<ParallelWork>> = (0..threads).map(|_| Vec::new()).collect();
@@ -225,6 +220,7 @@ pub(crate) fn parallel_preemit_defs(
     let scope_instances = scope.instances;
     let scope_qualified_keys = scope.qualified_keys;
     let scope_guarded_resource = scope.guarded_resource;
+    let t_par = std::env::var_os("EXACT_DEV_PROFILE").map(|_| std::time::Instant::now());
     let results: Vec<Result<_, String>> = std::thread::scope(|s| {
         let handles: Vec<_> = buckets
             .into_iter()
@@ -388,6 +384,12 @@ pub(crate) fn parallel_preemit_defs(
         }
     }
     census.emitted_component_defs.extend(0..n as u32);
+    if let Some(t) = t_par {
+        eprintln!(
+            "[exact-profile]       parallel_preemit ({work_items} items, threads={threads}): {:.1}ms",
+            t.elapsed().as_secs_f64() * 1000.0
+        );
+    }
     Ok(())
 }
 
