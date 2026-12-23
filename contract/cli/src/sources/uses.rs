@@ -132,7 +132,7 @@ impl Loader<'_, '_> {
             }
         }
         // A name in a `by platform` line must be in each platform's file, so the fix adds none there.
-        let plain = |spec: &str| (unit.file.uses.iter()).find(|u| u.path == spec && !u.by_platform);
+        let plain = |spec: &str| (unit.file.uses.iter()).find(|u| u.path == spec && !u.by_platform && !u.names.iter().any(|n| n.name == "*"));
         let lines: Vec<UseLine> = groups
             .into_iter()
             .map(|(spec, names)| match plain(&spec) {
@@ -828,6 +828,41 @@ impl Loader<'_, '_> {
             for n in &u.names {
                 let mut imported = Vec::new();
                 let result = (|| {
+                    if n.name == "*" {
+                        let prefix = n.local();
+                        for ((kind, member), to) in &from.names {
+                            if *kind != Kind::Call || member.contains('.') {
+                                continue;
+                            }
+                            let key = (Kind::Call, format!("{prefix}.{member}"));
+                            match names.get(&key) {
+                                Some(prior) if *prior == *to => {}
+                                Some(_) if unique[index].contains_key(&key) => {
+                                    return Err(name_error(
+                                        "contract-use-shadows",
+                                        format!("`use * as {prefix}` brings `{prefix}.{member}` which this file declares too"),
+                                        n.span,
+                                    ));
+                                }
+                                Some(_) => {
+                                    return Err(name_error(
+                                        "contract-use-duplicate",
+                                        format!("`use * as {prefix}` collides on `{prefix}.{member}`"),
+                                        n.span,
+                                    ));
+                                }
+                                None => {
+                                    names.insert(key, to.clone());
+                                    imported.push(Import {
+                                        span: n.span,
+                                        kind: Kind::Call,
+                                        name: to.clone(),
+                                    });
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
                     let found: Vec<_> = index_of_from
                         .get(n.name.as_str())
                         .cloned()
