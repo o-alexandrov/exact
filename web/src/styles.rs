@@ -280,6 +280,20 @@ pub(crate) struct LayoutDefaults {
 
 // A browser draws a `textarea` in a monospaced font of its own.
 const AREA: &str = "textarea{font-family:inherit}";
+
+impl LayoutDefaults {
+    pub(crate) fn merge_from(&mut self, other: Self) {
+        self.markdown.outside |= other.markdown.outside;
+        self.markdown.inside |= other.markdown.inside;
+        self.heading |= other.heading;
+        self.button |= other.button;
+        self.rule |= other.rule;
+        self.description |= other.description;
+        self.summary |= other.summary;
+        self.disabled |= other.disabled;
+        self.area |= other.area;
+    }
+}
 // Browsers drop the block margins of a list inside another list.
 const DESCRIPTION: &str = "[data-exact-layout=d]{margin-block:1em}";
 // A block would start below the marker of a `summary`, and so would the box of a line clamp.

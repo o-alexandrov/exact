@@ -56,7 +56,13 @@ fn dev_preemit_cache() -> &'static std::sync::Mutex<std::collections::HashMap<[u
 }
 
 #[cfg(not(test))]
-fn hash_code_shallow(plan: &Plan, code: Code, h: &mut sha2::Sha256) {
+fn hash_code_deep(
+    plan: &Plan,
+    code: Code,
+    seen_derives: &mut std::collections::HashSet<u32>,
+    seen_actions: &mut std::collections::HashSet<u32>,
+    h: &mut sha2::Sha256,
+) {
     use sha2::Digest;
     let bytes = plan.code(code);
     h.update((bytes.len() as u32).to_le_bytes());
@@ -71,13 +77,15 @@ fn hash_code_shallow(plan: &Plan, code: Code, h: &mut sha2::Sha256) {
                 }
             }
             Opcode::LoadDerive | Opcode::CallFn => {
-                let id = ins.args[0] as usize;
-                if let Some(d) = plan.derives.get(id) {
-                    let db = plan.code(d.body);
-                    h.update(b"D");
-                    h.update((id as u32).to_le_bytes());
-                    h.update((db.len() as u32).to_le_bytes());
-                    h.update(db);
+                let id = ins.args[0] as u32;
+                h.update(b"D");
+                h.update(id.to_le_bytes());
+                if seen_derives.insert(id) {
+                    if let Some(d) = plan.derives.get(id as usize) {
+                        h.update(d.name.0.to_le_bytes());
+                        h.update(plan.str(d.name).as_bytes());
+                        hash_code_deep(plan, d.body, seen_derives, seen_actions, h);
+                    }
                 }
             }
             Opcode::LoadSlot | Opcode::StoreSlot => {
@@ -87,6 +95,57 @@ fn hash_code_shallow(plan: &Plan, code: Code, h: &mut sha2::Sha256) {
                     h.update((id as u32).to_le_bytes());
                     h.update(plan.str(s.name).as_bytes());
                     h.update(s.ty.0.to_le_bytes());
+                    h.update(s.owner.map_or(u32::MAX, |a| a.0).to_le_bytes());
+                    hash_code_deep(plan, s.init, seen_derives, seen_actions, h);
+                }
+            }
+            Opcode::Record => {
+                let id = ins.args[0] as u32;
+                if let Some(ty) = plan.types.get(id as usize) {
+                    h.update(b"T");
+                    h.update(id.to_le_bytes());
+                    h.update(ty.fields.len.to_le_bytes());
+                }
+            }
+            Opcode::LoadResource
+            | Opcode::PendingResource
+            | Opcode::FailedResource
+            | Opcode::FailureResource => {
+                let id = ins.args[0] as usize;
+                if let Some(r) = plan.resources.get(id) {
+                    h.update(b"R");
+                    h.update((id as u32).to_le_bytes());
+                    h.update(plan.str(r.name).as_bytes());
+                    h.update(plan.str(r.source).as_bytes());
+                    h.update(r.ty.0.to_le_bytes());
+                }
+            }
+            Opcode::Send => {
+                let id = ins.args[0] as usize;
+                if let Some(m) = plan.mutations.get(id) {
+                    h.update(b"M");
+                    h.update((id as u32).to_le_bytes());
+                    h.update(plan.str(m.name).as_bytes());
+                    h.update(m.ty.0.to_le_bytes());
+                }
+            }
+            Opcode::CallActionProp => {
+                let id = ins.args[0] as u32;
+                h.update(b"P");
+                h.update(id.to_le_bytes());
+                if seen_actions.insert(id) {
+                    if let Some(act) = plan.actions.get(id as usize) {
+                        hash_code_deep(plan, act.body, seen_derives, seen_actions, h);
+                    }
+                }
+            }
+            Opcode::Command => {
+                let id = ins.args[0] as usize;
+                h.update(b"C");
+                h.update((id as u32).to_le_bytes());
+                if let Some(s) = plan.strings.get(id) {
+                    h.update((s.len() as u32).to_le_bytes());
+                    h.update(s.as_bytes());
                 }
             }
             _ => {}
@@ -100,6 +159,8 @@ fn hash_subtree(
     ink: &[crate::mode::Ink],
     parent: Option<exact_plan::NodesId>,
     arm: Option<exact_plan::ArmsId>,
+    seen_derives: &mut std::collections::HashSet<u32>,
+    seen_actions: &mut std::collections::HashSet<u32>,
     h: &mut sha2::Sha256,
 ) {
     use sha2::Digest;
@@ -124,7 +185,7 @@ fn hash_subtree(
             h.update(bid.0.to_le_bytes());
             h.update([b.kind as u8, u8::from(b.written)]);
             h.update(b.id.to_le_bytes());
-            hash_code_shallow(plan, b.expr, h);
+            hash_code_deep(plan, b.expr, seen_derives, seen_actions, h);
         }
         h.update(node.handlers.len.to_le_bytes());
         for hid in node.handlers.iter() {
@@ -132,12 +193,22 @@ fn hash_subtree(
             h.update(hid.0.to_le_bytes());
             h.update([hr.event as u8]);
             h.update(hr.action.0.to_le_bytes());
-            hash_code_shallow(plan, plan.action(hr.action).body, h);
+            if seen_actions.insert(hr.action.0) {
+                hash_code_deep(plan, plan.action(hr.action).body, seen_derives, seen_actions, h);
+            }
             for aid in hr.args.iter() {
-                hash_code_shallow(plan, plan.arg(aid).expr, h);
+                hash_code_deep(plan, plan.arg(aid).expr, seen_derives, seen_actions, h);
             }
         }
-        hash_subtree(plan, ink, Some(exact_plan::NodesId(nid as u32)), node.arm, h);
+        hash_subtree(
+            plan,
+            ink,
+            Some(exact_plan::NodesId(nid as u32)),
+            node.arm,
+            seen_derives,
+            seen_actions,
+            h,
+        );
     }
     h.update((regions.len() as u32).to_le_bytes());
     for &rid in regions {
@@ -145,11 +216,11 @@ fn hash_subtree(
         h.update((rid as u32).to_le_bytes());
         h.update([r.kind as u8]);
         h.update(r.order.to_le_bytes());
-        hash_code_shallow(plan, r.subject, h);
-        hash_code_shallow(plan, r.key, h);
+        hash_code_deep(plan, r.subject, seen_derives, seen_actions, h);
+        hash_code_deep(plan, r.key, seen_derives, seen_actions, h);
         for a in r.arms.iter() {
             h.update(a.0.to_le_bytes());
-            hash_subtree(plan, ink, None, Some(a), h);
+            hash_subtree(plan, ink, None, Some(a), seen_derives, seen_actions, h);
         }
     }
     h.update((uses.len() as u32).to_le_bytes());
@@ -159,17 +230,23 @@ fn hash_subtree(
         h.update(u.def.0.to_le_bytes());
         h.update(u.order.to_le_bytes());
         for aid in u.args.iter() {
-            hash_code_shallow(plan, plan.arg(aid).expr, h);
+            hash_code_deep(plan, plan.arg(aid).expr, seen_derives, seen_actions, h);
         }
         if let Some(uf) = plan.use_frame(ComponentUsesId(uid as u32)) {
             for aid in uf.action_args.iter() {
                 let ua = &plan.component_use_actions[aid.0 as usize];
                 h.update(ua.target.0.to_le_bytes());
-                hash_code_shallow(plan, plan.action(ua.target).body, h);
+                if seen_actions.insert(ua.target.0) {
+                    hash_code_deep(plan, plan.action(ua.target).body, seen_derives, seen_actions, h);
+                }
+                h.update(ua.curried.len.to_le_bytes());
+                for ca in ua.curried.iter() {
+                    hash_code_deep(plan, plan.arg(ca).expr, seen_derives, seen_actions, h);
+                }
             }
             if let Some(sa) = uf.slot_arm {
                 h.update(sa.0.to_le_bytes());
-                hash_subtree(plan, ink, None, Some(sa), h);
+                hash_subtree(plan, ink, None, Some(sa), seen_derives, seen_actions, h);
             }
         }
     }
@@ -190,6 +267,8 @@ fn hash_preemit_item(
 ) -> [u8; 32] {
     use sha2::Digest;
     let mut h = sha2::Sha256::new();
+    let mut seen_derives = std::collections::HashSet::new();
+    let mut seen_actions = std::collections::HashSet::new();
     h.update(env_hash);
     match *item {
         ParallelWork::Def(idx) => {
@@ -200,13 +279,39 @@ fn hash_preemit_item(
             h.update(def.arm.0.to_le_bytes());
             h.update(def.props.start.to_le_bytes());
             h.update(def.props.len.to_le_bytes());
+            let has_slot = plan.component_slots.iter().any(|sl| sl.def == def_id);
+            h.update([u8::from(has_slot)]);
+            for &(slot_idx, slot_owner) in plan.local_slots(def.arm) {
+                h.update((slot_idx as u32).to_le_bytes());
+                h.update(slot_owner.to_le_bytes());
+                if let Some(s) = plan.slots.get(slot_idx) {
+                    hash_code_deep(plan, s.init, &mut seen_derives, &mut seen_actions, &mut h);
+                }
+            }
             if let Some(df) = plan.def_frame(def_id) {
                 h.update(df.slots.start.to_le_bytes());
                 h.update(df.slots.len.to_le_bytes());
                 h.update(df.action_props.start.to_le_bytes());
                 h.update(df.action_props.len.to_le_bytes());
             }
-            hash_subtree(plan, ink, None, Some(def.arm), &mut h);
+            if let Some(trow) = plan.component_def_timers.iter().find(|r| r.def == def_id) {
+                h.update(b"TIMERS");
+                h.update(trow.timers.len.to_le_bytes());
+                for ti in trow.timers.start..trow.timers.start + trow.timers.len {
+                    let t = &plan.timers[ti as usize];
+                    h.update([u8::from(t.gated), u8::from(t.keyed), u8::from(t.once), u8::from(t.frame)]);
+                    h.update(t.interval_ms.to_le_bytes());
+                    h.update(t.action.0.to_le_bytes());
+                    hash_code_deep(plan, plan.action(t.action).body, &mut seen_derives, &mut seen_actions, &mut h);
+                    if t.gated {
+                        hash_code_deep(plan, t.gate, &mut seen_derives, &mut seen_actions, &mut h);
+                    }
+                    if t.keyed {
+                        hash_code_deep(plan, t.key, &mut seen_derives, &mut seen_actions, &mut h);
+                    }
+                }
+            }
+            hash_subtree(plan, ink, None, Some(def.arm), &mut seen_derives, &mut seen_actions, &mut h);
         }
         ParallelWork::Arm(arm_id) => {
             h.update(b"ARM");
@@ -216,7 +321,7 @@ fn hash_preemit_item(
                 h.update(r.0.to_le_bytes());
                 h.update([plan.region(r).kind as u8]);
             }
-            hash_subtree(plan, ink, None, Some(arm_id), &mut h);
+            hash_subtree(plan, ink, None, Some(arm_id), &mut seen_derives, &mut seen_actions, &mut h);
         }
     }
     h.finalize().into()
@@ -225,7 +330,6 @@ fn hash_preemit_item(
 #[cfg(not(test))]
 fn collect_parallel_arms(
     plan: &Plan,
-    census: &Census,
     weights: &mut [u32],
     parent: Option<exact_plan::NodesId>,
     arm: Option<exact_plan::ArmsId>,
@@ -238,7 +342,6 @@ fn collect_parallel_arms(
         let node = plan.node(exact_plan::NodesId(nid as u32));
         w += collect_parallel_arms(
             plan,
-            census,
             weights,
             Some(exact_plan::NodesId(nid as u32)),
             node.arm,
@@ -257,7 +360,7 @@ fn collect_parallel_arms(
             {
                 continue;
             }
-            let aw = collect_parallel_arms(plan, census, weights, None, Some(a), def_arms);
+            let aw = collect_parallel_arms(plan, weights, None, Some(a), def_arms);
             weights[a.0 as usize] = aw;
             w += aw;
         }
@@ -322,7 +425,11 @@ pub(crate) fn parallel_preemit_defs(
     emit_body: fn(&Plan, exact_plan::ArmsId, &mut Census, &Scope, bool) -> Result<String, String>,
 ) -> Result<(), String> {
     let n = plan.component_defs.len();
-    if !census.development || census.paint.is_some() || !census.sites.is_empty() {
+    if !census.development
+        || census.paint.is_some()
+        || !census.sites.is_empty()
+        || census.row_markup.is_some()
+    {
         return Ok(());
     }
     let tx_const_map: std::collections::BTreeMap<u32, String> =
@@ -350,13 +457,12 @@ pub(crate) fn parallel_preemit_defs(
         && plan.nodes.len() >= 200;
     if can_split_arms {
         let mut weights = vec![0u32; plan.arms.len()];
-        let total = collect_parallel_arms(plan, census, &mut weights, None, None, &def_arms);
+        let total = collect_parallel_arms(plan, &mut weights, None, None, &def_arms);
         if total >= 200 {
             let max_w = (total / (threads as u32 * 3)).max(36);
             let min_w = 18u32;
             let mut picked = Vec::new();
             pick_disjoint_arms(plan, &weights, None, None, &def_arms, min_w, max_w, &mut picked);
-            let _ = &picked;
             for (w, a) in picked {
                 work.push((w, ParallelWork::Arm(a)));
             }
@@ -394,8 +500,7 @@ pub(crate) fn parallel_preemit_defs(
     let t_par = std::env::var_os("EXACT_DEV_PROFILE").map(|_| std::time::Instant::now());
     let work_items = work.len();
 
-    let can_cache = true;
-    let env_hash: [u8; 32] = if can_cache {
+    let env_hash: [u8; 32] = {
         use sha2::Digest;
         let mut h = sha2::Sha256::new();
         h.update([
@@ -415,21 +520,76 @@ pub(crate) fn parallel_preemit_defs(
         ]);
         h.update(census.css_sheet.mark().as_bytes());
         h.update(plan.facts.tx_constant_derives.hash());
+        if let Some(id) = &plan.facts.app_id {
+            h.update(id.as_bytes());
+        }
+        h.update((plan.facts.asset_urls.len() as u32).to_le_bytes());
+        for (k, v) in plan.facts.asset_urls.iter() {
+            h.update(k.as_bytes());
+            h.update(b"=");
+            h.update(v.as_bytes());
+        }
+        h.update((plan.facts.asset_dims.len() as u32).to_le_bytes());
+        for (k, (w, ht)) in plan.facts.asset_dims.iter() {
+            h.update(k.as_bytes());
+            h.update(w.to_le_bytes());
+            h.update(ht.to_le_bytes());
+        }
+        h.update((plan.facts.route_inputs.len() as u32).to_le_bytes());
+        for &ri in &plan.facts.route_inputs {
+            h.update((ri as u32).to_le_bytes());
+        }
+        if let Some(ra) = &plan.facts.route_arms {
+            h.update((ra.len() as u32).to_le_bytes());
+            for (&r, &a) in ra {
+                h.update(r.to_le_bytes());
+                h.update((a as u32).to_le_bytes());
+            }
+        }
+        h.update((plan.routes.len() as u32).to_le_bytes());
+        for r in &plan.routes {
+            h.update(plan.str(r.pattern).as_bytes());
+        }
         h.update((plan.component_defs.len() as u32).to_le_bytes());
         h.update((plan.slots.len() as u32).to_le_bytes());
         h.update((plan.resources.len() as u32).to_le_bytes());
+        h.update((plan.facts.tab_keys.authored.len() as u32).to_le_bytes());
+        for &k in &plan.facts.tab_keys.authored {
+            h.update(k.to_le_bytes());
+        }
+        h.update((plan.views.len() as u32).to_le_bytes());
+        for v in &plan.views {
+            h.update(plan.str(v.tag).as_bytes());
+            h.update(plan.str(v.extension).as_bytes());
+        }
+        h.update((census.pointer.css.len() as u32).to_le_bytes());
+        h.update(census.pointer.css.as_bytes());
+        if let Some(fm) = &census.fragment_mode {
+            h.update(fm.as_bytes());
+        }
+        h.update((census.deferred_route_hrefs.len() as u32).to_le_bytes());
+        for id in &census.deferred_route_hrefs {
+            h.update(id.0.to_le_bytes());
+        }
+        h.update(census.edit_scheme.as_bytes());
+        h.update([
+            u8::from(census.scheme_cookie.is_some()),
+            u8::from(census.shortcuts.is_some()),
+            u8::from(census.settings.is_some()),
+            u8::from(census.mounted_refs),
+            u8::from(census.test_hooks),
+            u8::from(census.agent_manifest),
+        ]);
         if let Some(code) = shared_outlet {
             h.update(b"O");
             h.update(plan.code(code));
         }
         h.finalize().into()
-    } else {
-        [0u8; 32]
     };
 
     let mut cached_hits: Vec<(Option<exact_plan::ArmsId>, CachedPreemitItem)> = Vec::new();
     let mut misses: Vec<(u32, [u8; 32], ParallelWork)> = Vec::new();
-    if can_cache {
+    {
         let guard = dev_preemit_cache().lock().ok();
         for (w, item) in work {
             let key = hash_preemit_item(plan, &shared_ink, &item, env_hash);
@@ -443,26 +603,25 @@ pub(crate) fn parallel_preemit_defs(
                 misses.push((w, key, item));
             }
         }
-    } else {
-        for (w, item) in work {
-            misses.push((w, [0u8; 32], item));
-        }
     }
     let hit_count = cached_hits.len();
     let miss_count = misses.len();
 
-    for (arm_id, hit) in cached_hits {
-        plan.facts.merge_view_worker_delta(hit.facts);
-        census.view_functions.merge_from(hit.view_fns);
-        census.mode_css.extend(hit.mode_css);
-        census.list_windows.merge_from(&hit.list_windows);
-        census.root_height |= hit.root_height;
-        census.local_insets = census.local_insets.max(hit.local_insets);
-        census.sides |= hit.sides;
-        census.merge_worker(hit.delta, 0);
-        if let (Some(a), Some(body)) = (arm_id, hit.arm_body) {
+    let merge_item = |census: &mut Census, arm_id: Option<exact_plan::ArmsId>, item: CachedPreemitItem| {
+        plan.facts.merge_view_worker_delta(item.facts);
+        census.view_functions.merge_from(item.view_fns);
+        census.mode_css.extend(item.mode_css);
+        census.list_windows.merge_from(&item.list_windows);
+        census.root_height |= item.root_height;
+        census.local_insets = census.local_insets.max(item.local_insets);
+        census.sides |= item.sides;
+        census.merge_worker(item.delta, 0);
+        if let (Some(a), Some(body)) = (arm_id, item.arm_body) {
             census.preemitted_arms.insert(a, body);
         }
+    };
+    for (arm_id, hit) in cached_hits {
+        merge_item(census, arm_id, hit);
     }
 
     if !misses.is_empty() {
@@ -528,61 +687,20 @@ pub(crate) fn parallel_preemit_defs(
                                                 crate::shapes::ViewFunctions::with_prefix(format!(
                                                     "cd{idx}_"
                                                 ));
-                                            let def_id = exact_plan::ComponentDefsId(idx as u32);
-                                            let def = local_plan.component_def(def_id);
-                                            let df = local_plan.def_frame(def_id);
-                                            let has_props = !def.props.is_empty();
-                                            let has_actions =
-                                                df.is_some_and(|f| !f.action_props.is_empty());
-                                            let has_slot = local_plan
-                                                .component_slots
-                                                .iter()
-                                                .any(|sl| sl.def == def_id);
-                                            let carrier_region = local_plan.arm(def.arm).region.0;
-                                            let mut def_scope = Scope::default();
-                                            def_scope.turns = scope_turns;
-                                            def_scope.flat = scope_flat;
-                                            def_scope.instances = scope_instances
-                                                || df.is_some_and(|f| f.slots.len > 0);
-                                            def_scope.qualified_keys = scope_qualified_keys;
-                                            def_scope.guarded_resource = scope_guarded_resource;
-                                            def_scope.component_def = Some((
-                                                idx as u32,
-                                                def.props.start,
-                                                def.props.len,
-                                                carrier_region,
-                                            ));
-                                            def_scope.component_def_has_actions = has_actions;
-                                            def_scope.component_def_has_slot = has_slot;
-                                            def_scope = def_scope
-                                                .with(None, None, false)
-                                                .in_region(carrier_region);
-                                            let body = emit_body(
+                                            let mut base_scope = Scope::default();
+                                            base_scope.turns = scope_turns;
+                                            base_scope.flat = scope_flat;
+                                            base_scope.instances = scope_instances;
+                                            base_scope.qualified_keys = scope_qualified_keys;
+                                            base_scope.guarded_resource = scope_guarded_resource;
+                                            emit_def_factory(
                                                 &local_plan,
-                                                def.arm,
+                                                exact_plan::ComponentDefsId(idx as u32),
+                                                &base_scope,
                                                 &mut local_census,
-                                                &def_scope,
                                                 split,
+                                                emit_body,
                                             )?;
-                                            let timers = def_timers(
-                                                &local_plan,
-                                                def_id,
-                                                &def_scope,
-                                                &mut local_census,
-                                            )?;
-                                            let body = if timers.is_empty() {
-                                                format!("return {body}")
-                                            } else {
-                                                format!("const $view={body};{timers}return $view")
-                                            };
-                                            let mut params = String::from("k");
-                                            params.push_if(has_props, ",$p");
-                                            params.push_if(has_actions, ",$f");
-                                            params.push_if(has_slot, ",$s");
-                                            let factory = format!("_c{idx}");
-                                            local_census
-                                                .view_functions
-                                                .declare_named(&factory, &params, &body);
                                             (None, None)
                                         }
                                         ParallelWork::Arm(arm_id) => {
@@ -643,7 +761,7 @@ pub(crate) fn parallel_preemit_defs(
                     .collect()
             });
         drop(census_maker);
-        let mut cache_guard = can_cache.then(|| dev_preemit_cache().lock().ok()).flatten();
+        let mut cache_guard = dev_preemit_cache().lock().ok();
         if let Some(g) = cache_guard.as_mut() {
             if g.len() > 4096 {
                 g.clear();
@@ -654,17 +772,7 @@ pub(crate) fn parallel_preemit_defs(
                 if let Some(g) = cache_guard.as_mut() {
                     g.insert(key, item.clone());
                 }
-                plan.facts.merge_view_worker_delta(item.facts);
-                census.view_functions.merge_from(item.view_fns);
-                census.mode_css.extend(item.mode_css);
-                census.list_windows.merge_from(&item.list_windows);
-                census.root_height |= item.root_height;
-                census.local_insets = census.local_insets.max(item.local_insets);
-                census.paired_paint |= item.paired_paint;
-                census.merge_worker(item.delta, 0);
-                if let (Some(a), Some(body)) = (arm_id, item.arm_body) {
-                    census.preemitted_arms.insert(a, body);
-                }
+                merge_item(census, arm_id, item);
             }
         }
     }
@@ -1022,6 +1130,49 @@ fn qualified_step(plan: &Plan, step: SsrOccurrence<'_>) -> Option<String> {
 
 /// Emit one `component_uses` call site (`<= 96 B` for typical pure-display uses) with
 /// JSON-structured occurrence keys when `scope.qualified_keys` is active.
+fn emit_def_factory(
+    plan: &Plan,
+    def_id: exact_plan::ComponentDefsId,
+    scope: &Scope,
+    census: &mut Census,
+    split: bool,
+    mut emit_body: impl FnMut(&Plan, exact_plan::ArmsId, &mut Census, &Scope, bool) -> Result<String, String>,
+) -> Result<(), String> {
+    let idx = def_id.0;
+    let def = plan.component_def(def_id);
+    let df = plan.def_frame(def_id);
+    let has_props = !def.props.is_empty();
+    let has_actions = df.is_some_and(|f| !f.action_props.is_empty());
+    let has_slot = plan.component_slots.iter().any(|sl| sl.def == def_id);
+    let carrier_region = plan.arm(def.arm).region.0;
+    let mut def_scope = Scope::default();
+    def_scope.turns = scope.turns;
+    def_scope.flat = scope.flat;
+    def_scope.instances = scope.instances || df.is_some_and(|f| f.slots.len > 0);
+    def_scope.qualified_keys = scope.qualified_keys;
+    def_scope.guarded_resource = scope.guarded_resource;
+    def_scope.component_def = Some((idx, def.props.start, def.props.len, carrier_region));
+    def_scope.component_def_has_actions = has_actions;
+    def_scope.component_def_has_slot = has_slot;
+    def_scope = def_scope.with(None, None, false).in_region(carrier_region);
+    let body = emit_body(plan, def.arm, census, &def_scope, split)?;
+    let timers = def_timers(plan, def_id, &def_scope, census)?;
+    let body = if timers.is_empty() {
+        format!("return {body}")
+    } else {
+        format!("const $view={body};{timers}return $view")
+    };
+    let mut params = String::from("k");
+    params.push_if(has_props, ",$p");
+    params.push_if(has_actions, ",$f");
+    params.push_if(has_slot, ",$s");
+    let factory = format!("_c{idx}");
+    census
+        .view_functions
+        .declare_named(&factory, &params, &body);
+    Ok(())
+}
+
 pub(crate) fn emit_use_call(
     plan: &Plan,
     use_id: ComponentUsesId,
@@ -1047,34 +1198,7 @@ pub(crate) fn emit_use_call(
     let has_slot = plan.component_slots.iter().any(|sl| sl.def == u.def);
     // The declaration and every call use the same three optional arguments.
     if census.emitted_component_defs.insert(idx) {
-        let carrier_region = plan.arm(def.arm).region.0;
-        let mut def_scope = Scope::default();
-        def_scope.turns = scope.turns;
-        def_scope.flat = scope.flat;
-        def_scope.instances = scope.instances || df.is_some_and(|f| f.slots.len > 0);
-        def_scope.qualified_keys = scope.qualified_keys;
-        def_scope.guarded_resource = scope.guarded_resource;
-        def_scope.component_def = Some((idx, def.props.start, def.props.len, carrier_region));
-        def_scope.component_def_has_actions = has_actions;
-        def_scope.component_def_has_slot = has_slot;
-        // Push the carrier region frame so `owner_frames` / `scope.owner()` finds `def.arm`.
-        def_scope = def_scope.with(None, None, false).in_region(carrier_region);
-
-        // Emit def-local derives (if any) as local `const _d<k>=...;` bindings or lazy thunks
-        // when read inside the body; expressions evaluate them via `expr::lower` in `def_scope`.
-        let body = emit_body(plan, def.arm, census, &def_scope, split)?;
-        let body = def_timers(&body, plan, u.def, &def_scope, census)?;
-        let mut params = String::from("k");
-        params.push_if(has_props, ",$p");
-        params.push_if(has_actions, ",$f");
-        params.push_if(has_slot, ",$s");
-        for role in submit::parameters(plan, idx) {
-            params.push(',');
-            params.push_str(role.parameter());
-        }
-        census
-            .view_functions
-            .declare_named(&factory, &params, &body);
+        emit_def_factory(plan, u.def, scope, census, split, &mut emit_body)?;
     }
     let key_expr = if !scope.qualified_keys {
         format!("k+':u{}'", use_id.0)

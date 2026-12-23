@@ -113,7 +113,7 @@ fn style_expression(parts: Vec<String>, mut pending: Option<String>) -> String {
         let bytes = part.as_bytes();
         let fast_lit = (bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
             .then(|| &part[1..part.len() - 1])
-            .filter(|inner| !inner.as_bytes().iter().any(|&b| b == b'\\' || b == b'"'));
+            .filter(|inner| !inner.as_bytes().iter().any(|&b| b == b'\\' || b == b'"' || b < 0x20));
         if let Some(lit) = fast_lit {
             pending.get_or_insert_default().push_str(lit);
         } else if bytes.first() == Some(&b'"') && bytes.last() == Some(&b'"') {

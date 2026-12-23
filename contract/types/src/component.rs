@@ -228,6 +228,12 @@ pub(crate) fn check_component_expanded(
     let shapes = &types.shapes;
     let mut ct = ComponentTypes {
         name: c.name.clone(),
+        prop_names: c
+            .props
+            .iter()
+            .chain(&c.injects)
+            .map(|p| p.name.clone())
+            .collect(),
         ..ComponentTypes::default()
     };
     // Duplicate names across all declarations.
@@ -861,10 +867,10 @@ fn refine_params_from_view(
                             }
                         }
                     }
-                    // Also refine trailing payload params from the target component's typed action prop.
+                    // Also refine trailing payload params from the target component's matching typed action prop.
                     if let Some(tct) = target_ct {
-                        for prop_ty in &tct.props {
-                            if let Ty::Action(Some(params)) = prop_ty {
+                        if let Some(pi) = tct.prop_names.iter().position(|n| n == &a.name) {
+                            if let Some(Ty::Action(Some(params))) = tct.props.get(pi) {
                                 let base = call_args.len();
                                 if base + params.len() == ct.actions[ai].len() {
                                     for (j, pt) in params.iter().enumerate() {
@@ -872,7 +878,6 @@ fn refine_params_from_view(
                                             ct.actions[ai][base + j] = u;
                                         }
                                     }
-                                    break;
                                 }
                             }
                         }

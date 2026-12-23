@@ -90,18 +90,28 @@ fn expr_mentions_svg(expr: &Expr) -> bool {
 }
 
 fn file_mentions_svg(file: &File) -> bool {
-    file.components.iter().any(|c| {
-        c.states.iter().any(|s| expr_mentions_svg(&s.expr))
-            || c.derives.iter().any(|d| expr_mentions_svg(&d.expr))
-            || Node::walk(&c.view).any(|n| match n {
-                Node::Element { positional, attrs, .. } => {
-                    positional.iter().any(expr_mentions_svg)
-                        || attrs.iter().any(|a| expr_mentions_svg(&a.value))
-                }
-                Node::Use { args, .. } => args.iter().any(|a| expr_mentions_svg(&a.value)),
-                _ => false,
-            })
-    })
+    file.fns.iter().any(|f| expr_mentions_svg(&f.body))
+        || file.components.iter().any(|c| {
+            c.provides.iter().any(|p| expr_mentions_svg(&p.expr))
+                || c.states.iter().any(|s| expr_mentions_svg(&s.expr))
+                || c.derives.iter().any(|d| expr_mentions_svg(&d.expr))
+                || Node::walk(&c.view).any(|n| match n {
+                    Node::Element { positional, attrs, .. } => {
+                        positional.iter().any(expr_mentions_svg)
+                            || attrs.iter().any(|a| expr_mentions_svg(&a.value))
+                    }
+                    Node::Use { args, .. } => args.iter().any(|a| expr_mentions_svg(&a.value)),
+                    Node::Each { list, key, .. } => {
+                        expr_mentions_svg(list) || expr_mentions_svg(key)
+                    }
+                    Node::When { cond, .. } => expr_mentions_svg(cond),
+                    Node::Match { subject, .. } | Node::MatchArms { subject, .. } => {
+                        expr_mentions_svg(subject)
+                    }
+                    Node::Let { value, .. } => expr_mentions_svg(value),
+                    _ => false,
+                })
+        })
 }
 
 impl SvgImages {
