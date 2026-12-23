@@ -911,6 +911,11 @@ fn visit_bodies(
             for i in &ops {
                 if i.op == Opcode::LoadDerive {
                     inputs.push(plan.derives[i.args[0] as usize].body);
+                } else if i.op == Opcode::CallActionProp {
+                    let aid = exact_plan::ActionsId(i.args[0] as u32);
+                    if plan.component_action_prop(aid).is_none() {
+                        inputs.push(plan.action(aid).body);
+                    }
                 }
                 if uses_resource(i.op) {
                     inputs.extend(resource_inputs(plan, &plan.resources[i.args[0] as usize]));
@@ -1052,6 +1057,7 @@ pub(crate) fn component_args<'a>(plan: &'a Plan) -> impl Iterator<Item = Code> +
         .iter()
         .flat_map(|u| u.args.iter().map(|a| plan.arg(a).expr))
 }
+
 
 /// Inputs driven by requests, mutation replies and timers outside the view.
 pub(crate) fn extend_async_inputs(plan: &Plan, codes: &mut Vec<Code>) {

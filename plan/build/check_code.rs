@@ -142,11 +142,6 @@ pub(super) fn write_check_code(
         r#"
                     _ => 0 };
                     if v as usize >= len { return Err(CodeError::BadIndex { pc, table, index: v }); }
-                    if op == Opcode::CallActionProp
-                        && (self.component_use_actions.is_empty() || self.component_action_prop(ActionsId(v)).is_none())
-                    {
-                        return Err(CodeError::BadIndex { pc, table: "component_use_actions", index: v });
-                    }
                     #[cfg(exact_send_keys)]
                     if matches!(op, Opcode::SendKey | Opcode::PendingKey | Opcode::Send) {
                         let needed = self.send_key_type(MutationsId(v)).map(|_| v);

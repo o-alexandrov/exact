@@ -51,8 +51,13 @@ pub(super) fn lower_ops(
     let calls = if counted { &[] } else { calls };
     let budget = counted.then_some(scope.page);
     let mut each = scope.page;
-    let defer_writes = action && analysis::defer_writes(plan, code, ops, ordered, transactional);
-    let straight_stores = defer_writes && !ops.iter().any(|i| fns::target(i.op));
+    let defer_writes = scope.shared_stores
+        || (action
+            && (analysis::defer_writes(plan, code, ops, ordered, transactional)
+                || ops.iter().any(|i| i.op == Opcode::CallActionProp)));
+    let straight_stores = defer_writes
+        && !scope.shared_stores
+        && !ops.iter().any(|i| fns::target(i.op) || i.op == Opcode::CallActionProp);
     let mut deferred_stores: Vec<String> = Vec::new();
     let materialize = |name: String, value: &mut Entry, out: &mut String| {
         out.push_str(&format!("var {name}={};", value.js));
@@ -996,22 +1001,64 @@ pub(super) fn lower_ops(
                     None
                 }
                 Opcode::Return => None,
-                // The use's callback for the prop runs the caller's action inside this turn.
+                // The use's callback for the prop runs the caller's action inside this turn,
+                // or a direct shared-action call invokes `_a<id>(k,$stores,...args)`.
                 Opcode::CallActionProp => {
-                    let (_, prop) = plan
-                        .component_action_prop(exact_plan::ActionsId(id))
-                        .filter(|(def, _)| scope.component_def.is_some_and(|d| d.0 == def.0))
-                        .ok_or("action prop outside its component")?;
                     let at = (stack.len().checked_sub(i.args[1] as usize))
                         .ok_or("action prop arguments")?;
                     let mut args: Vec<String> =
                         stack.split_off(at).into_iter().map(|v| v.js).collect();
-                    let handler = scope.command_site.as_ref().map(|site| site.event);
-                    if handler.is_some() || scope.callback_event {
-                        let action = exact_plan::ActionsId(id);
-                        args.extend(crate::commands::callback_event(plan, action, handler)?);
+                    if let Some((_, prop)) = plan
+                        .component_action_prop(exact_plan::ActionsId(id))
+                        .filter(|(def, _)| scope.component_def.is_some_and(|d| d.0 == def.0))
+                    {
+                        let handler = scope.command_site.as_ref().map(|site| site.event);
+                        if handler.is_some() || scope.callback_event {
+                            let action = exact_plan::ActionsId(id);
+                            args.extend(crate::commands::callback_event(plan, action, handler)?);
+                        }
+                        statements.push_str(&format!("$f[{prop}]({});", args.join(",")));
+                    } else {
+                        if !plan.facts.action_functions.borrow().contains_key(&id) {
+                            plan.facts
+                                .action_functions
+                                .borrow_mut()
+                                .insert(id, String::new());
+                            let callee = plan.action(exact_plan::ActionsId(id));
+                            let mut callee_scope = Scope {
+                                turns: true,
+                                ordered: true,
+                                shared_stores: true,
+                                instances: scope.instances,
+                                qualified_keys: scope.qualified_keys,
+                                flat: scope.flat,
+                                direct_rows: scope.direct_rows,
+                                shared_press: scope.shared_press,
+                                guarded_resource: scope.guarded_resource,
+                                ..Scope::default()
+                            };
+                            callee_scope.command_site = scope.command_site.clone();
+                            let body = super::lower_checked(
+                                plan,
+                                callee.body,
+                                &callee_scope,
+                                None,
+                                traps,
+                                None,
+                            )?;
+                            let mut params = vec!["k".to_string(), "$stores".to_string()];
+                            params.extend((0..callee.params.len).map(|pi| format!("p{pi}")));
+                            let decl = format!(
+                                "function _a{id}({}){{{}}}",
+                                params.join(","),
+                                body.js
+                            );
+                            plan.facts.action_functions.borrow_mut().insert(id, decl);
+                        }
+                        let mut call_args = vec!["k".to_string(), "$stores".to_string()];
+                        call_args.extend(args);
+                        statements.push_str(&format!("_a{id}({});", call_args.join(",")));
                     }
-                    statements.push_str(&format!("$f[{prop}]({});", args.join(",")));
                     None
                 }
                 Opcode::Command => {
@@ -1216,7 +1263,7 @@ pub(super) fn lower_ops(
                 statements.push_str(&deferred_stores.concat());
                 Ok(entry(statements, false))
             }
-            (false, 0) if defer_writes => Ok(entry(
+            (false, 0) if defer_writes && !scope.shared_stores => Ok(entry(
                 format!("const $stores=[];{statements}for(const $store of $stores)$store();"),
                 false,
             )),
