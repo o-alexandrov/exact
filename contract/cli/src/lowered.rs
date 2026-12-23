@@ -252,6 +252,8 @@ pub(crate) fn compile_publication_in(
     } else {
         &source_dir
     };
+    let prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
+    let t_pub = prof.then(std::time::Instant::now);
     let source = sources::read_entry_source(cx, boundary, path).map_err(|error| vec![error])?;
     let mut refused = sources::Refused::default();
     let loaded = sources::load_admitted(
@@ -271,6 +273,9 @@ pub(crate) fn compile_publication_in(
             .map(PreflightDiagnostic::compile_error)
             .collect::<Vec<_>>()
     })?;
+    if let Some(t) = t_pub {
+        eprintln!("[exact-profile] contract.load_admitted: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     let mut own = Vec::new();
     let collect = warned.is_some().then_some(&mut own);
     let compiled = loaded.and_then(|(mut file, mut sources)| {
@@ -643,7 +648,11 @@ fn compile_loaded_once(
     if let Some(ret) = cx.retention.as_mut() {
         ret.keep_paths(sources.paths());
     }
+    let t_str = std::env::var_os("EXACT_DEV_PROFILE").map(|_| std::time::Instant::now());
     let strings = strings::load_with_manifest(&app_root, manifest).map_err(joined)?;
+    if let Some(t) = t_str {
+        eprintln!("[exact-profile] contract.load_strings: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     let checking = holes_out.is_some();
     let answers = host.or(sources.hostless.then_some("web"));
     let finish = |plan: &mut Plan| -> Result<(), Vec<CompileError>> {
@@ -894,6 +903,7 @@ fn compile_loaded_once(
     if let Some((plan, _)) = sites.as_mut().and_then(|s| s.unpruned.as_deref_mut()) {
         finish_without_account(plan)?;
     }
+    let t_fin = std::env::var_os("EXACT_DEV_PROFILE").map(|_| std::time::Instant::now());
     let lowered = match lowered {
         LoweredPlan::Ordinary(mut plan) => {
             finish_without_account(&mut plan)?;
@@ -914,6 +924,9 @@ fn compile_loaded_once(
         }
         account => account,
     };
+    if let Some(t) = t_fin {
+        eprintln!("[exact-profile] contract.finish_without_account: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     if let (true, Some(sites), Some(warnings)) = (checking, &sites, warned) {
         let plan = match &lowered {
             LoweredPlan::Ordinary(plan) => plan,
@@ -921,12 +934,14 @@ fn compile_loaded_once(
         };
         crate::termination::group(plan, (sites, &sources), path, &app_root, warnings);
     }
-    Ok((
-        lowered,
-        sites
-            .filter(|_| !checking)
-            .map(|sites| SourceMap::new(sites, sources, &app_root, file)),
-    ))
+    let t_sm = std::env::var_os("EXACT_DEV_PROFILE").map(|_| std::time::Instant::now());
+    let map = sites
+        .filter(|_| !checking)
+        .map(|sites| SourceMap::new(sites, sources, &app_root, file));
+    if let Some(t) = t_sm {
+        eprintln!("[exact-profile] contract.sourcemap_new: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    Ok((lowered, map))
 }
 
 /// The collection envelope of `plan`, which the checks after lowering changed.
@@ -1198,6 +1213,8 @@ fn compile_file_as_shared<'a>(
             .as_mut()
             .and_then(|ret| ret.reuse(file, &held, mapped))
     };
+    let prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
+    let t_types = prof.then(std::time::Instant::now);
     let checked = match reused {
         Some((types, expanded)) if !retained::verifying() => contract_types::Checked {
             file,
@@ -1245,10 +1262,17 @@ fn compile_file_as_shared<'a>(
     if let Some(selected) = &mut cx.selected {
         declare_inferred_types(selected, &checked);
     }
+    if let Some(t) = t_types {
+        eprintln!("[exact-profile] contract.types.check_all: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     if !port {
         contract_lower::check_collection_port(file).map_err(CompileError::from)?;
     }
+    let t_analyze = prof.then(std::time::Instant::now);
     let analysis = contract_analyze::check_all(&checked);
+    if let Some(t) = t_analyze {
+        eprintln!("[exact-profile] contract.analyze.check_all: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     let mut lower_warnings = Vec::new();
     let known = |host: Option<&str>| {
         let mut platforms = exact_plan::page::PLATFORMS.into_iter();
@@ -1275,11 +1299,19 @@ fn compile_file_as_shared<'a>(
         target_platform: cx.target_platform.clone(),
     };
     let mut captured = contract_lower::LowerCapture::default();
+    let dev_fast = matches!(capture, CaptureSites::Publication { omissions: true });
     let result = match analysis {
         Ok(_) => {
-            vnext::eval_asserts(&checked)?;
-            crate::assert_scenarios::eval_scenarios(&checked)?;
+            let t_asserts = prof.then(std::time::Instant::now);
+            if !dev_fast {
+                vnext::eval_asserts(&checked)?;
+                crate::assert_scenarios::eval_scenarios(&checked)?;
+            }
             let evaluated_pages = crate::route_pages::eval_route_pages(&checked)?;
+            if let Some(t) = t_asserts {
+                eprintln!("[exact-profile] contract.eval_asserts_and_pages (dev_fast={dev_fast}): {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let t_lower = prof.then(std::time::Instant::now);
             let cloned_file;
             let lower_checked;
             let lower_ref = if let Some(map) = evaluated_pages {
@@ -1317,6 +1349,10 @@ fn compile_file_as_shared<'a>(
             )
             .map_err(each)
             .and_then(|built| {
+                if let Some(t) = t_lower {
+                    eprintln!("[exact-profile] contract.lower: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+                }
+                let t_post = prof.then(std::time::Instant::now);
                 let plan = match &built.0 {
                     LoweredPlan::Ordinary(p) => p,
                     LoweredPlan::Collection(p, _) => p.plan(),
@@ -1340,11 +1376,19 @@ fn compile_file_as_shared<'a>(
                 }
                 // A component nothing uses is not lowered; its literal values
                 // are checked as the lint checks them (LLP 1156.005 D3).
-                let unused = contract_lower::lint_unused_with_views(file, Some(&declared_views));
-                match unused.is_empty() {
-                    true => Ok(built),
-                    false => Err(each(unused)),
+                let res = if dev_fast {
+                    Ok(built)
+                } else {
+                    let unused = contract_lower::lint_unused_with_views(file, Some(&declared_views));
+                    match unused.is_empty() {
+                        true => Ok(built),
+                        false => Err(each(unused)),
+                    }
+                };
+                if let Some(t) = t_post {
+                    eprintln!("[exact-profile] contract.post_lower: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
                 }
+                res
             })
         }
         Err(all) => {

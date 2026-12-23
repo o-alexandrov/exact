@@ -201,7 +201,7 @@ pub fn run(request: &Request) -> Outcome {
                 Err(_) => break,
             }
         } else {
-            thread::sleep(interval.min(Duration::from_millis(200)));
+            thread::sleep(interval.min(Duration::from_millis(50)));
         }
 
         if manual || last_poll.elapsed() >= interval {
@@ -274,10 +274,12 @@ fn dev_result(
 // Keep the normal cadence on large trees. InputWatch finishes each
 // rebuild with a clean scan, so compiler time never sets the interval.
 fn poll_interval(mac: bool, scan: Duration) -> Duration {
-    if mac && scan <= Duration::from_millis(1) {
+    if scan <= Duration::from_millis(15) {
+        Duration::from_millis(50)
+    } else if mac {
         Duration::from_millis(100)
     } else {
-        Duration::from_millis(300)
+        Duration::from_millis(200)
     }
 }
 

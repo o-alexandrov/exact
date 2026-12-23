@@ -78,9 +78,38 @@ pub struct SvgImages {
     direct: HashMap<String, bool>,
 }
 
+fn expr_mentions_svg(expr: &Expr) -> bool {
+    expr.walk().any(|e| match e {
+        Expr::Str(s, _) => svg_path(s).is_some(),
+        Expr::Template(parts, _) => parts.iter().any(|p| match p {
+            contract_syntax::TemplatePart::Text(s) => s.to_ascii_lowercase().contains(".svg"),
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
+fn file_mentions_svg(file: &File) -> bool {
+    file.components.iter().any(|c| {
+        c.states.iter().any(|s| expr_mentions_svg(&s.expr))
+            || c.derives.iter().any(|d| expr_mentions_svg(&d.expr))
+            || Node::walk(&c.view).any(|n| match n {
+                Node::Element { positional, attrs, .. } => {
+                    positional.iter().any(expr_mentions_svg)
+                        || attrs.iter().any(|a| expr_mentions_svg(&a.value))
+                }
+                Node::Use { args, .. } => args.iter().any(|a| expr_mentions_svg(&a.value)),
+                _ => false,
+            })
+    })
+}
+
 impl SvgImages {
     /// Collect complete paths without enumerating the app's files.
     pub fn collect(file: &File) -> Self {
+        if !file_mentions_svg(file) {
+            return Self::default();
+        }
         let expanded = contract_syntax::expand(file).unwrap_or_default();
         let mut scope = Scope {
             component: &expanded.root,
