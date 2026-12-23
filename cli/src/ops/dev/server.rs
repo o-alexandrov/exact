@@ -819,6 +819,7 @@ fn handle_connection(mut stream: TcpStream, bound: SocketAddr, state: &Publicati
     let raw_target = request.target.as_str();
     let (path, previous) = raw_target.split_once('?').unwrap_or((raw_target, ""));
     let version = path == "/__exact_dev/version";
+    let ios_version = path == "/__exact_dev/ios-version";
     let state = {
         let mut active = state.active.lock().unwrap();
         if version && !head {
@@ -833,6 +834,14 @@ fn handle_connection(mut stream: TcpStream, bound: SocketAddr, state: &Publicati
     };
     if version {
         return write_text(&mut stream, 200, &state.revision, head);
+    }
+    if ios_version {
+        let ready = state
+            .retained
+            .last()
+            .is_some_and(|dir| dir.join("ios.ready").is_file());
+        let rev = if ready { state.revision.as_str() } else { "" };
+        return write_text(&mut stream, 200, rev, head);
     }
     let revision = &state.revision;
     let _ = match resolve_request(&state, raw_target) {
