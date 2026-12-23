@@ -142,6 +142,7 @@ fn build_cached(
         census.app_code = Some(std::mem::take(&mut cache.app_code));
         census.surfaces = crate::world::Compiler::new(cache.surfaces);
     }
+    let prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
     let start = Instant::now();
     let prev_plan_hits = session.cache_stats().plan_hits;
     let compiled;
@@ -171,6 +172,9 @@ fn build_cached(
         _ => Ok(None),
     };
     let plan_reused = session.cache_stats().plan_hits > prev_plan_hits;
+    if prof {
+        eprintln!("[exact-profile] web.contract_compile (plan_reused={plan_reused}): {:.1}ms", start.elapsed().as_secs_f64() * 1000.0);
+    }
     if options.development && plan_reused {
         if let (Some(cache), Some((plan, _))) = (cache.as_deref_mut(), compiled_ref) {
             if let Some(prev) = &cache.last_ts_fast {
@@ -233,6 +237,7 @@ fn build_cached(
             }
         }
     }
+    let t_prep = prof.then(Instant::now);
     let prepared = match checked {
         Ok(checked) => prepare_for(
             options,
@@ -246,7 +251,14 @@ fn build_cached(
         ),
         Err(errors) => Err(errors),
     };
+    if let Some(t) = t_prep {
+        eprintln!("[exact-profile] web.prepare_for: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let t_pub = prof.then(Instant::now);
     let result = publish(options, &mut census, measure, start, prepared);
+    if let Some(t) = t_pub {
+        eprintln!("[exact-profile] web.publish_disk: {:.1}ms (total {:.1}ms)", t.elapsed().as_secs_f64() * 1000.0, start.elapsed().as_secs_f64() * 1000.0);
+    }
     if let Some(cache) = cache {
         cache.app_code = census.app_code.unwrap_or_default();
         if result.exit_code == 0 {

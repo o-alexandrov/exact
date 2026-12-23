@@ -93,6 +93,7 @@ pub struct DevServer {
     /// The last build, if it matched the shown one. The next build links its assets from here.
     unshown: Option<PathBuf>,
     worker: Option<(Wake, JoinHandle<()>)>,
+    warm_worker: Option<JoinHandle<()>>,
 }
 
 impl DevServer {
@@ -155,6 +156,7 @@ impl DevServer {
             last_app_code_error: None,
             unshown: None,
             worker: Some((wake, worker)),
+            warm_worker: None,
         })
     }
 
@@ -247,9 +249,6 @@ impl DevServer {
             ..ActiveState::default()
         };
         let same = if passed {
-            if std::env::var_os("EXACT_DEV_NO_WARM").is_none() {
-                save_warm(&self.app, &self.web_root, &out, &source_paths);
-            }
             let shown = active.retained.last();
             active.error_html.is_none()
                 && shown.is_some_and(|shown| same_tree(shown, &out).unwrap_or(false))
@@ -275,13 +274,27 @@ impl DevServer {
         } else {
             if passed {
                 next.routes = read_routes(&out);
-                next.retained.push(out);
+                next.retained.push(out.clone());
             }
             let expired = (next.retained.len() > 2).then(|| next.retained.remove(0));
             *self.state.active.lock().unwrap() = Arc::new(next);
             self.state.changed.notify_all();
+            if passed && std::env::var_os("EXACT_DEV_NO_WARM").is_none() {
+                if let Some(prev) = self.warm_worker.take() {
+                    let _ = prev.join();
+                }
+                let app = self.app.clone();
+                let web_root = self.web_root.clone();
+                let out_bg = out.clone();
+                let paths_bg = source_paths.clone();
+                self.warm_worker = Some(thread::spawn(move || {
+                    save_warm(&app, &web_root, &out_bg, &paths_bg, gen)
+                }));
+            }
             if let Some(dir) = expired {
-                let _ = fs::remove_dir_all(dir);
+                thread::spawn(move || {
+                    let _ = fs::remove_dir_all(dir);
+                });
             }
         }
         BuildOutcome {
@@ -299,6 +312,9 @@ impl DevServer {
             // Closing the write end wakes poll.
             drop(wake);
             let _ = worker.join();
+        }
+        if let Some(warm) = self.warm_worker.take() {
+            let _ = warm.join();
         }
     }
 }
@@ -472,13 +488,15 @@ fn try_restore_warm(app: &Path, web_root: &Path, out: &Path) -> Option<Vec<PathB
     Some(meta.source_paths)
 }
 
-fn save_warm(app: &Path, web_root: &Path, out: &Path, source_paths: &[PathBuf]) {
+fn save_warm(app: &Path, web_root: &Path, out: &Path, source_paths: &[PathBuf], gen: u64) {
+    let prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
+    let t0 = prof.then(Instant::now);
     let Some(fingerprint) = warm_fingerprint(app, source_paths) else {
         return;
     };
     let slot = warm_slot(app);
     let warm = web_root.join(&slot);
-    let stage = web_root.join(format!("{slot}-stage-{}", std::process::id()));
+    let stage = web_root.join(format!("{slot}-stage-{}-{gen}", std::process::id()));
     let _ = fs::remove_dir_all(&stage);
     let dist = stage.join("dist");
     if copy_tree_hardlink(out, &dist).is_err() {
@@ -497,7 +515,7 @@ fn save_warm(app: &Path, web_root: &Path, out: &Path, source_paths: &[PathBuf]) 
         let _ = fs::remove_dir_all(&stage);
         return;
     }
-    let old = web_root.join(format!("{slot}-old-{}", std::process::id()));
+    let old = web_root.join(format!("{slot}-old-{}-{gen}", std::process::id()));
     let _ = fs::remove_dir_all(&old);
     if warm.exists() {
         let _ = fs::rename(&warm, &old);
@@ -506,6 +524,9 @@ fn save_warm(app: &Path, web_root: &Path, out: &Path, source_paths: &[PathBuf]) 
         let _ = fs::remove_dir_all(&stage);
     }
     let _ = fs::remove_dir_all(&old);
+    if let Some(t) = t0 {
+        eprintln!("[exact-profile] dev.save_warm (async): {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
 }
 
 fn bind_range(address: Ipv4Addr, from: u16, to: u16) -> Result<TcpListener, String> {

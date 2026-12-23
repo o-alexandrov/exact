@@ -452,6 +452,8 @@ fn prepare_inner(
         .filter(|r| r.app_source_maps)
         .map(|_| BTreeMap::new());
     let mut type_warning = None;
+    let web_prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
+    let t_web_ad = web_prof.then(std::time::Instant::now);
     let app_data_wasm_sha256 =
         match resource::sources::preserve_viewport_rows(&mut compiled, |plan| {
             app_data::specialize(
@@ -498,6 +500,9 @@ fn prepare_inner(
             Some(app_data::Input::Wasm(digest)) => Some(digest),
             None => None,
         };
+    if let Some(t) = t_web_ad {
+        eprintln!("[exact-profile]   web.app_data_specialize: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     OpenStage::Routes.report(options, census)?;
     let location_params = routes::location_params(&compiled);
     let location_rows = routes::location_rows(&compiled, &location_params);
