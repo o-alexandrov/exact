@@ -26,6 +26,7 @@ pub(crate) struct ContextKey {
     pub(crate) a11y_merged: bool,
     /// The `with style` rows around the call ([`crate::components_styles`]), 0 for none.
     pub(crate) style: u32,
+    pub(crate) in_text: bool,
 }
 
 /// A helper can put the same call under a popover and an ordinary parent.
@@ -34,11 +35,15 @@ pub(crate) type SiteContexts = BTreeMap<(String, Span, bool), ContextKey>;
 
 impl ContextKey {
     pub(crate) fn suffix(self) -> &'static str {
-        match (self.popover_child, self.a11y_merged) {
-            (false, false) => "",
-            (true, false) => "$pop",
-            (false, true) => "$a11y",
-            (true, true) => "$pop$a11y",
+        match (self.popover_child, self.a11y_merged, self.in_text) {
+            (false, false, false) => "",
+            (true, false, false) => "$pop",
+            (false, true, false) => "$a11y",
+            (true, true, false) => "$pop$a11y",
+            (false, false, true) => "$text",
+            (true, false, true) => "$pop$text",
+            (false, true, true) => "$a11y$text",
+            (true, true, true) => "$pop$a11y$text",
         }
     }
 
@@ -694,7 +699,8 @@ impl<'a> Lowerer<'a> {
             }
             let outer_arm_owners = std::mem::take(&mut self.sharing.svg_arm_owners);
             let view = self.scene_view(&view);
-            self.nodes(&view, None, Some(def.arm), &scope, 0, None);
+            let body_parent_tag = def.context.in_text.then_some("text");
+            self.nodes(&view, None, Some(def.arm), &scope, 0, body_parent_tag);
             self.sharing.svg_arm_owners = outer_arm_owners;
             self.swap_mappings(&mut tables);
             self.components.mappings.insert(def.id.0, tables);
@@ -761,12 +767,17 @@ impl<'a> Lowerer<'a> {
             .map(|&context| ContextKey { style, ..context })
             .and_then(|context| self.components.defs.get(&(name.to_owned(), context)))
             .or_else(|| {
+                let in_text = matches!(
+                    parent_tag,
+                    Some("text" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+                );
                 self.components.defs.get(&(
                     name.to_owned(),
                     crate::components::ContextKey {
                         popover_child: popover,
                         a11y_merged: false,
                         style,
+                        in_text,
                     },
                 ))
             })
@@ -777,6 +788,7 @@ impl<'a> Lowerer<'a> {
                         popover_child: false,
                         a11y_merged: false,
                         style,
+                        in_text: false,
                     },
                 ))
             })

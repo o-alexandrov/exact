@@ -9,19 +9,28 @@ pub(super) fn check(
     expanded: &[Attr],
     vertical: Option<&Attr>,
     children: &[Node],
+    defs: &BTreeMap<(String, crate::components::ContextKey), crate::components::CompiledDef<'_>>,
 ) -> Result<(), LowerError> {
     // Regions have no node of their own: a `for`, `if` or `match`
     // among a paragraph's runs produces only its runs (LLP 1011.002
     // D1). An image in the text is a child of the paragraph or of a
     // `text` in it.
-    fn run(c: &Node, images: bool) -> bool {
+    fn run(
+        c: &Node,
+        images: bool,
+        defs: &BTreeMap<(String, crate::components::ContextKey), crate::components::CompiledDef<'_>>,
+    ) -> bool {
         match c {
             Node::Element { tag, .. } => {
                 matches!(tag.as_str(), "text" | "strong" | "em" | "time")
                     || images && tag == "image"
             }
-            Node::Use { .. } | Node::Children { .. } => false,
-            region => region.children().all(|c| run(c, images)),
+            Node::Use { name, .. } => defs
+                .iter()
+                .find(|((n, ctx), _)| n == name && ctx.in_text)
+                .is_some_and(|(_, def)| def.component.view.iter().all(|v| run(v, images, defs))),
+            Node::Children { .. } => false,
+            region => region.children().all(|c| run(c, images, defs)),
         }
     }
     // A `text` that holds runs, not a string or a `time` value.
@@ -58,7 +67,7 @@ pub(super) fn check(
             a.span,
         );
     }
-    if let Some(bad) = children.iter().find(|c| !run(c, paragraph)) {
+    if let Some(bad) = children.iter().find(|c| !run(c, paragraph, defs)) {
         return err(
             "lower-leaf-children",
             if paragraph {

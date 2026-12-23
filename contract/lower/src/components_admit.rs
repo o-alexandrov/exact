@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// pure-display bodies; `LLP 1243.002` D4). A `canvas` or a bare `button` changes only the
 /// look of a button ([`Lowerer::drawn_apart`](crate::Lowerer::drawn_apart)).
 const BAD_TAGS: &[&str] = &[
-    "dl", "g", "option", "p", "select", "svg", "text", "time",
+    "dl", "g", "option", "select", "svg", "time",
 ];
 /// The element tags a compiled body may hold. Their lowering reads `parent_tag` only for
 /// a paragraph, `select`, table or SVG parent, which [`PLAIN`] and [`BAD_TAGS`] exclude.
@@ -258,7 +258,7 @@ fn use_contexts<'a>(
                     (None, Some("unproved_tint"))
                 } else if holds_page(children) {
                     (None, Some("page_scroll"))
-                } else if at.plain
+                } else if (at.plain || at.in_text)
                     && !at.bad
                     && !reads_place
                     && !(at.boxed && boxed(name))
@@ -269,6 +269,7 @@ fn use_contexts<'a>(
                             popover_child: at.popover,
                             a11y_merged: at.merged,
                             style: 0,
+                            in_text: at.in_text,
                         }),
                         None,
                     )
@@ -294,6 +295,10 @@ fn use_contexts<'a>(
                 at.merged |= merges
                     .clone()
                     .any(|a| matches!(a.value, Expr::Bool(true, _)));
+                at.in_text = matches!(
+                    tag.as_str(),
+                    "text" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                );
                 at.bad |= BAD_TAGS.contains(&tag.as_str())
                     || bad_button
                     || (styled_list && !virtual_cell)
@@ -329,6 +334,8 @@ struct Place {
     popover: bool,
     /// Inside `a11y-merge`.
     merged: bool,
+    /// Nearest element is a paragraph/text container.
+    in_text: bool,
     /// Inside an element that every shared body would have to know.
     bad: bool,
     /// Inside a virtualized list with the platform's rows.
@@ -1119,24 +1126,26 @@ pub(crate) fn prepare_with_expanded_tier(
             }
             // A tainted occurrence or inconsistent accessibility merge forces
             // the entire span inline. Popover variants can be retained separately.
-            let mut span_ctx: BTreeMap<Span, Option<bool>> = BTreeMap::new();
+            let mut span_ctx: BTreeMap<Span, Option<(bool, bool)>> = BTreeMap::new();
             for &(span, ctx, _) in all {
-                let merged = ctx.map(|c| c.a11y_merged);
+                let key = ctx.map(|c| (c.a11y_merged, c.in_text));
                 span_ctx
                     .entry(span)
                     .and_modify(|prev| {
-                        if *prev != merged {
+                        if *prev != key {
                             *prev = None;
                         }
                     })
-                    .or_insert(merged);
+                    .or_insert(key);
             }
             let mut kept_any = false;
             let mut dropped = crate::components_census::site_drop_reason(all, had_valid_ctx, true);
             for (ctx, spans) in groups {
                 let clean: Vec<Span> = spans
                     .into_iter()
-                    .filter(|sp| span_ctx.get(sp).copied().flatten() == Some(ctx.a11y_merged))
+                    .filter(|sp| {
+                        span_ctx.get(sp).copied().flatten() == Some((ctx.a11y_merged, ctx.in_text))
+                    })
                     .collect();
                 if clean.len() < min_uses {
                     continue;
