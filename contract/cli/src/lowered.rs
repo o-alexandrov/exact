@@ -1336,7 +1336,33 @@ fn compile_file_as_shared<'a>(
                 }
                 res
             } else {
-                contract_types::check_all(file, mapped, contract_lower::tags::style, strings)
+                let dev_hint = matches!(capture, CaptureSites::Publication { omissions: true })
+                    .then(|| cx.cache.as_deref().map(|c| c.last_framed.clone()))
+                    .flatten()
+                    .filter(|s| !s.is_empty());
+                if let Some(hint) = dev_hint {
+                    match contract_types::check_all_with_unexpanded_hint(
+                        file,
+                        mapped,
+                        Some(&hint),
+                        contract_lower::tags::style,
+                        strings.clone(),
+                    ) {
+                        Ok(ok) => Ok(ok),
+                        Err(errs) => {
+                            if prof {
+                                eprintln!("[exact-profile]   dev_hint fallback ({} errors):", errs.len());
+                                for e in errs.iter().take(10) {
+                                    eprintln!("[exact-profile]     - [{}] {}", e.id, e.message);
+                                }
+                            }
+                            // Fall back to exact full check if the hint caused any type refusal.
+                            contract_types::check_all(file, mapped, contract_lower::tags::style, strings)
+                        }
+                    }
+                } else {
+                    contract_types::check_all(file, mapped, contract_lower::tags::style, strings)
+                }
             };
             let fresh = fresh_result.map_err(|all| {
                 // Reused types where checking again refuses: stale.
@@ -1526,6 +1552,7 @@ fn compile_file_as_shared<'a>(
     }
     if let (Some(key), Ok((LoweredPlan::Ordinary(plan), sites))) = (cache_key, &result) {
         if let (Some(cache), Some(reads)) = (cx.cache.as_deref_mut(), captured.reads.take()) {
+            cache.last_framed = std::mem::take(&mut captured.fully_framed);
             cache.lowered = Some(Arc::new(crate::cache::Lowered {
                 file: authored.clone(),
                 key,

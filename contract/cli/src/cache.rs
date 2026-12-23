@@ -97,6 +97,8 @@ pub struct SessionCache {
     designs: HashMap<[u8; 32], Entry<Arc<forma::Design>>>,
     data: HashMap<(PathBuf, [u8; 32]), Entry<Arc<str>>>,
     pub(crate) lowered: Option<Arc<Lowered>>,
+    /// Framed component names admitted by the previous successful dev compile.
+    pub(crate) last_framed: std::collections::BTreeSet<String>,
     stats: CacheStats,
 }
 
@@ -131,6 +133,7 @@ impl SessionCache {
         self.designs.clear();
         self.data.clear();
         self.lowered = None;
+        self.last_framed.clear();
     }
 
     pub(crate) fn reuse_lowered(&mut self, file: &File, key: &LoweredKey) -> Option<&Lowered> {
