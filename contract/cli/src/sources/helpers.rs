@@ -49,7 +49,10 @@ pub(super) fn described(u: &UseDecl) -> String {
     let names = u
         .names
         .iter()
-        .map(|n| n.name.as_str())
+        .map(|n| match &n.alias {
+            Some(alias) if n.name == "*" => format!("* as {alias}"),
+            _ => n.name.clone(),
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!("`use {names} from \"{}\"`", u.path)

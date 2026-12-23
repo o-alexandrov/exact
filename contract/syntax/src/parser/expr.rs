@@ -415,6 +415,16 @@ impl Parser<'_> {
             if field == "from" && matches!(&e, Expr::Ident(n, _) if n == "Array") {
                 return self.array_from_length(span);
             }
+            if let Expr::Ident(ns, _) = &e {
+                if self.namespaces.contains(ns.as_str()) {
+                    let qualified = format!("{ns}.{field}");
+                    let below = self.last;
+                    self.bump();
+                    let args = self.call_args()?;
+                    self.built(below.max(self.last), span)?;
+                    return Ok(Expr::Call(qualified, args, span));
+                }
+            }
             if matches!(
                 field.as_str(),
                 "find" | "some" | "every" | "isSome" | "isNone" | "prepend" | "append" | "toggle"
@@ -982,6 +992,7 @@ impl Parser<'_> {
         sub.depth = self.depth;
         sub.view_depth = self.view_depth;
         sub.in_block = self.in_block;
+        sub.namespaces = self.namespaces.clone();
         Ok(sub)
     }
 

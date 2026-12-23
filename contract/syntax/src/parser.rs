@@ -213,6 +213,8 @@ struct Parser<'src> {
     cst: Option<blocks::CstSink>,
     /// When true, `binary()` stops before `===` so `assert lhs === rhs` can consume it.
     stop_before_strict_eq: bool,
+    /// Namespace aliases declared by `use * as alias from "..."` in this file.
+    namespaces: std::collections::HashSet<String>,
 }
 
 type R<T> = Result<T, SyntaxError>;
@@ -785,6 +787,16 @@ impl Parser<'_> {
         let span = self.expect_word("use")?;
         let names = if self.at_punct("{") {
             self.parse_grouped_use_names(span)?
+        } else if self.eat_punct("*") {
+            self.expect_word("as")?;
+            let (alias, alias_span) = self.ident()?;
+            self.names.names.insert(span, alias_span);
+            self.namespaces.insert(alias.clone());
+            vec![UseName {
+                name: "*".into(),
+                alias: Some(alias),
+                span: alias_span,
+            }]
         } else {
             let mut names = Vec::new();
             loop {
