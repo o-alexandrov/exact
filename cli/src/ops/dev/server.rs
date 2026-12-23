@@ -63,6 +63,7 @@ struct ActiveState {
 }
 
 struct Publication {
+    app: PathBuf,
     active: Mutex<Arc<ActiveState>>,
     changed: Condvar,
 }
@@ -133,6 +134,7 @@ impl DevServer {
         fs::create_dir_all(&run_root).map_err(|e| format!("create {}: {e}", run_root.display()))?;
 
         let state = Arc::new(Publication {
+            app: app.clone(),
             changed: Condvar::new(),
             active: Mutex::new(Arc::new(ActiveState {
                 revision: format!("{run_id}-0"),
@@ -839,7 +841,7 @@ fn parse_request(
     })
 }
 
-fn handle_connection(mut stream: TcpStream, bound: SocketAddr, state: &Publication) {
+fn handle_connection(mut stream: TcpStream, bound: SocketAddr, pub_state: &Publication) {
     let deadline = Instant::now() + IO_TIMEOUT;
     let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
@@ -853,9 +855,9 @@ fn handle_connection(mut stream: TcpStream, bound: SocketAddr, state: &Publicati
     let version = path == "/__exact_dev/version";
     let ios_version = path == "/__exact_dev/ios-version";
     let state = {
-        let mut active = state.active.lock().unwrap();
+        let mut active = pub_state.active.lock().unwrap();
         if version && !head {
-            (active, _) = state
+            (active, _) = pub_state
                 .changed
                 .wait_timeout_while(active, Duration::from_millis(400), |s| {
                     s.revision == previous
@@ -866,6 +868,14 @@ fn handle_connection(mut stream: TcpStream, bound: SocketAddr, state: &Publicati
     };
     if version {
         return write_text(&mut stream, 200, &state.revision, head);
+    }
+    if ios_version || path == "/ios.plan" || path == "/ios.ibc" {
+        exact_static_web::enable_dev_ios_emit();
+        if let Some(dir) = state.retained.last() {
+            if !dir.join("ios.ready").is_file() {
+                exact_static_web::spawn_ios_emit_for_dir(&pub_state.app, dir);
+            }
+        }
     }
     if ios_version {
         let ready = state

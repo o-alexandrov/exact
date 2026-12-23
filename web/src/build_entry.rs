@@ -1,8 +1,26 @@
 //! Public build entrypoints and publication wrappers for `exact-static-web`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+static DEV_IOS_EMIT_ENABLED: AtomicBool = AtomicBool::new(false);
+static DEV_IOS_EMIT_ACTIVE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+fn dev_ios_emit_active() -> &'static Mutex<HashSet<PathBuf>> {
+    DEV_IOS_EMIT_ACTIVE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+pub fn enable_dev_ios_emit() {
+    DEV_IOS_EMIT_ENABLED.store(true, Ordering::Relaxed);
+}
+
+fn dev_ios_emit_enabled() -> bool {
+    DEV_IOS_EMIT_ENABLED.load(Ordering::Relaxed)
+        || std::env::var_os("EXACT_DEV_EMIT_IOS").is_some()
+}
 
 use exact_op::{Envelope, Outcome, Receipt};
 use serde_json::json;
@@ -304,7 +322,7 @@ fn build_cached(
                 }
         }
     }
-    if options.development && result.exit_code == 0 && std::env::var_os("EXACT_DEV_EMIT_IOS").is_some() {
+    if options.development && result.exit_code == 0 && dev_ios_emit_enabled() {
         if let Ok(app_dir) = options.app.canonicalize() {
             spawn_ios_emit(options, &app_dir);
         }
@@ -347,12 +365,36 @@ fn write_app_modules(out: &Path, files: &BTreeMap<String, Vec<u8>>) -> std::io::
 }
 
 fn spawn_ios_emit(options: &Build, app_dir: &Path) {
-    if std::env::var_os("EXACT_DEV_EMIT_IOS").is_none() {
+    if !dev_ios_emit_enabled() {
         return;
     }
-    let app_dir = app_dir.to_owned();
-    let out = options.out.clone();
+    spawn_ios_emit_for_dir(app_dir, &options.out);
+}
+
+pub fn spawn_ios_emit_for_dir(app_dir: &Path, out: &Path) {
+    if out.join("ios.ready").is_file() {
+        return;
+    }
+    let Ok(app_dir) = app_dir.canonicalize() else {
+        return;
+    };
+    let out = out.to_owned();
+    {
+        let mut active = dev_ios_emit_active().lock().unwrap_or_else(|e| e.into_inner());
+        if !active.insert(out.clone()) {
+            return;
+        }
+    }
     std::thread::spawn(move || {
+        struct ActiveGuard(PathBuf);
+        impl Drop for ActiveGuard {
+            fn drop(&mut self) {
+                if let Ok(mut active) = dev_ios_emit_active().lock() {
+                    active.remove(&self.0);
+                }
+            }
+        }
+        let _guard = ActiveGuard(out.clone());
         let mut session = contract::CompileSession::new();
         let entry = app_dir.join("app.contract");
         match session.compile_path_ported_for_target(&entry, "ios") {
