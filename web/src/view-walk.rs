@@ -142,7 +142,7 @@ fn nodes(
     let ink_reach = plan
         .facts
         .ink_boundaries
-        .get_or_init(|| mode::ink_reach(plan))
+        .get_or_init(|| mode::ink_reach(plan).map(std::sync::Arc::new))
         .as_ref()
         .map_err(Clone::clone)?;
     let prefix = census.fragment_mode.as_deref().unwrap_or("--exact-mode-");
