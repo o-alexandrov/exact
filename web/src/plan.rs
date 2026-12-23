@@ -382,6 +382,7 @@ pub(crate) struct Facts {
     /// The place among the page's functions of each `fn` body it prints once and calls.
     pub(crate) shared_fns: OnceCell<Vec<Option<usize>>>,
     pub(crate) printed_fns: RefCell<crate::expr::fns::Printed>,
+    pub(crate) action_functions: RefCell<BTreeMap<u32, String>>,
     pub(crate) view: Arc<ViewIndex>,
     #[cfg(test)]
     pub(crate) route_index_work: Cell<u64>,

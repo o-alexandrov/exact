@@ -490,14 +490,21 @@ fn literal_walk_checks_every_body_after_the_inline_stack_fills() {
 }
 
 #[test]
-fn an_action_prop_call_requires_a_framed_binding() {
+fn an_action_prop_call_accepts_direct_action_ids_and_rejects_out_of_range() {
     let mut b = PlanBuilder::new(1, 2);
     let mut call = Asm::new();
     call.call_action_prop(exact_plan::ActionsId(0), 0);
     let body = b.code(call);
     b.action("tap", &[], &[], body);
+    assert!(b.finish().is_ok());
+
+    let mut b2 = PlanBuilder::new(1, 2);
+    let mut bad = Asm::new();
+    bad.call_action_prop(exact_plan::ActionsId(1), 0);
+    let bad_body = b2.code(bad);
+    b2.action("tap", &[], &[], bad_body);
     assert!(matches!(
-        b.finish(),
+        b2.finish(),
         Err(exact_plan::PlanError::BadCode { .. })
     ));
 }
