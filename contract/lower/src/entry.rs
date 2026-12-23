@@ -449,6 +449,7 @@ fn lower_expanded<'a>(
             expanded,
             capture != CaptureSites::Verification,
             tier.compiles_frames(),
+            &cx.admit_dropped_hint,
             census,
             apart,
             &options,
@@ -638,6 +639,7 @@ fn lower_expanded<'a>(
         *cap = cx.take_capture();
         if let Some(prep) = &selective {
             cap.fully_framed = prep.fully_framed.clone();
+            cap.admit_dropped = prep.admit_dropped.clone();
         }
     }
     let mut extra_warnings = asset_warnings;

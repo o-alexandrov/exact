@@ -99,6 +99,13 @@ pub struct SessionCache {
     pub(crate) lowered: Option<Arc<Lowered>>,
     /// Framed component names admitted by the previous successful dev compile.
     pub(crate) last_framed: std::collections::BTreeSet<String>,
+    /// Candidate component names dropped by the previous dev compile's framing fixpoint.
+    pub(crate) last_admit_dropped: std::collections::BTreeSet<String>,
+    /// Resolved `use` specifiers cached across dev rebuilds (validated via `exists()` on hit).
+    pub(crate) resolved_uses: HashMap<
+        (PathBuf, String, crate::resolve::Origin, bool),
+        (crate::resolve::Resolved, Vec<PathBuf>),
+    >,
     stats: CacheStats,
 }
 
@@ -134,6 +141,8 @@ impl SessionCache {
         self.data.clear();
         self.lowered = None;
         self.last_framed.clear();
+        self.last_admit_dropped.clear();
+        self.resolved_uses.clear();
     }
 
     pub(crate) fn reuse_lowered(&mut self, file: &File, key: &LoweredKey) -> Option<&Lowered> {

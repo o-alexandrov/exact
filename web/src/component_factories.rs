@@ -28,6 +28,161 @@ use exact_core_engine::style_snapshot::SsrOccurrence;
 use exact_kernel_style::StyleId;
 use exact_plan::{BindingsRow, ComponentUsesId, DerivesId, Opcode, TypeKind};
 
+/// Pre-emit all framed `component_defs` in parallel during `--dev` builds.
+#[cfg(not(test))]
+pub(crate) fn parallel_preemit_defs(
+    plan: &Plan,
+    scope: &Scope,
+    census: &mut Census,
+    split: bool,
+    emit_body: fn(&Plan, exact_plan::ArmsId, &mut Census, &Scope, bool) -> Result<String, String>,
+) -> Result<(), String> {
+    let n = plan.component_defs.len();
+    if n < 16 || !census.development || census.paint.is_some() || !census.sites.is_empty() {
+        return Ok(());
+    }
+    let threads = std::thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(n / 8)
+        .max(1);
+    if threads <= 1 {
+        return Ok(());
+    }
+    let all_defs: std::collections::BTreeSet<u32> = (0..n as u32).collect();
+    let raw: &exact_plan::Plan = plan;
+    let facts_maker = plan.facts.worker();
+    let census_maker = census.worker();
+    let flat_view = plan.facts.flat_view.get();
+    if !plan.facts.viewport_bake.is_empty() || !plan.facts.tx_constant_derives.is_empty() {
+        return Ok(());
+    }
+    let route_inputs = plan.facts.route_inputs.clone();
+    let route_arms = plan.facts.route_arms.clone();
+    let live_style_choice = plan.facts.live_style_choice;
+    let live_length = plan.facts.live_length;
+    let embed_non_doc = plan.facts.embed_non_doc.get();
+    let scope_turns = scope.turns;
+    let scope_flat = scope.flat;
+    let scope_instances = scope.instances;
+    let scope_qualified_keys = scope.qualified_keys;
+    let scope_guarded_resource = scope.guarded_resource;
+    let chunk = n.div_ceil(threads);
+    let results: Vec<Result<_, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let start = t * chunk;
+                let end = ((t + 1) * chunk).min(n);
+                let route_inputs = route_inputs.clone();
+                let route_arms = route_arms.clone();
+                let all_defs = &all_defs;
+                std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(s, move || -> Result<_, String> {
+                        let mut local_facts = facts_maker();
+                        local_facts.flat_view.set(flat_view);
+                        local_facts.route_inputs = route_inputs;
+                        local_facts.route_arms = route_arms;
+                        local_facts.live_style_choice = live_style_choice;
+                        local_facts.live_length = live_length;
+                        local_facts.embed_non_doc.set(embed_non_doc);
+                        let local_plan = Plan::with_facts(raw, local_facts);
+                        let mut local_census = census_maker(t);
+                        local_census.view_functions =
+                            crate::shapes::ViewFunctions::with_prefix(format!("d{t}_"));
+                        local_census.emitted_component_defs = all_defs.clone();
+                        for idx in start..end {
+                            let def_id = exact_plan::ComponentDefsId(idx as u32);
+                            let def = local_plan.component_def(def_id);
+                            let df = local_plan.def_frame(def_id);
+                            let has_props = !def.props.is_empty();
+                            let has_actions = df.is_some_and(|f| !f.action_props.is_empty());
+                            let has_slot = local_plan
+                                .component_slots
+                                .iter()
+                                .any(|sl| sl.def == def_id);
+                            let carrier_region = local_plan.arm(def.arm).region.0;
+                            let mut def_scope = Scope::default();
+                            def_scope.turns = scope_turns;
+                            def_scope.flat = scope_flat;
+                            def_scope.instances =
+                                scope_instances || df.is_some_and(|f| f.slots.len > 0);
+                            def_scope.qualified_keys = scope_qualified_keys;
+                            def_scope.guarded_resource = scope_guarded_resource;
+                            def_scope.component_def =
+                                Some((idx as u32, def.props.start, def.props.len, carrier_region));
+                            def_scope.component_def_has_actions = has_actions;
+                            def_scope.component_def_has_slot = has_slot;
+                            def_scope = def_scope.with(None, None, false).in_region(carrier_region);
+                            let body =
+                                emit_body(&local_plan, def.arm, &mut local_census, &def_scope, split)?;
+                            let timers =
+                                def_timers(&local_plan, def_id, &def_scope, &mut local_census)?;
+                            let body = if timers.is_empty() {
+                                format!("return {body}")
+                            } else {
+                                format!("const $view={body};{timers}return $view")
+                            };
+                            let mut params = String::from("k");
+                            params.push_if(has_props, ",$p");
+                            params.push_if(has_actions, ",$f");
+                            params.push_if(has_slot, ",$s");
+                            let factory = format!("_c{idx}");
+                            local_census
+                                .view_functions
+                                .declare_named(&factory, &params, &body);
+                        }
+                        let view_fns = std::mem::take(&mut local_census.view_functions);
+                        let mode_css = std::mem::take(&mut local_census.mode_css);
+                        let list_windows = std::mem::take(&mut local_census.list_windows);
+                        let root_height = local_census.root_height;
+                        let local_insets = local_census.local_insets;
+                        let paired_paint = local_census.paired_paint;
+                        let delta = local_census.into_worker_delta();
+                        Ok((
+                            local_plan.facts.into_view_worker_delta(),
+                            view_fns,
+                            mode_css,
+                            list_windows,
+                            root_height,
+                            local_insets,
+                            paired_paint,
+                            delta,
+                        ))
+                    })
+                    .expect("spawn def worker")
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("def worker panicked"))
+            .collect()
+    });
+    for res in results {
+        let (
+            local_facts,
+            view_fns,
+            mode_css,
+            list_windows,
+            root_height,
+            local_insets,
+            paired_paint,
+            delta,
+        ) = res?;
+        plan.facts.merge_view_worker_delta(local_facts);
+        census.view_functions.merge_from(view_fns);
+        census.mode_css.extend(mode_css);
+        census.list_windows.merge_from(&list_windows);
+        census.root_height |= root_height;
+        census.local_insets = census.local_insets.max(local_insets);
+        census.paired_paint |= paired_paint;
+        census.merge_worker(delta, 0);
+    }
+    census.emitted_component_defs.extend(0..n as u32);
+    Ok(())
+}
+
 /// Format a numeric or tint binding that reads a component prop.
 pub(crate) fn dynamic_style(
     plan: &Plan,
