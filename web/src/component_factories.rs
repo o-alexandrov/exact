@@ -276,7 +276,11 @@ fn emit_action_prop_arg(
             let mut action_scope = scope.clone();
             action_scope.ordered = true;
             action_scope.callback_event = acts.is_some();
-            census.action_expression(plan, ua.target, &action_scope, &site)
+            let body = census.action_expression(plan, ua.target, &action_scope, &site);
+            census
+                .view_functions
+                .hoist_action_id(plan, &action_scope, ua.target, body.clone())
+                .unwrap_or(body)
         };
     for (index, param) in target.params.iter().enumerate().skip(curried_count) {
         let place = finite_writes::Site::Passed(act_id.0, index);

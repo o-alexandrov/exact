@@ -119,14 +119,29 @@ impl ViewFunctions {
         handler: &exact_plan::HandlersRow,
         body: String,
     ) -> Result<String, String> {
+        self.hoist_action_id(plan, scope, handler.action, body)
+    }
+
+    pub fn hoist_action_id(
+        &mut self,
+        plan: &Plan,
+        scope: &crate::expr::Scope,
+        action_id: exact_plan::ActionsId,
+        body: String,
+    ) -> Result<String, String> {
         if !scope.flat || body.len() <= 64 {
             return Ok(body);
         }
-        let action = plan.action(handler.action);
+        let action = plan.action(action_id);
         let uses = self.action_uses.get_or_insert_with(|| {
             let mut uses = HashMap::new();
             for h in plan.view_handlers() {
                 *uses.entry(plan.action(h.action).body).or_default() += 1;
+            }
+            for ua in &plan.component_use_actions {
+                if plan.component_action_prop(ua.target).is_none() {
+                    *uses.entry(plan.action(ua.target).body).or_default() += 1;
+                }
             }
             uses
         });
