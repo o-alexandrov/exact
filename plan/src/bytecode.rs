@@ -532,7 +532,16 @@ pub fn js_number(n: f64) -> String {
 /// Finite `f64` as a parenthesized-when-negative JavaScript number literal,
 /// keeping a leading `-` apart from any preceding unary or binary operator.
 pub fn js_number_literal(n: f64) -> Option<String> {
-    n.is_finite().then(|| js_number_expr(n))
+    if !n.is_finite() {
+        return None;
+    }
+    if n == f64::MAX {
+        return Some("Number.MAX_VALUE".into());
+    }
+    if n == -f64::MAX {
+        return Some("(-Number.MAX_VALUE)".into());
+    }
+    Some(js_number_expr(n))
 }
 
 /// Any `f64` (including `NaN`, `Infinity`, and `-Infinity`) as a JavaScript

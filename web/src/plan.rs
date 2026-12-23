@@ -394,6 +394,7 @@ pub(crate) struct Facts {
     /// The constant lists that a page prints once and names, each at its place.
     pub(crate) shared_lists: OnceCell<Vec<crate::expr::fns::ConstantList>>,
     pub(crate) printed_fns: RefCell<crate::expr::fns::Printed>,
+    pub(crate) action_functions: RefCell<BTreeMap<u32, String>>,
     pub(crate) view: Arc<ViewIndex>,
     #[cfg(test)]
     pub(crate) route_index_work: Cell<u64>,

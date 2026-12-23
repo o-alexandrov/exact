@@ -511,12 +511,17 @@ fn split_tx(
                 false,
                 false,
             )?);
-            let derives: String = facts
+            let mut derives: String = facts
                 .derive_functions
                 .borrow()
                 .values()
                 .map(String::as_str)
                 .collect();
+            facts
+                .action_functions
+                .borrow()
+                .values()
+                .for_each(|b| derives.push_str(b));
             let view_code =
                 shapes.runtime(&selected_plan, reached_len, true) + &local.view_functions.take();
             let fns = crate::expr::fns::definitions(

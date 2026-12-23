@@ -1188,10 +1188,10 @@ impl<const DATA: bool, const SELECT: u32> Scope for Image<'_, DATA, SELECT> {
         args: Vec<Value>,
         pc: usize,
     ) -> Result<(), Trap> {
-        if const { SELECT & crate::COMPONENTS == 0 } {
+        let (plan, _) = self.allowed.ok_or(Trap::Malformed { pc })?;
+        if const { SELECT & crate::COMPONENTS == 0 } && plan.component_action_prop(prop).is_some() {
             return Err(Trap::Malformed { pc });
         }
-        let (plan, _) = self.allowed.ok_or(Trap::Malformed { pc })?;
         if self.call_depth >= 16 {
             return Err(Trap::CallDepth { pc });
         }

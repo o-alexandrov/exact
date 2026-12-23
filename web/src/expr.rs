@@ -145,6 +145,9 @@ pub(crate) struct Scope {
     pub(crate) component_def_has_slot: bool,
     pub(crate) enclosing_list: Option<std::rc::Rc<str>>,
     pub(crate) enclosing_kept: Option<std::rc::Rc<str>>,
+    /// True while emitting a shared `_a<id>(k,$stores,p0,...)` action helper that receives
+    /// the caller's `$stores` array instead of allocating/flushing its own.
+    pub(crate) shared_stores: bool,
     frames: Vec<Frame>,
     // The innermost frames still exist where an owner's expression runs.
     shift: u32,

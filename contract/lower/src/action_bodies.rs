@@ -85,6 +85,31 @@ pub(super) fn prune(plan: &mut Plan, sites: Option<&mut Sites>, instances: &[u32
     for id in plan.result_actions() {
         keep[id.0 as usize] = true;
     }
+    // Retain any action transitively called via `Opcode::CallActionProp`.
+    let mut stack: Vec<usize> = keep
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &live)| live.then_some(i))
+        .collect();
+    while let Some(i) = stack.pop() {
+        let code = plan.actions[i].body;
+        if code.len == 0 {
+            continue;
+        }
+        let body = plan.code(code);
+        if !body.contains(&(Opcode::CallActionProp as u8)) {
+            continue;
+        }
+        for op in instructions(body).flatten() {
+            if op.op == Opcode::CallActionProp {
+                let target = op.args[0] as usize;
+                if target < keep.len() && !keep[target] {
+                    keep[target] = true;
+                    stack.push(target);
+                }
+            }
+        }
+    }
     if keep.iter().all(|&live| live) {
         return;
     }
@@ -169,14 +194,13 @@ fn compact(plan: &mut Plan, ids: &[Option<ActionsId>]) {
     let code = std::mem::take(plan.code_mut());
     let mut bytes = Vec::new();
     let mut offsets = HashMap::new();
-    let has_action_props = !plan.component_use_actions.is_empty();
     plan.each_code_mut(&mut |c| {
         if c.len != 0 {
             c.offset = *offsets.entry(*c).or_insert_with(|| {
                 let offset = bytes.len();
                 let body = &code[c.offset as usize..(c.offset + c.len) as usize];
                 bytes.extend_from_slice(body);
-                if has_action_props && body.contains(&(Opcode::CallActionProp as u8)) {
+                if body.contains(&(Opcode::CallActionProp as u8)) {
                     remap_calls(body, &mut bytes[offset..], ids);
                 }
                 offset as u32

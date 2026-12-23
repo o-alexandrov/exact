@@ -138,10 +138,6 @@ fn write_operand(w: &mut String, op: &Opcode, codec: Codec) {
         Codec::Idx(table) => {
             write_index(w, &table);
             match name {
-                "CallActionProp" => w.push_str(r#"                    if self.component_use_actions.is_empty() || self.component_action_prop(ActionsId(index)).is_none() {
-                        return Err(CodeError::BadIndex { pc, table: "component_use_actions", index });
-                    }
-"#),
                 "SendKey" | "PendingKey" | "Send" => {
                     let _ = writeln!(w, r#"                    #[cfg(exact_send_keys)]
                     {{
