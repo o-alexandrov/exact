@@ -177,6 +177,7 @@ pub(crate) struct Census {
 }
 
 /// `Send` accumulated output of one parallel worker's `Census`.
+#[derive(Clone)]
 pub(crate) struct WorkerCensusDelta {
     boots: BTreeMap<String, crate::tx_lazy::Boot>,
     css_sheet: crate::css_sheet::Sheet,

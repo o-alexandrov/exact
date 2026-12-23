@@ -77,7 +77,7 @@ fn fast_referenced_names(body: &str, candidates: &[&str]) -> Vec<String> {
     found
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ViewFunctions {
     prefix: String,
     bodies: Vec<String>,
