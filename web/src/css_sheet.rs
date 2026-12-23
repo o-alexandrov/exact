@@ -360,6 +360,7 @@ fn base36_class(n: usize) -> String {
     name
 }
 
+#[derive(Clone)]
 struct Entry {
     css: Arc<str>,
     uses: usize,
@@ -371,7 +372,7 @@ struct Entry {
 pub(crate) type Class = (String, Arc<str>);
 
 /// Publication-wide static CSS class table.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct Sheet {
     pub(crate) enabled: bool,
     pub(crate) inline_direction: bool,
@@ -496,6 +497,10 @@ impl Sheet {
             sheet.entries[id].class_name = Some(name.clone());
         }
         sheet
+    }
+
+    pub(crate) fn mark(&self) -> &str {
+        &self.mark
     }
 
     pub(crate) fn next_doc(&mut self) {

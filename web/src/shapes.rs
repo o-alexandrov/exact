@@ -29,7 +29,7 @@ pub(crate) struct Shapes {
 /// The environment keeps version inputs first and the lexical frame at the end.
 /// Slots in the session stay live. Items, indices and the instance key keep
 /// the values they had when the view prepared the record.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct ViewFunctions {
     prefix: String,
     bodies: Vec<String>,
