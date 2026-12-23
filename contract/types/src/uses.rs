@@ -138,6 +138,12 @@ fn provisional_scope(c: &Component, types: &Types, routes: bool) -> Scope {
     let param = |p: &Param| p.ty.as_ref().map_or(Ty::Unknown, resolve);
     let mut ct = ComponentTypes {
         props: c.props.iter().chain(&c.injects).map(param).collect(),
+        prop_names: c
+            .props
+            .iter()
+            .chain(&c.injects)
+            .map(|p| p.name.clone())
+            .collect(),
         slots: vec![Ty::Unknown; c.states.len()],
         derives: vec![Ty::Unknown; c.derives.len()],
         resources: c
