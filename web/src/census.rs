@@ -195,6 +195,8 @@ pub(crate) struct WorkerCensusDelta {
     emitted: BTreeMap<String, BTreeSet<&'static str>>,
     row_tables: BTreeSet<u32>,
     covered: BTreeSet<usize>,
+    shared_buttons: BTreeSet<usize>,
+    layout_defaults: crate::projection::styles::LayoutDefaults,
     #[cfg(test)]
     thread: std::thread::ThreadId,
     #[cfg(test)]
@@ -337,6 +339,8 @@ impl Census {
             emitted: self.emitted,
             row_tables: self.row_tables,
             covered: self.covered,
+            shared_buttons: self.shared_buttons,
+            layout_defaults: self.layout_defaults,
             #[cfg(test)]
             thread: std::thread::current().id(),
             #[cfg(test)]
@@ -368,6 +372,8 @@ impl Census {
         }
         self.row_tables.extend(other.row_tables);
         self.covered.extend(other.covered);
+        self.shared_buttons.extend(other.shared_buttons);
+        self.layout_defaults.merge_from(other.layout_defaults);
         #[cfg(test)]
         {
             let work = &self.publication_work;

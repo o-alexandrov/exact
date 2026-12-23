@@ -1324,7 +1324,19 @@ fn compile_file_as_shared<'a>(
         in_canvas: Default::default(),
         target_platform: cx.target_platform.clone(),
         admit_dropped_hint: matches!(capture, CaptureSites::Publication { omissions: true })
-            .then(|| cx.cache.as_deref().map(|c| c.last_admit_dropped.clone()))
+            .then(|| {
+                cx.cache.as_deref().map(|cache| {
+                    let mut hint = std::collections::BTreeSet::new();
+                    for (name, (prev_comp, prev_uses)) in &cache.last_admit_dropped {
+                        if file.components.iter().any(|c| c.name == *name && c == prev_comp)
+                            && count_component_uses(file, name) == *prev_uses
+                        {
+                            hint.insert(name.clone());
+                        }
+                    }
+                    hint
+                })
+            })
             .flatten()
             .unwrap_or_default(),
     };
@@ -1454,7 +1466,14 @@ fn compile_file_as_shared<'a>(
     if let (Some(key), Ok((LoweredPlan::Ordinary(plan), sites))) = (cache_key, &result) {
         if let (Some(cache), Some(reads)) = (cx.cache.as_deref_mut(), captured.reads.take()) {
             cache.last_framed = std::mem::take(&mut captured.fully_framed);
-            cache.last_admit_dropped = std::mem::take(&mut captured.admit_dropped);
+            cache.last_admit_dropped = std::mem::take(&mut captured.admit_dropped)
+                .into_iter()
+                .filter_map(|name| {
+                    let c = file.components.iter().find(|c| c.name == name)?;
+                    let uses = count_component_uses(file, &name);
+                    Some((name, (c.clone(), uses)))
+                })
+                .collect();
             cache.lowered = Some(Box::new(crate::cache::Lowered {
                 file: authored.clone(),
                 key,
@@ -1473,4 +1492,15 @@ fn compile_file_as_shared<'a>(
         ret.keep(file, &held, mapped, checked);
     }
     result
+}
+
+fn count_component_uses(file: &File, name: &str) -> usize {
+    file.components
+        .iter()
+        .map(|comp| {
+            contract_syntax::Node::walk(&comp.view)
+                .filter(|n| matches!(n, contract_syntax::Node::Use { name: u, .. } if u == name))
+                .count()
+        })
+        .sum()
 }

@@ -253,13 +253,15 @@ impl DevServer {
                 if let Some(prev) = self.warm_worker.take() {
                     let _ = prev.join();
                 }
-                let app = self.app.clone();
-                let web_root = self.web_root.clone();
-                let out_bg = out.clone();
-                let paths_bg = source_paths.clone();
-                self.warm_worker = Some(thread::spawn(move || {
-                    save_warm(&app, &web_root, &out_bg, &paths_bg, gen)
-                }));
+                if let Some(fingerprint) = warm_fingerprint(&self.app, &source_paths) {
+                    let app = self.app.clone();
+                    let web_root = self.web_root.clone();
+                    let out_bg = out.clone();
+                    let paths_bg = source_paths.clone();
+                    self.warm_worker = Some(thread::spawn(move || {
+                        save_warm(&app, &web_root, &out_bg, &paths_bg, fingerprint, gen)
+                    }));
+                }
             }
             if let Some(dir) = expired {
                 thread::spawn(move || {
@@ -458,12 +460,16 @@ fn try_restore_warm(app: &Path, web_root: &Path, out: &Path) -> Option<Vec<PathB
     Some(meta.source_paths)
 }
 
-fn save_warm(app: &Path, web_root: &Path, out: &Path, source_paths: &[PathBuf], gen: u64) {
+fn save_warm(
+    app: &Path,
+    web_root: &Path,
+    out: &Path,
+    source_paths: &[PathBuf],
+    fingerprint: String,
+    gen: u64,
+) {
     let prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
     let t0 = prof.then(Instant::now);
-    let Some(fingerprint) = warm_fingerprint(app, source_paths) else {
-        return;
-    };
     let slot = warm_slot(app);
     let warm = web_root.join(&slot);
     let stage = web_root.join(format!("{slot}-stage-{}-{gen}", std::process::id()));

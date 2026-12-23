@@ -506,6 +506,8 @@ pub struct ComponentTypes {
     pub name: String,
     /// Prop types, in declaration order.
     pub props: Vec<Ty>,
+    /// Prop names, parallel to `props`.
+    pub prop_names: Vec<String>,
     /// Slot types.
     pub slots: Vec<Ty>,
     /// Derive types.
@@ -1070,6 +1072,12 @@ fn check_with_sites<'a>(
     // The root's entry stands in until the root itself is checked.
     types.components.push(ComponentTypes {
         name: root.name.clone(),
+        prop_names: root
+            .props
+            .iter()
+            .chain(&root.injects)
+            .map(|p| p.name.clone())
+            .collect(),
         props: root
             .props
             .iter()

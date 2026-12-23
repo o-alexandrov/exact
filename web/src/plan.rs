@@ -590,7 +590,11 @@ impl Facts {
                 self.filtered_text.get(),
                 self.filtered_rows.get(),
                 self.route_blur.get(),
+                self.cache_journal.get(),
             ],
+            fixed_buttons: self.fixed_buttons.get(),
+            compared_rows: self.compared_rows.into_inner(),
+            display_rows: self.display_rows.into_inner(),
             local_insets: self.local_insets.get(),
             part_rules: self.part_rules.into_inner(),
             dialog_row_ids: self.dialog_row_ids.into_inner(),
@@ -639,12 +643,18 @@ impl Facts {
             &self.filtered_text,
             &self.filtered_rows,
             &self.route_blur,
+            &self.cache_journal,
         ];
         for (cell, flag) in cells.into_iter().zip(d.flags) {
             if flag {
                 cell.set(true);
             }
         }
+        if let Some(fb) = d.fixed_buttons {
+            self.fixed_buttons.set(Some(self.fixed_buttons.get().unwrap_or(false) || fb));
+        }
+        self.compared_rows.borrow_mut().extend(d.compared_rows);
+        self.display_rows.borrow_mut().extend(d.display_rows);
         self.local_insets.set(self.local_insets.get().max(d.local_insets));
         self.part_rules.borrow_mut().extend(d.part_rules);
         self.dialog_row_ids.borrow_mut().extend(d.dialog_row_ids);
@@ -724,7 +734,10 @@ impl Facts {
 #[derive(Clone)]
 pub(crate) struct ViewWorkerDelta {
     expr_helpers: crate::expr::Helpers,
-    flags: [bool; 25],
+    flags: [bool; 26],
+    fixed_buttons: Option<bool>,
+    compared_rows: BTreeMap<usize, Vec<usize>>,
+    display_rows: BTreeSet<usize>,
     local_insets: u32,
     part_rules: BTreeSet<String>,
     dialog_row_ids: BTreeMap<usize, String>,

@@ -35,9 +35,24 @@ fn fast_referenced_names(body: &str, candidates: &[&str]) -> Vec<String> {
     let is_id_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
     let mut found = Vec::new();
     let mut i = 0;
-    let mut prev_dot = false;
+    let mut prev_sig = 0u8;
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
         if b == b'\'' || b == b'"' || b == b'`' {
             let quote = b;
             i += 1;
@@ -52,7 +67,7 @@ fn fast_referenced_names(body: &str, candidates: &[&str]) -> Vec<String> {
                 }
                 i += 1;
             }
-            prev_dot = false;
+            prev_sig = quote;
             continue;
         }
         if is_id_start(b) {
@@ -61,16 +76,25 @@ fn fast_referenced_names(body: &str, candidates: &[&str]) -> Vec<String> {
             while i < bytes.len() && is_id_cont(bytes[i]) {
                 i += 1;
             }
-            if !prev_dot {
+            let mut next = i;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            let is_prop_key = matches!(prev_sig, b'{' | b',')
+                && next < bytes.len()
+                && bytes[next] == b':';
+            if prev_sig != b'.' && !is_prop_key {
                 let ident = &body[start..i];
                 if candidates.contains(&ident) && !found.iter().any(|s: &String| s == ident) {
                     found.push(ident.to_owned());
                 }
             }
-            prev_dot = false;
+            prev_sig = b'a';
             continue;
         }
-        prev_dot = b == b'.';
+        if !b.is_ascii_whitespace() {
+            prev_sig = b;
+        }
         i += 1;
     }
     found.sort();
@@ -242,7 +266,11 @@ impl ViewFunctions {
             || body.contains("let ")
             || body.contains("var ")
             || body.contains("catch(")
-            || body.contains("catch ");
+            || body.contains("catch ")
+            || body.contains("=>")
+            || body.contains("function(")
+            || body.contains("function ")
+            || body.contains('/');
         let params = if needs_semantic {
             crate::chunk_api::missing_session_helpers(body, &names)?.join(",")
         } else {

@@ -99,12 +99,16 @@ pub struct SessionCache {
     pub(crate) lowered: Option<Box<Lowered>>,
     /// Framed component names admitted by the previous successful dev compile.
     pub(crate) last_framed: std::collections::BTreeSet<String>,
-    /// Candidate component names dropped by the previous dev compile's framing fixpoint.
-    pub(crate) last_admit_dropped: std::collections::BTreeSet<String>,
-    /// Resolved `use` specifiers cached across dev rebuilds (validated via `exists()` on hit).
+    /// Candidate component names dropped by the previous dev compile's framing fixpoint, with their previous AST and total use count.
+    pub(crate) last_admit_dropped: std::collections::BTreeMap<String, (contract_syntax::Component, usize)>,
+    /// Resolved `use` specifiers cached across dev rebuilds, validated by `(len, mtime)` of target and consulted manifests.
     pub(crate) resolved_uses: HashMap<
-        (PathBuf, String, crate::resolve::Origin, bool),
-        (crate::resolve::Resolved, Vec<PathBuf>),
+        (PathBuf, PathBuf, String, crate::resolve::Origin, bool),
+        (
+            crate::resolve::Resolved,
+            Vec<PathBuf>,
+            Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>,
+        ),
     >,
     stats: CacheStats,
 }
