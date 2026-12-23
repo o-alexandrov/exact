@@ -35,7 +35,8 @@ use build_entry::compile_publication_warned;
 pub use build_entry::{
     build, build_dev, build_in_session, build_recorded, build_recorded_with_measure,
     build_recorded_with_test_hooks, build_unmeasured, build_with_cold_entries,
-    build_with_page_drawer_for_lab, build_with_test_hooks, check, DevSession,
+    build_with_page_drawer_for_lab, build_with_test_hooks, check, enable_dev_ios_emit,
+    spawn_ios_emit_for_dir, DevSession,
 };
 mod build_prepare;
 pub use build_prepare::ColdEntries;
