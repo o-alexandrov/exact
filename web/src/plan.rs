@@ -441,7 +441,7 @@ pub(crate) struct Facts {
     pub(crate) list_windows: OnceCell<BTreeMap<usize, crate::list_window::Window>>,
     pub(crate) window_regions: OnceCell<BTreeSet<usize>>,
     pub(crate) outlet_key: OnceCell<Option<exact_plan::Code>>,
-    pub(crate) ink_boundaries: OnceCell<Result<Vec<crate::mode::Ink>, String>>,
+    pub(crate) ink_boundaries: OnceCell<Result<std::sync::Arc<Vec<crate::mode::Ink>>, String>>,
     pub(crate) local_actions: bool,
     pub(crate) mounted_turn: bool,
     pub(crate) live_length: bool,
