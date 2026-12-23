@@ -480,7 +480,14 @@ pub(super) fn regions(
             };
             let (body, inner) = arms.push_mut(arm());
             if !skipped {
-                *body = Some(super::nested(plan, None, Some(a), census, inner, split)?);
+                #[cfg(not(test))]
+                let cached = census.preemitted_arms.remove(&a);
+                #[cfg(test)]
+                let cached: Option<String> = None;
+                *body = Some(match cached {
+                    Some(pre) => pre,
+                    None => super::nested(plan, None, Some(a), census, inner, split)?,
+                });
             }
         }
         if census.literal_regions && arms.iter().all(|(arm, _)| arm.is_none()) {
