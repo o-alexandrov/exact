@@ -169,6 +169,7 @@ pub fn run(request: &Request) -> Outcome {
     let launch = match host {
         Some("ios") => {
             ios::observe(&mut inputs, &ios);
+            ios.live_server = server.as_ref().map(|s| s.url().to_owned());
             ios.stamp_and_launch(ios_host)
                 .map_err(|err| ios_refusals(request, err))
         }
@@ -222,6 +223,7 @@ pub fn run(request: &Request) -> Outcome {
                     }
                     key @ (b'i' | b'I') => {
                         inputs.opens(Some("ios"));
+                        ios.live_server = server.as_ref().map(|s| s.url().to_owned());
                         let chosen = ios.choose(sim_arg, key == b'I', Some(&mut term));
                         if ios.active_sim.is_some() {
                             ios::observe(&mut inputs, &ios);
@@ -540,6 +542,7 @@ struct IosRunner {
     launched_pid: Option<u32>,
     log_child: Option<Child>,
     logs_enabled: bool,
+    live_server: Option<String>,
 }
 
 impl IosRunner {
@@ -566,6 +569,7 @@ impl IosRunner {
             launched_pid: None,
             log_child: None,
             logs_enabled: false,
+            live_server: None,
         }
     }
 
@@ -653,6 +657,11 @@ impl IosRunner {
         let host = self.preflight(io::stderr()).ok();
         if host.is_none() {
             self.installed = None;
+            if self.live_server.is_some() {
+                // When a web DevServer is running, LiveDevReloader polls /__exact_dev/version
+                // and hot-reloads ios.plan/ios.ibc emitted by EXACT_DEV_EMIT_IOS without relinking.
+                return Ok(());
+            }
         }
         self.stamp(host, self.running.is_some())
     }
@@ -676,6 +685,11 @@ impl IosRunner {
         );
         unsafe {
             std::env::set_var("EXACT_IOS_PERMISSIVE", "1");
+            std::env::set_var("EXACT_IOS_FAST_DEV", "1");
+            if let Some(ref url) = self.live_server {
+                std::env::set_var("EXACT_IOS_LIVE_SERVER", url);
+                std::env::set_var("EXACT_DEV_EMIT_IOS", "1");
+            }
         }
         let product = exact_apple_tool::build::build_app_from(
             exact_apple_tool::build::Options {
