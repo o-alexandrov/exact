@@ -237,7 +237,17 @@ impl ViewFunctions {
         locals.extend((0..params).map(|i| format!("p{i}")));
         let mut names = vec!["e", "k", "$ids", crate::window_mode::argument(plan)];
         names.extend(locals.iter().map(String::as_str));
-        let params = fast_referenced_names(body, &names).join(",");
+        let needs_semantic = body.contains('`')
+            || body.contains("const ")
+            || body.contains("let ")
+            || body.contains("var ")
+            || body.contains("catch(")
+            || body.contains("catch ");
+        let params = if needs_semantic {
+            crate::chunk_api::missing_session_helpers(body, &names)?.join(",")
+        } else {
+            fast_referenced_names(body, &names).join(",")
+        };
         Ok(format!("{}({params});", self.declare(&params, body)))
     }
 
