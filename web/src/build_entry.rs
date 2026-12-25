@@ -197,19 +197,22 @@ fn build_cached(
                 {
                     if let Ok(app_dir) = options.app.canonicalize() {
                         let mut app_bundle = census.app_bundle.take().unwrap_or_default();
-                        let bundled = exact_js_ts_build::bundle_app_sources(
-                            &app_dir,
-                            &prev.app_id,
-                            &prev.settings,
-                            &prev.api_bases,
-                            &prev.contract_dts,
-                            &prev.names,
-                            prev.file_picker,
-                            prev.save_file,
-                            prev.account,
-                            Some(&mut app_bundle),
-                            |path| session.record_input_lookup(path),
-                        );
+                        let bundled = crate::app_data::types::required(&app_dir).and_then(|tools| {
+                            exact_js_ts_build::bundle_app_sources(
+                                &tools,
+                                &app_dir,
+                                &prev.app_id,
+                                &prev.settings,
+                                &prev.api_bases,
+                                &prev.contract_dts,
+                                &prev.names,
+                                prev.file_picker,
+                                prev.save_file,
+                                prev.account,
+                                Some(&mut app_bundle),
+                                |path| session.record_input_lookup(path),
+                            )
+                        });
                         if let Ok(files) = bundled {
                             if copy_dev_gen_without_modules(&prev.out, &options.out).is_ok()
                                 && write_app_modules(&options.out, &files).is_ok()
@@ -410,14 +413,15 @@ pub fn spawn_ios_emit_for_dir(app_dir: &Path, out: &Path) {
                             );
                             let actor = ios_map
                                 .admitted_manifest()
-                                .and_then(|(m, _)| m.data_actor());
+                                .map(|(m, _)| m.data_actor())
+                                .unwrap_or_default();
                             match exact_js_ts_build::calls::compile_app(
                                 &app_dir,
                                 &declarations.text,
                                 &expected,
                                 false,
                                 &env,
-                                actor,
+                                &actor,
                             ) {
                                 Ok(ibc) => {
                                     let tmp_ibc = out.join("ios.ibc.tmp");

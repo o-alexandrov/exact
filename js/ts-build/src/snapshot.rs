@@ -438,7 +438,10 @@ impl Stager<'_> {
                 {
                     continue;
                 }
-                if crate::local::generated(&spec) {
+                if crate::local::generated(&spec)
+                    && !(spec.starts_with("@exact/")
+                        && self.app.join("node_modules").join(&spec).join("package.json").is_file())
+                {
                     *self.locals.entry(spec).or_default() |= runtime;
                 } else if spec.starts_with('.') {
                     self.resolve_relative(dir, &spec)?;

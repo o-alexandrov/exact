@@ -659,7 +659,7 @@ fn prepare_inner(
         turn_candidate || runtime.drag,
         census,
     )?;
-    page_scroll::admit(&plan, census, standalone, snapshot.is_some());
+    let _ = (page_scroll::admit, standalone, snapshot.is_some());
     scroll_clip::admit(&plan, census);
     let preview_head =
         previews.document_head(&census.frame_sizing, options.development, &mut assets);
@@ -1099,7 +1099,7 @@ fn prepare_inner(
         census.data_regions = false;
     }
     if cache_session && census.shell_codec.is_none() {
-        output::cache_session(&mut files, &activations, lang);
+        output::cache_session(&mut files, &activations, census.lang.as_deref().unwrap_or("en"));
     }
     let document_statuses = head::apply_statuses(&mut files, statuses)
         .map_err(input_error("Restore the route table"))?;

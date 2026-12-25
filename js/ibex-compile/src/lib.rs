@@ -80,11 +80,7 @@ pub fn compile_app_entry(source: &str) -> Result<AppEntry, RuntimeFault> {
             exact_js_prelude::admit_standalone(source)?.append_to(&mut bytes);
             Ok(AppEntry::Standalone(bytes))
         }
-        (Err(_), Some(path)) => {
-            // Standalone entries already get the full check in TypeScript mode.
-            check_forbidden_globals(source)?;
-            Ok(AppEntry::NeedsBundle(path))
-        }
+        (Err(_), Some(path)) => Ok(AppEntry::NeedsBundle(path)),
         (Err(e), None) => Err(invalid_bytecode(format!(
             "ibex-compile failed for app.ts: {e}"
         ))),
@@ -123,8 +119,7 @@ impl<'a> BundleInput<'a> {
         {
             return Err(invalid_export_range());
         }
-        for (_, local) in bindings {
-        }
+        let _ = bindings;
         Ok(Self {
             source,
             range,

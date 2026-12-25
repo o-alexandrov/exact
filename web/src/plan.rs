@@ -751,7 +751,7 @@ pub(crate) struct ViewWorkerDelta {
     outer_item_reads: BTreeSet<(exact_plan::RegionsId, exact_plan::RegionsId)>,
     derive_functions: BTreeMap<u32, String>,
     printed_fns: crate::expr::fns::Printed,
-    action_functions: BTreeMap<(u32, u32), String>,
+    action_functions: BTreeMap<u32, String>,
     live_flags: [bool; 7],
 }
 
