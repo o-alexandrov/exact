@@ -52,15 +52,19 @@ pub struct SsrDocument {
 #[derive(Clone)]
 pub struct SsrRenderer {
     plan: Arc<exact_plan::Plan>,
+    pointer: crate::viewport_pointer::Sheet,
     config: Arc<SsrConfig>,
 }
 
 impl SsrRenderer {
     /// Create a renderer from a compiled [`exact_plan::Plan`].
-    pub fn new(plan: exact_plan::Plan, config: SsrConfig) -> Self {
+    pub fn new(mut plan: exact_plan::Plan, config: SsrConfig) -> Self {
+        let mut pointer = crate::viewport_pointer::lower(&mut plan, false);
+        pointer.lower_media_styles(&mut plan, false);
         let plan = Arc::new(plan);
         Self {
             plan,
+            pointer,
             config: Arc::new(config),
         }
     }
@@ -98,7 +102,9 @@ impl SsrRenderer {
         let map = contract::SourceMap::empty();
         let mut census = Census::default();
         census.markup_only = true;
+        census.pointer = self.pointer.clone();
         let plan_view = Plan::new(&self.plan);
+        census.css_sheet.init_for_ssr(&plan_view);
         let route_list = vec![(url.to_owned(), "index.html".to_owned())];
         let mut page = projection::project_plan(
             plan_view,
@@ -110,6 +116,8 @@ impl SsrRenderer {
             (self.config.client_entry.is_some(), false),
         )
         .map_err(|d| format!("SSR projection failed: {}", d.message))?;
+        let (resolved_html, hoisted_css) = census.css_sheet.finalize_ssr_html(&page.html);
+        page.html = resolved_html;
         if page.root_mode.is_empty() {
             let modes = snapshot.modes();
             if !modes.is_empty() {
@@ -125,6 +133,9 @@ impl SsrRenderer {
         }
         let (base_css, size_css) = census.pointer.sheets();
         let mut css = String::new();
+        if !hoisted_css.is_empty() {
+            css.push_str(&hoisted_css);
+        }
         if !base_css.is_empty() {
             css.push_str(base_css);
         }
