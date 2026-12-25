@@ -424,6 +424,41 @@ impl Sheet {
         }
     }
 
+    /// Enable single-document hoisting for per-request SSR.
+    pub(crate) fn init_for_ssr(&mut self, plan: &Plan) {
+        *self = Self::default();
+        if crate::grouped::selected(plan) {
+            return;
+        }
+        if let Some(mark) = Self::MARKS
+            .chars()
+            .find(|&c| !plan.strings.iter().any(|s| s.contains(c)))
+        {
+            self.enabled = true;
+            self.mark = format!("&{mark}");
+            self.slot = format!("{}S{}", self.mark, self.mark);
+        }
+    }
+
+    /// Finalize and resolve a single SSR HTML document in place, returning `(html, rules_css)`.
+    /// Uses an `s` class prefix (`s0`, `s1`, ...) so per-request SSR rules never collide with
+    /// the publication's `.e*` rules carried in `dist/index.html`'s `<style>` block.
+    pub(crate) fn finalize_ssr_html(&mut self, html: &str) -> (String, String) {
+        self.finalize();
+        for entry in &mut self.entries {
+            if let Some(name) = &mut entry.class_name {
+                if let Some(rest) = name.strip_prefix('e') {
+                    *name = format!("s{rest}");
+                }
+            }
+        }
+        let allowed = self.doc_allowed(html);
+        let mut used = BTreeSet::new();
+        let resolved = self.resolve(html, &allowed, &mut used);
+        let rules = crate::sanitize::escape_inline_style(&self.rules_css(&used));
+        (resolved, rules)
+    }
+
     pub(crate) fn apply_doc(
         &mut self,
         layout_css: &mut String,
