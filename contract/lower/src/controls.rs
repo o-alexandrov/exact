@@ -372,7 +372,71 @@ pub(crate) fn check_rel_and_tab_role(
             );
         }
     }
+    if let Some(a) = attrs.iter().find(|a| a.name == "allowFollow") {
+        let inline_link = in_text && tag == "text" && attrs.iter().any(|a| a.name == "href");
+        if tag != "link" && !inline_link {
+            return err(
+                "lower-attr-tag",
+                "`allowFollow` belongs to `link` or inline `text` with `href`",
+                a.span,
+            );
+        }
+    }
     Ok(())
+}
+
+/// Rewrites `allowFollow` on `link` or inline `text` with `href` into an internal `_exact_follow`
+/// token on `rel` so the web compiler can skip forcing `nofollow noreferrer` on external URLs.
+pub(crate) fn canonical_allow_follow_attrs(
+    tag: &str,
+    in_text: bool,
+    attrs: &[contract_syntax::Attr],
+) -> Result<Option<Vec<contract_syntax::Attr>>, LowerError> {
+    let Some(allow) = attrs.iter().find(|a| a.name == "allowFollow") else {
+        return Ok(None);
+    };
+    let inline_link = in_text && tag == "text" && attrs.iter().any(|a| a.name == "href");
+    if tag != "link" && !inline_link {
+        return Ok(None);
+    }
+    let sentinel = Expr::Str("_exact_follow".into(), allow.span);
+    let follow_expr = match &allow.value {
+        Expr::Bool(true, _) => Some(sentinel),
+        Expr::Bool(false, _) => None,
+        other => Some(Expr::Ternary(
+            Box::new(other.clone()),
+            Box::new(sentinel),
+            Box::new(Expr::Str(String::new(), allow.span)),
+            allow.span,
+        )),
+    };
+    let mut out: Vec<contract_syntax::Attr> = attrs
+        .iter()
+        .filter(|a| a.name != "allowFollow")
+        .cloned()
+        .collect();
+    let Some(follow_expr) = follow_expr else {
+        return Ok(Some(out));
+    };
+    if let Some(rel) = out.iter_mut().find(|a| a.name == "rel") {
+        let prev = rel.value.clone();
+        rel.value = Expr::Template(
+            vec![
+                contract_syntax::TemplatePart::Expr(prev),
+                contract_syntax::TemplatePart::Text(" ".into()),
+                contract_syntax::TemplatePart::Expr(follow_expr),
+            ],
+            rel.span,
+        );
+    } else {
+        out.push(contract_syntax::Attr {
+            name: "rel".into(),
+            value: follow_expr,
+            span: allow.span,
+            written: allow.written,
+        });
+    }
+    Ok(Some(out))
 }
 
 /// The form control an element is (LLP 1069.001 D1), refusing a bound

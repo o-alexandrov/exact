@@ -858,9 +858,11 @@ pub(crate) fn script(plan: &Plan, page: &mut Page, census: &mut Census) -> Resul
     let view = crate::resource::children(plan, None, None, census)?;
     let runtime = crate::head::simple_patch(plan, &runtime, census)?;
     census.emitted_component_defs.clear();
+    let view_fns = census.view_functions.take();
     let mut runtime = crate::resource::each_runtime(plan, &runtime, false)?;
     crate::projection::nodes::specialize(plan, page, &mut runtime)?;
     js.push_str(&runtime);
+    js.push_str(&view_fns);
     crate::list_maximum::route_helpers(plan, &mut js);
     if plan.facts.route_href.get() {
         js.push_str(&href_helper(plan)?);

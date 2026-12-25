@@ -146,8 +146,11 @@ function tablePieces(text,key,links,parts/*atoms{*/,atoms/*}else{*//*}atoms*/){
   if(!/^(https?:\/\/[^/]|\/(?!\/))/i.test(raw)||/[\\\u0000-\u0020\u007f]/.test(raw))return;
   try{
     const url=new URL(raw,location.href);
-    if(['https:','http:'].includes(url.protocol)&&!url.username&&!url.password)
-      return {href:url.href,target:'_blank',rel:'external noopener noreferrer'};
+    if(['https:','http:'].includes(url.protocol)&&!url.username&&!url.password){
+      const host=url.hostname.toLowerCase().replace(/\.+$/,'');
+      const own=url.origin===location.origin||/*own_hosts*/;
+      return own?{href:url.href}:{href:url.href,target:'_blank',rel:'external nofollow noreferrer noopener'};
+    }
   }catch{}
 }/*}else{*//*}editor*/
 /*atoms{*/// Only a face whose source is in the text can change the labels.

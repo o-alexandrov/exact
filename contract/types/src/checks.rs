@@ -1088,6 +1088,18 @@ pub(super) fn check_attr(a: &Attr, scope: &Scope, shapes: &Shapes) -> Result<(),
     if a.name == "glassGroup" {
         return glass_group_value(&a.value, scope, shapes).map(|_| ());
     }
+    if a.name == "allowFollow" {
+        let ty = infer(&a.value, scope, shapes)?;
+        if ty != Ty::Bool {
+            return crate::err_for_type(
+                &ty,
+                "type-attr",
+                format!("`allowFollow` expects a bool, given `{ty}`"),
+                a.value.span(),
+            );
+        }
+        return Ok(());
+    }
     if super::component::handler_attr(&a.name) {
         let (action, switch) = contract_syntax::switched_handler(&a.name, &a.value);
         if let Some(switch) = switch {

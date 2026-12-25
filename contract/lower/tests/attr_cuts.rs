@@ -215,6 +215,23 @@ fn rel_on_text_requires_an_inline_link() {
 }
 
 #[test]
+fn allow_follow_lowers_to_rel_sentinel_on_links_and_inline_links() {
+    for view in [
+        "link href=\"https://example.com\" allowFollow=true\n      text \"Partner\"",
+        "text\n      text \"Partner\" href=\"https://example.com\" allowFollow=true",
+    ] {
+        let plan = lower(view, false).unwrap();
+        assert!(plan.bindings.iter().any(|row| {
+            row.kind == exact_plan::BindingKind::Prop
+                && row.id == exact_kernel_style::PropId::Rel as u16
+                && row.written
+        }));
+    }
+    let errors = lower("view allowFollow=true", false).unwrap_err();
+    assert_eq!(errors[0].id, "lower-attr-tag");
+}
+
+#[test]
 fn paragraphs_cannot_be_inline_runs() {
     for mapped in [false, true] {
         for block in ["text", "p"] {

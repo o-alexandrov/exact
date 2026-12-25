@@ -818,13 +818,94 @@ pub(crate) fn exact_link_window(target: &str) -> Option<&'static str> {
     }
 }
 
-/// Keep the authored link types when adding `noopener` (LLP 1212.002 D3).
-pub(crate) fn merge_noopener(rel: Option<&str>) -> String {
-    let mut tokens: Vec<_> = rel.unwrap_or_default().split_ascii_whitespace().collect();
-    if !tokens.iter().any(|t| t.eq_ignore_ascii_case("noopener")) {
+/// Internal `rel` sentinel lowered from `allowFollow=true` to opt a link out of forced
+/// `nofollow noreferrer` on external URLs.
+pub(crate) const FOLLOW_SENTINEL: &str = "_exact_follow";
+
+/// Own-site hostnames exempt from forced `nofollow noreferrer`.
+pub(crate) const OWN_HOSTS: &[&str] = &["anime.club", "anime-develop.click", "kanjihon.com"];
+
+/// Whether `href` points to an external http(s) or protocol-relative host outside `OWN_HOSTS`.
+/// Uses WHATWG `url::Url` so backslashes, userinfo (`anime.club@evil.com`), IPv6, and trailing dots
+/// are parsed identically to browsers.
+pub(crate) fn is_external_href(href: &str) -> bool {
+    let trimmed = href.trim();
+    let parsed = if trimmed.starts_with("//") {
+        url::Url::parse(&format!("https:{trimmed}")).ok()
+    } else {
+        url::Url::parse(trimmed).ok()
+    };
+    let Some(u) = parsed else {
+        return false;
+    };
+    if !matches!(u.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(raw_host) = u.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.');
+    if host.is_empty() {
+        return false;
+    }
+    !OWN_HOSTS
+        .iter()
+        .any(|own| host.eq_ignore_ascii_case(own) || host.to_ascii_lowercase().ends_with(&format!(".{own}")))
+}
+
+/// Compute final HTML `rel` tokens for an anchor, stripping `_exact_follow` and adding
+/// `nofollow noreferrer` on external URLs (unless opted out) and `noopener` when opening a new tab.
+pub(crate) fn anchor_rel(href: Option<&str>, target: Option<&str>, rel: Option<&str>) -> Option<String> {
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut allow_follow = false;
+    if let Some(raw) = rel {
+        for token in raw.split_ascii_whitespace() {
+            if token == FOLLOW_SENTINEL {
+                allow_follow = true;
+            } else if !tokens.iter().any(|t| t.eq_ignore_ascii_case(token)) {
+                tokens.push(token);
+            }
+        }
+    }
+    let external = href.is_some_and(is_external_href);
+    let needs_noopener = target.is_some_and(|t| {
+        t.eq_ignore_ascii_case("_blank") || exact_link_window(t).is_some()
+    });
+    if external && !allow_follow {
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case("nofollow")) {
+            tokens.push("nofollow");
+        }
+        if !tokens.iter().any(|t| t.eq_ignore_ascii_case("noreferrer")) {
+            tokens.push("noreferrer");
+        }
+    }
+    if needs_noopener && !tokens.iter().any(|t| t.eq_ignore_ascii_case("noopener")) {
         tokens.push("noopener");
     }
-    tokens.join(" ")
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" "))
+    }
+}
+
+/// JS boolean expression matching `OWN_HOSTS` against a lowercase `host` variable.
+pub(crate) fn own_hosts_js_expr() -> String {
+    OWN_HOSTS
+        .iter()
+        .map(|h| format!("(host==='{h}'||host.endsWith('.{h}'))"))
+        .collect::<Vec<_>>()
+        .join("||")
+}
+
+/// Body of the shared live `<a>` attrs post-processor (`function(a){...}`), using browser `new URL()`
+/// so host parsing matches WHATWG URL semantics and sets `rel:null` / `target:null` to clear stale
+/// DOM attributes when `href` or `allowFollow` changes dynamically.
+pub(crate) fn live_external_anchor_body() -> String {
+    let own = own_hosts_js_expr();
+    format!(
+        r"const s=String(a.href??'').trim();let ext=false;if(/^(https?:|\/\/)/i.test(s)){{try{{const u=new URL(s.startsWith('//')?'https:'+s:s);if(u.protocol==='http:'||u.protocol==='https:'){{const host=u.hostname.toLowerCase().replace(/\.+$/,'');ext=!!host&&!({own});}}}}catch{{}}}}const raw=String(a.rel??'').split(/\s+/).filter(Boolean);let allow=false;const out=[];for(const t of raw){{if(t==='{FOLLOW_SENTINEL}')allow=true;else if(!out.some(x=>x.toLowerCase()===t.toLowerCase()))out.push(t);}}if(ext){{if(!a.target)a.target='_blank';if(!allow){{if(!out.some(x=>x.toLowerCase()==='nofollow'))out.push('nofollow');if(!out.some(x=>x.toLowerCase()==='noreferrer'))out.push('noreferrer');}}}}else if(!a.target)a.target=null;if((String(a.target??'').toLowerCase()==='_blank'||a['data-route-window'])&&!out.some(x=>x.toLowerCase()==='noopener'))out.push('noopener');a.rel=out.length?out.join(' '):null;return a;"
+    )
 }
 
 pub(crate) fn has_prop(plan: &Plan, site: usize, id: PropId) -> bool {
@@ -870,39 +951,11 @@ pub(crate) fn expression_scoped(
     }
     if tag == "a" && ns == super::nodes::HTML {
         let target_lit = direct(plan, site, PropId::Target);
-        let has_rel = has_prop(plan, site, PropId::Rel);
         let window = target_lit.and_then(exact_link_window);
-        let blank =
-            window.is_some() || target_lit.is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
         if id == PropId::Target {
-            if blank {
-                let rel = pick(!has_rel, ",rel:'noopener'");
-                let mut target = format!("target:'_blank'{rel}");
-                if let Some(mode) = window {
-                    write!(target, ",'data-route-window':'{mode}'").unwrap();
-                }
-                return Ok(target);
+            if let Some(mode) = window {
+                return Ok(format!("target:'_blank','data-route-window':'{mode}'"));
             }
-            if !has_rel && target_lit.is_none() {
-                let v = retained()?;
-                return Ok(format!(
-                    "...((t=>String(t).toLowerCase()==='_blank'?{{target:t,rel:'noopener'}}:{{target:t}})({v}))"
-                ));
-            }
-        }
-        if id == PropId::Rel && blank {
-            return match serde_json::from_str::<String>(value) {
-                Ok(raw) => Ok(format!(
-                    "rel:{}",
-                    crate::resource::quote(&merge_noopener(Some(&raw)))
-                )),
-                Err(_) => {
-                    let v = retained()?;
-                    Ok(format!(
-                        "rel:((v)=>/\\bnoopener\\b/i.test(v)?v:(v?v+' ':'')+'noopener')(String({v}??''))"
-                    ))
-                }
-            };
         }
     }
     if id == PropId::ImageSource

@@ -624,6 +624,7 @@ pub fn emit(plan: &Plan, picks: bool, callbacks: &str, development: bool, js: &m
         let reader = select_template(&reader, "mapped", mapped);
         let reader = select_template(&reader, "ranges", mapped || replies.editor);
         let reader = select_template(&reader, "file", replies.files.is_some());
+        let reader = reader.replace("/*own_hosts*/", &crate::projection::props::own_hosts_js_expr());
         let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         if let Some(files) = &replies.files {
             let digest = Sha256::digest(module);
