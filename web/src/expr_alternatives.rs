@@ -15,7 +15,7 @@ impl Scope {
     pub(super) fn probe(mut self) -> Self {
         self.alternatives = true;
         self.budget.get_or_insert_default();
-        if self.finite_items || self.proof_kind.is_some() {
+        if self.finite_items || self.string_choices || self.proof_kind.is_some() {
             self.proofs.get_or_insert_default();
         }
         self

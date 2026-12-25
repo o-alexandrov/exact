@@ -449,7 +449,7 @@ fn lower_expanded<'a>(
             expanded,
             capture != CaptureSites::Verification,
             tier.compiles_frames(),
-            &cx.admit_dropped_hint,
+            &options.admit_dropped_hint,
             census,
             apart,
             &options,

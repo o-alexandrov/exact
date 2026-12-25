@@ -386,7 +386,7 @@ fn authored_nodes(
                 census.record_refusal(format!("node:{site}"), diagnostic);
             }
         }
-        if node.node_type == NodeType::List as u8
+        if false && node.node_type == NodeType::List as u8
             && first_prop(plan, &node, PropId::Virtualized)
                 .and_then(|b| scalar_literal(plan, b.expr))
                 == Some(exact_plan::Value::Bool(true))

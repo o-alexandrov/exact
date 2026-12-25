@@ -204,6 +204,7 @@ impl DevServer {
                 return BuildOutcome {
                     source_paths,
                     passed: true,
+                    repeated: false,
                     revision,
                     summary: "warm cache hit".to_owned(),
                     warnings: Vec::new(),

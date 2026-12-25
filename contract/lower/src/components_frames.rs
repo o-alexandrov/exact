@@ -1275,16 +1275,16 @@ fn checked_instances(full: &Expanded, selected: &Expanded, pruned: bool) -> Vec<
     for (parent, children) in remaining.iter().enumerate() {
         for (component, siblings) in children {
             let parents = &corresponding[parent];
+            let single_parent = parents.len() == 1;
             let same = parents.iter().filter_map(|&at| checked[at].get(component));
             let originals: Vec<usize> = same.flatten().copied().collect();
-            let paired = parents.len() == 1 && siblings.len() == originals.len();
+            let paired = single_parent && siblings.len() == originals.len();
+            let subset = single_parent && siblings.len() < originals.len();
             for (i, &child) in siblings.iter().enumerate() {
-                if paired {
+                if paired || subset {
                     corresponding[child].push(originals[i]);
                 } else if pruned {
                     corresponding[child].clone_from(&originals);
-                } else if parents.len() == 1 && siblings.len() < originals.len() {
-                    corresponding[child].push(originals[i]);
                 }
             }
         }
@@ -1559,6 +1559,7 @@ pub(crate) fn is_platform_dead_in_view(
 
 /// Whether every prop/derive referenced by a `StyleSyntax::Sides` attribute (`border-radius=radius`,
 /// `padding=pad`) is strictly `Ty::Number` (no string/template multi-value splitting possible).
+#[allow(dead_code)]
 pub(crate) fn is_numeric_only_sides_expr(
     value: &Expr,
     props: &BTreeMap<&str, &Ty>,

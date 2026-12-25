@@ -109,8 +109,7 @@ impl SsrRenderer {
         let mut page = projection::project_plan(
             plan_view,
             &snapshot,
-            &map,
-            Path::new(&self.config.app_dir),
+            Some((&map, Path::new(&self.config.app_dir))),
             &route_list,
             &mut census,
             (self.config.client_entry.is_some(), false),
@@ -156,7 +155,7 @@ impl SsrRenderer {
         }
         let mut html = output::open_document(
             &self.config.title,
-            &self.config.lang,
+            (&self.config.lang, false),
             &page,
             ("", &css, size_css),
             "",

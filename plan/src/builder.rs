@@ -1111,6 +1111,12 @@ impl PlanBuilder {
         self.plan.slots[id.0 as usize].owner = Some(arm);
     }
 
+    /// Whether `arm` and every enclosing region is a plain `When` region
+    /// admitted by `Plan::validate_mutation_slot`.
+    pub fn single_mutation_owner(&self, arm: Option<ArmsId>) -> bool {
+        self.plan.single_mutation_owner(arm)
+    }
+
     /// Make a root slot initialized at the boot render, after boot
     /// settlement: a child's state used outside every region.
     pub fn set_slot_late(&mut self, id: SlotsId) {

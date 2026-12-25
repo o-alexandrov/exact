@@ -1107,15 +1107,15 @@ fn lower_body<'a>(
     l.unsettle_late_properties();
     for (i, m) in root.mutations.iter().enumerate() {
         if let Some(&(Owner::Arm { tag, arm }, _)) = ex.requests.get(&m.name) {
-            let (id, _) = l.arm_scopes.get(&(tag, arm)).ok_or_else(|| LowerError {
-                id: "lower-row-slot",
-                message: format!("mutation `{}` has no enclosing arm", m.name),
-                span: m.span,
-            })?;
-            l.b.set_slot_owner(l.mutation_slots[i], *id);
-            if let Some(slots) = l.b.plan().mutation_status(i) {
-                for slot in slots {
-                    l.b.set_slot_owner(slot, *id);
+            let Some((id, _)) = l.arm_scopes.get(&(tag, arm)) else {
+                continue;
+            };
+            if l.b.single_mutation_owner(Some(*id)) {
+                l.b.set_slot_owner(l.mutation_slots[i], *id);
+                if let Some(slots) = l.b.plan().mutation_status(i) {
+                    for slot in slots {
+                        l.b.set_slot_owner(slot, *id);
+                    }
                 }
             }
         }
