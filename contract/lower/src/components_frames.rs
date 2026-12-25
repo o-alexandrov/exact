@@ -24,6 +24,10 @@ const FRAMED_BODY_TAGS: &[&str] = &[
     "audio", "ul", "ol", "li", "svg", "g", "path", "circle", "rect", "line", "polyline", "polygon",
 ];
 
+fn is_framed_body_tag(tag: &str, declared_views: &BTreeMap<String, crate::DeclaredView>) -> bool {
+    FRAMED_BODY_TAGS.contains(&tag) || declared_views.contains_key(tag)
+}
+
 pub(crate) const SVG_INNER_TAGS: &[&str] =
     &["g", "path", "circle", "rect", "line", "polyline", "polygon"];
 
@@ -136,6 +140,7 @@ fn framed_element(
     tag: &str,
     attrs: &[Attr],
     (in_svg, classes, keyed): (bool, Option<&BTreeSet<&str>>, bool),
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
 ) -> Result<(), &'static str> {
     // Native buttons need the caller's header, popover or dialog context.
     let native = |a: &Attr| {
@@ -149,7 +154,7 @@ fn framed_element(
     if tag == "button" && attrs.iter().any(native) {
         return Err("native-button");
     }
-    if !(FRAMED_BODY_TAGS.contains(&tag) || (keyed && crate::is_module_tag(tag)))
+    if !(is_framed_body_tag(tag, declared_views) || (keyed && crate::is_module_tag(tag)))
         || (!in_svg && SVG_INNER_TAGS.contains(&tag))
         || (in_svg && tag != "svg" && !SVG_INNER_TAGS.contains(&tag))
     {
@@ -182,7 +187,7 @@ pub(crate) fn copyable(c: &Component, classes: Option<&BTreeSet<&str>>) -> bool 
                 "strong" | "em" => "text",
                 tag => tag,
             };
-            framed_element(tag, &attrs, (in_svg, classes, false)).is_ok()
+            framed_element(tag, &attrs, (in_svg, classes, false), &BTreeMap::new()).is_ok()
         }
         Node::MatchArms { .. }
         | Node::Empty(_)
@@ -204,6 +209,7 @@ pub(crate) fn framed_candidate<'a>(
     types: &Types,
     classes: Option<&BTreeSet<&str>>,
     (keyed, strict): (bool, bool),
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
 ) -> Result<(bool, Signatures<'a>), &'static str> {
     if ct.actions.iter().any(|params| Ty::list_action(params))
         || ct
@@ -240,7 +246,7 @@ pub(crate) fn framed_candidate<'a>(
     if !(props_ok && states_ok && derives_ok && actions_ok) {
         return Err("incomplete-types-or-impure-action");
     }
-    if !framed_root_ok(&c.view) {
+    if !framed_root_ok(&c.view, declared_views) {
         return Err("disallowed-view-root");
     }
     let svg_root = root_element_tag(&c.view) == Some("svg");
@@ -258,6 +264,7 @@ pub(crate) fn framed_candidate<'a>(
         svg_root,
         classes,
         (keyed, strict),
+        declared_views,
         &mut saw_framed_feature,
     )?;
     Ok((saw_framed_feature, untyped))
@@ -271,6 +278,7 @@ fn framed_view_ok(
     in_svg: bool,
     classes: Option<&BTreeSet<&str>>,
     (keyed, strict): (bool, bool),
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
     saw_framed_feature: &mut bool,
 ) -> Result<(), &'static str> {
     for n in nodes {
@@ -297,7 +305,7 @@ fn framed_view_ok(
                 }
                 *saw_framed_feature |=
                     matches!(tag.as_str(), "button" | "link" | "input" | "textarea");
-                framed_element(tag, attrs, (in_svg, classes, keyed))?;
+                framed_element(tag, attrs, (in_svg, classes, keyed), declared_views)?;
                 let child_in_svg = in_svg || tag == "svg";
                 framed_view_ok(
                     c,
@@ -306,6 +314,7 @@ fn framed_view_ok(
                     child_in_svg,
                     classes,
                     (keyed, strict),
+                    declared_views,
                     saw_framed_feature,
                 )?;
             }
@@ -329,6 +338,7 @@ fn framed_view_ok(
                     in_svg,
                     classes,
                     (keyed, strict),
+                    declared_views,
                     saw_framed_feature,
                 )?;
             }
@@ -342,6 +352,7 @@ fn framed_view_ok(
                     in_svg,
                     classes,
                     (keyed, strict),
+                    declared_views,
                     saw_framed_feature,
                 )?;
             }
@@ -359,6 +370,7 @@ fn framed_view_ok(
                         in_svg,
                         classes,
                         (keyed, strict),
+                        declared_views,
                         saw_framed_feature,
                     )?;
                 }
@@ -399,22 +411,26 @@ fn root_element_tag(view: &[Node]) -> Option<&str> {
     }
 }
 
-fn framed_root_ok(view: &[Node]) -> bool {
+fn framed_root_ok(view: &[Node], declared_views: &BTreeMap<String, crate::DeclaredView>) -> bool {
     !view.is_empty()
         && view.iter().all(|n| match n {
             Node::Element { tag, .. } => {
-                FRAMED_BODY_TAGS.contains(&tag.as_str())
+                is_framed_body_tag(tag.as_str(), declared_views)
                     && !SVG_INNER_TAGS.contains(&tag.as_str())
             }
             Node::Use { .. } => true,
-            Node::WithStyle { body, .. } => framed_root_ok(body),
+            Node::WithStyle { body, .. } => framed_root_ok(body, declared_views),
             Node::When {
                 then, otherwise, ..
-            } => framed_root_ok(then) && (otherwise.is_empty() || framed_root_ok(otherwise)),
-            Node::Match { some, none, .. } => {
-                framed_root_ok(&some.1) && (none.is_empty() || framed_root_ok(none))
+            } => {
+                framed_root_ok(then, declared_views)
+                    && (otherwise.is_empty() || framed_root_ok(otherwise, declared_views))
             }
-            Node::Each { body, .. } => framed_root_ok(body),
+            Node::Match { some, none, .. } => {
+                framed_root_ok(&some.1, declared_views)
+                    && (none.is_empty() || framed_root_ok(none, declared_views))
+            }
+            Node::Each { body, .. } => framed_root_ok(body, declared_views),
             Node::Children { .. } => true,
             _ => false,
         })
