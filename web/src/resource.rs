@@ -1144,7 +1144,24 @@ impl<'a> NodeContext<'a> {
                 })
                 .map(|kind| events::node_field(plan, node_id, kind))
                 .unwrap_or_default();
-            let mut fields = range_rows::fields(census, scope, id, level, &attrs);
+            let fields = range_rows::fields(census, scope, id, level, &attrs);
+            let mut fields = if tag == "a"
+                && namespace == crate::projection::nodes::HTML
+                && props::has_prop(plan, id, PropId::Href)
+            {
+                let helper = census
+                    .view_functions
+                    .declare("a", &props::live_external_anchor_body());
+                if let Some((prefix, rest)) = fields.split_once(",attrs:$prior?.attrs??{") {
+                    format!("{prefix},attrs:$prior?.attrs??{helper}({{{rest})")
+                } else if let Some((prefix, rest)) = fields.split_once(",attrs:{") {
+                    format!("{prefix},attrs:{helper}({{{rest})")
+                } else {
+                    fields
+                }
+            } else {
+                fields
+            };
             fields.push_str(&plan.facts.motion.exit_row(
                 plan,
                 scope,

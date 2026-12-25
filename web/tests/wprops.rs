@@ -678,3 +678,108 @@ fn viewport_fit_publishes_safe_area_environment_lengths() {
         "{html}"
     );
 }
+
+#[test]
+fn external_links_force_nofollow_noreferrer_unless_own_site_or_allow_follow() {
+    let source = concat!(
+        "component Links\n",
+        "  view\n",
+        "    column\n",
+        "      link href=\"https://example.com/a\"\n",
+        "        text \"External\"\n",
+        "      link href=\"https://example.com/empty-target\" target=\"\"\n",
+        "        text \"EmptyTarget\"\n",
+        "      link href=\"https://example.com/b\" allowFollow=true\n",
+        "        text \"OptOut\"\n",
+        "      link href=\"https://anime.club/art\"\n",
+        "        text \"OwnSite\"\n",
+        "      link href=\"https://anime.club./art\"\n",
+        "        text \"OwnDot\"\n",
+        "      link href=\"https://docs.anime.club/guide\"\n",
+        "        text \"OwnSub\"\n",
+        "      link href=\"https://kanjihon.com/privacy\"\n",
+        "        text \"Kanjihon\"\n",
+        "      link href=\"https://anime.club@evil.com/phish\"\n",
+        "        text \"Spoof\"\n",
+        "      link href=\"https://evil.com\\\\@anime.club/phish\"\n",
+        "        text \"BackslashSpoof\"\n",
+        "      link href=\"https://[::1]/ipv6\"\n",
+        "        text \"IPv6\"\n",
+        "      text\n",
+        "        text \"Inline\" href=\"https://creativecommons.org/licenses/by/4.0/\"\n",
+        "        text \"InlineOptOut\" href=\"https://partner.example/x\" allowFollow=true\n",
+    );
+    let (temp, result) = build(source);
+    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+    let html = std::fs::read_to_string(temp.path().join("site/index.html")).unwrap();
+    assert!(html.contains("href=\"https://example.com/a\" target=\"_blank\" rel=\"nofollow noreferrer noopener\""), "{html}");
+    assert!(html.contains("href=\"https://example.com/empty-target\" target=\"_blank\" rel=\"nofollow noreferrer noopener\""), "{html}");
+    assert!(!html.contains("target=\"\""), "{html}");
+    assert!(html.contains("href=\"https://example.com/b\" target=\"_blank\" rel=\"noopener\""), "{html}");
+    assert!(!html.contains("href=\"https://example.com/b\" target=\"_blank\" rel=\"nofollow"), "{html}");
+    assert!(html.contains("href=\"https://anime.club/art\""), "{html}");
+    assert!(!html.contains("href=\"https://anime.club/art\" target=\"_blank\""), "{html}");
+    assert!(html.contains("href=\"https://anime.club./art\""), "{html}");
+    assert!(!html.contains("href=\"https://anime.club./art\" target=\"_blank\""), "{html}");
+    assert!(html.contains("href=\"https://docs.anime.club/guide\""), "{html}");
+    assert!(!html.contains("href=\"https://docs.anime.club/guide\" target=\"_blank\""), "{html}");
+    assert!(html.contains("href=\"https://kanjihon.com/privacy\""), "{html}");
+    assert!(!html.contains("href=\"https://kanjihon.com/privacy\" target=\"_blank\""), "{html}");
+    assert!(html.contains("href=\"https://anime.club@evil.com/phish\" target=\"_blank\" rel=\"nofollow noreferrer noopener\""), "{html}");
+    assert!(html.contains("href=\"https://evil.com\\@anime.club/phish\" target=\"_blank\" rel=\"nofollow noreferrer noopener\""), "{html}");
+    assert!(html.contains("href=\"https://[::1]/ipv6\" target=\"_blank\" rel=\"nofollow noreferrer noopener\""), "{html}");
+    assert!(html.contains("href=\"https://creativecommons.org/licenses/by/4.0/\" target=\"_blank\" rel=\"nofollow noreferrer noopener\""), "{html}");
+    assert!(html.contains("href=\"https://partner.example/x\" target=\"_blank\" rel=\"noopener\""), "{html}");
+    assert!(!html.contains("_exact_follow"), "{html}");
+}
+
+#[test]
+fn live_external_links_wrap_attrs_and_honor_allow_follow() {
+    let source = concat!(
+        "component LiveLinks\n",
+        "  state dest = \"https://example.com/live\"\n",
+        "  action swap:\n",
+        "    dest = \"https://anime.club/art\"\n",
+        "  view\n",
+        "    column\n",
+        "      link href=dest\n",
+        "        text \"Dynamic\"\n",
+        "      link href=dest allowFollow=true\n",
+        "        text \"DynamicOptOut\"\n",
+        "      button press=swap\n",
+        "        text \"Swap\"\n",
+    );
+    let (temp, result) = build(source);
+    assert_eq!(result.exit_code, 0, "{:?}", result.findings);
+    let html = std::fs::read_to_string(temp.path().join("site/index.html")).unwrap();
+    // Shared helper function is declared once (not duplicated per anchor) and emits null removal.
+    assert_eq!(html.matches("a.rel=out.length?out.join(' '):null").count(), 1, "{html}");
+    assert!(html.contains("if(value===null)node.removeAttribute(name)"), "{html}");
+    assert!(html.contains("href=\"https://example.com/live\" target=\"_blank\" rel=\"nofollow noreferrer noopener\""), "{html}");
+    assert!(html.contains("href=\"https://example.com/live\" target=\"_blank\" rel=\"noopener\""), "{html}");
+    // Non-bool allowFollow is rejected by contract/types:
+    let (_, bad) = build("component Bad\n  view\n    link href=\"https://example.com\" allowFollow=\"true\"\n      text \"Bad\"\n");
+    assert_ne!(bad.exit_code, 0);
+    // Dynamic allowFollow combined with authored rel=:
+    let dyn_source = concat!(
+        "component DynAllow\n",
+        "  state allow = true\n",
+        "  state dest = \"https://example.com/sponsored\"\n",
+        "  action toggle:\n",
+        "    allow = !allow\n",
+        "    dest = \"https://example.com/sponsored\"\n",
+        "  view\n",
+        "    column\n",
+        "      link href=dest rel=\"sponsored\" allowFollow=allow\n",
+        "        text \"Sponsored\"\n",
+        "      button press=toggle\n",
+        "        text \"Toggle\"\n",
+    );
+    let (dyn_temp, dyn_res) = build(dyn_source);
+    assert_eq!(dyn_res.exit_code, 0, "{:?}", dyn_res.findings);
+    let dyn_html = std::fs::read_to_string(dyn_temp.path().join("site/index.html")).unwrap();
+    assert!(
+        dyn_html.contains("href=\"https://example.com/sponsored\" target=\"_blank\" rel=\"sponsored noopener\""),
+        "{dyn_html}"
+    );
+}
