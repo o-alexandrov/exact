@@ -461,6 +461,8 @@ impl Lowerer<'_> {
         let canonical_type = controls::canonical_type_attrs(tag, expanded);
         let expanded = canonical_type.as_deref().unwrap_or(expanded);
         controls::check_rel_and_tab_role(tag, in_text, expanded)?;
+        let canonical_follow = controls::canonical_allow_follow_attrs(tag, in_text, expanded)?;
+        let expanded = canonical_follow.as_deref().unwrap_or(expanded);
         let control = controls::control(tag, expanded, button.as_ref().is_some_and(|b| b.native))?;
         let wheel = options::wheel(tag, expanded, children)?;
         let expanded = wheel.as_ref().map_or(expanded, |(rest, _)| rest);

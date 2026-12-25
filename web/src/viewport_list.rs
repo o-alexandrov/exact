@@ -671,7 +671,8 @@ function viewportFill(node,row,base,next,batch){
   for(const name in attrs){
     if(!Object.hasOwn(attrs,name))continue;
     if(Object.hasOwn(prior,name)&&attrs[name]===prior[name])continue;
-    node.setAttribute(name,attrs[name]);
+    if(attrs[name]===null)node.removeAttribute(name);
+    else node.setAttribute(name,attrs[name]);
     if(name==='style'&&next?.attrs?.style===attrs.style)batch.refresh=true;
   }
   if(row.text!==undefined){

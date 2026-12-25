@@ -303,10 +303,10 @@ fn anchor(p: &Piece, style: &str) -> Option<Node> {
     }
     let mut node = Node::styled("a", style);
     node.attrs.insert("href", href.into());
-    let lower = href.to_ascii_lowercase();
-    if lower.starts_with("http:") || lower.starts_with("https:") {
+    if crate::projection::props::is_external_href(href) {
         node.attrs.insert("target", "_blank".into());
-        node.attrs.insert("rel", "external noopener".into());
+        node.attrs
+            .insert("rel", "external nofollow noreferrer noopener".into());
     }
     Some(node)
 }

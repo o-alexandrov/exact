@@ -620,27 +620,13 @@ pub(super) fn open(
                 PropId::Target if tag == "a" && namespace == nodes::HTML => {
                     let raw = value.as_str().unwrap_or("");
                     let win_mode = props::exact_link_window(raw);
-                    let needs_noopener = win_mode.is_some() || raw.eq_ignore_ascii_case("_blank");
                     if let Some(mode) = win_mode {
                         attrs.push_str(&format!(" target=\"_blank\" data-route-window=\"{mode}\""));
-                    } else {
+                    } else if !raw.is_empty() {
                         attrs.push_str(&attribute()?);
                     }
-                    attrs.push_if(
-                        needs_noopener && node.props.str(PropId::Rel).is_none(),
-                        " rel=\"noopener\"",
-                    );
                 }
                 PropId::Rel if tag == "a" && namespace == nodes::HTML => {
-                    let needs_noopener = node.props.str(PropId::Target).is_some_and(|t| {
-                        t.eq_ignore_ascii_case("_blank") || props::exact_link_window(t).is_some()
-                    });
-                    if needs_noopener {
-                        let merged = props::merge_noopener(value.as_str());
-                        attrs.push_str(&format!(" rel=\"{}\"", escape(&merged)));
-                    } else {
-                        attrs.push_str(&attribute()?);
-                    }
                 }
                 // The page's script starts a video that plays one part of its file, since the
                 // browser would start it at the beginning of the file.
@@ -709,6 +695,27 @@ pub(super) fn open(
             }
         }
         census.record(key, "markup");
+    }
+    if tag == "a" && namespace == nodes::HTML {
+        let href = node.props.str(PropId::Href);
+        let target = node.props.str(PropId::Target);
+        let rel = node.props.str(PropId::Rel);
+        let external = href.is_some_and(props::is_external_href);
+        let target_dropped = census.drops(&format!("property {}:target", site.0));
+        let effective_target = if target.is_some_and(|t| !t.is_empty()) {
+            target
+        } else if external && !target_dropped {
+            attrs.push_str(" target=\"_blank\"");
+            Some("_blank")
+        } else {
+            None
+        };
+        let rel_dropped = census.drops(&format!("property {}:rel", site.0));
+        if !rel_dropped {
+            if let Some(merged) = props::anchor_rel(href, effective_target, rel) {
+                attrs.push_str(&format!(" rel=\"{}\"", escape(&merged)));
+            }
+        }
     }
     let literal_press = census
         .literal_window
