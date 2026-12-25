@@ -285,7 +285,7 @@ pub(crate) fn shared_inputs<'a>(
         for a in attrs {
             // The web publisher counts literal targets after substituting the caller's props.
             // A shared declaration would hide repeated IDs from that check.
-            if keep_ids && a.name == "id" {
+            if keep_ids && a.name == "id" && matches!(a.value, Expr::Str(..)) {
                 return None;
             }
             if matches!(
@@ -305,12 +305,15 @@ pub(crate) fn shared_inputs<'a>(
             let literal = tags::requires_authored_value(name)
                 || matches!(name, "a11y-merge" | "-exact-safe-area-extend" | "accept")
                 || (name == "type" && !contract_syntax::text_input_type(&a.value));
-            if literal && reads_input(&a.value) {
+            if literal && reads_input(&a.value) && !matches!(tags::attr_valued(name, &a.value), Some(AttrTarget::Handler(_))) {
                 return None;
             }
             let Some(target) = tags::attr(name) else {
                 continue;
             };
+            if matches!(tags::attr_valued(name, &a.value), Some(AttrTarget::Handler(_))) {
+                continue;
+            }
             let operands = || style_results(&a.value).flat_map(Expr::walk);
             match target {
                 AttrTarget::Prop(prop) | AttrTarget::InvertedBoolProp(prop) => {
@@ -320,18 +323,19 @@ pub(crate) fn shared_inputs<'a>(
                     {
                         continue;
                     }
-                    match syntax {
-                        PropSyntax::AriaBool => {}
-                        PropSyntax::AriaWords(_, words) if values::aria_takes_bool(words) => {}
-                        _ => return None,
-                    }
-                    // A constant derive can inline to a string that needs checking or rewriting.
-                    let reads = style_prop_reads(&a.value, &derives)?;
-                    if reads.is_empty()
-                        || !reads
-                            .iter()
-                            .all(|id| matches!(props.get(id), Some(Ty::Bool)))
-                    {
+                    let allow_prop = matches!(
+                        syntax,
+                        PropSyntax::AriaBool
+                            | PropSyntax::AriaWords(_, _)
+                            | PropSyntax::Material
+                            | PropSyntax::Integer
+                            | PropSyntax::ImageHint(_)
+                            | PropSyntax::Role
+                            | PropSyntax::Target
+                            | PropSyntax::Media(_)
+                            | PropSyntax::Words(_, _)
+                    );
+                    if !allow_prop {
                         return None;
                     }
                     // Label extraction skips a literal aria-hidden=true after substitution.
