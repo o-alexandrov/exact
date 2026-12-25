@@ -246,7 +246,7 @@ fn recipe_for_plan(directory: &str, plan: &CoreArchivePlan, links: Option<&str>)
             (plan.bound_path, "exact_bound_path"),
             (plan.date_picker, "exact_date_input"),
             (plan.orientationlock, "exact_orientationlock"),
-            (plan.audio, "exact_audio"),
+            (plan.playback.audio, "exact_audio"),
             (plan.wakelock, "exact_wakelock"),
         ]));
         args.extend(strings(&[

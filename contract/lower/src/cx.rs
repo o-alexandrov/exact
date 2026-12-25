@@ -246,6 +246,7 @@ pub(crate) struct LowerCx {
     /// Concrete target platform (`"web"`, `"ios"`, `"macos"`, `"android"`) when known.
     pub target_platform: Option<String>,
     /// Candidate components dropped by the previous dev compile's framing fixpoint.
+    #[allow(dead_code)]
     pub admit_dropped_hint: std::collections::BTreeSet<String>,
 }
 

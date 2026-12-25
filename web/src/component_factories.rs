@@ -489,7 +489,8 @@ pub(crate) fn parallel_preemit_defs(
     let derive_cache = plan.facts.derive_cache.get();
     let route_inputs = plan.facts.route_inputs.clone();
     let route_arms = plan.facts.route_arms.clone();
-    let live_style_choice = plan.facts.live_style_choice;
+    let local_actions = plan.facts.local_actions;
+    let mounted_turn = plan.facts.mounted_turn;
     let live_length = plan.facts.live_length;
     let embed_non_doc = plan.facts.embed_non_doc.get();
     let scope_turns = scope.turns;
@@ -509,7 +510,8 @@ pub(crate) fn parallel_preemit_defs(
             u8::from(flat_view),
             u8::from(binding_graph),
             u8::from(derive_cache),
-            u8::from(live_style_choice),
+            u8::from(local_actions),
+            u8::from(mounted_turn),
             u8::from(live_length),
             u8::from(embed_non_doc),
             u8::from(scope_turns),
@@ -673,11 +675,13 @@ pub(crate) fn parallel_preemit_defs(
                                         local_facts.tx_constant_derives =
                                             crate::plan::ConstantDerives::new(tx_const_map.clone());
                                     }
-                                    local_facts.live_style_choice = live_style_choice;
+                                    local_facts.local_actions = local_actions;
+                                    local_facts.mounted_turn = mounted_turn;
                                     local_facts.live_length = live_length;
                                     local_facts.embed_non_doc.set(embed_non_doc);
                                     let local_plan = Plan::with_facts(raw, local_facts);
-                                    let mut local_census = census_maker(t);
+                                    let _ = t;
+                                    let mut local_census = census_maker();
                                     local_census.emitted_component_defs = all_defs.clone();
                                     let (arm_id, arm_body) = match item {
                                         ParallelWork::Def(idx) => {
@@ -1152,16 +1156,15 @@ fn emit_def_factory(
     def_scope.component_def_has_slot = has_slot;
     def_scope = def_scope.with(None, None, false).in_region(carrier_region);
     let body = emit_body(plan, def.arm, census, &def_scope, split)?;
-    let timers = def_timers(plan, def_id, &def_scope, census)?;
-    let body = if timers.is_empty() {
-        format!("return {body}")
-    } else {
-        format!("const $view={body};{timers}return $view")
-    };
+    let body = def_timers(&body, plan, def_id, &def_scope, census)?;
     let mut params = String::from("k");
     params.push_if(has_props, ",$p");
     params.push_if(has_actions, ",$f");
     params.push_if(has_slot, ",$s");
+    for role in submit::parameters(plan, idx) {
+        params.push(',');
+        params.push_str(role.parameter());
+    }
     let factory = format!("_c{idx}");
     census
         .view_functions

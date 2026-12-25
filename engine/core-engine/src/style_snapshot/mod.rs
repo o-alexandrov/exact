@@ -1387,6 +1387,6 @@ where
             break;
         }
     }
-    let snapshot = build_snapshot(Arc::clone(plan), index, eval, &[], None)?;
+    let snapshot = build_snapshot(Arc::clone(plan), index, eval, &[], None, 0., false)?;
     Ok((snapshot, settled_answers))
 }

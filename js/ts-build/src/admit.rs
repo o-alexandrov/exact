@@ -1,6 +1,5 @@
 use crate::{node_module_pkg, AdmitCounts, BuildError};
 use exact_js_admit::{Bundle, GrantedCapabilities, ModuleOrigin};
-use exact_js_prelude::check_forbidden_globals;
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{ExportNamedDeclaration, Expression, Statement};
