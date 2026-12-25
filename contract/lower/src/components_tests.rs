@@ -1055,6 +1055,7 @@ component Chip
         &checked.expanded,
         true,
         true,
+        &std::collections::BTreeMap::new(),
         None,
         &mut Default::default(),
         &Default::default(),

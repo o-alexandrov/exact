@@ -31,6 +31,10 @@ pub(crate) fn is_scroller(tag: &str) -> bool {
     matches!(tag, "list" | "scroll")
 }
 
+fn is_framed_body_tag(tag: &str, declared_views: &BTreeMap<String, crate::DeclaredView>) -> bool {
+    FRAMED_BODY_TAGS.contains(&tag) || declared_views.contains_key(tag)
+}
+
 pub(crate) const SVG_INNER_TAGS: &[&str] =
     &["g", "path", "circle", "rect", "line", "polyline", "polygon"];
 
@@ -143,6 +147,7 @@ fn framed_element(
     tag: &str,
     attrs: &[Attr],
     (in_svg, classes, keyed): (bool, Option<&BTreeSet<&str>>, bool),
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
 ) -> Result<(), &'static str> {
     // Native buttons need the caller's header, popover or dialog context.
     let native = |a: &Attr| {
@@ -156,7 +161,7 @@ fn framed_element(
     if tag == "button" && attrs.iter().any(native) {
         return Err("native-button");
     }
-    if !(FRAMED_BODY_TAGS.contains(&tag) || (keyed && crate::is_module_tag(tag)))
+    if !(is_framed_body_tag(tag, declared_views) || (keyed && crate::is_module_tag(tag)))
         || (!in_svg && SVG_INNER_TAGS.contains(&tag))
         || (in_svg && tag != "svg" && !SVG_INNER_TAGS.contains(&tag))
     {
@@ -189,7 +194,7 @@ pub(crate) fn copyable(c: &Component, classes: Option<&BTreeSet<&str>>) -> bool 
                 "strong" | "em" => "text",
                 tag => tag,
             };
-            framed_element(tag, &attrs, (in_svg, classes, false)).is_ok()
+            framed_element(tag, &attrs, (in_svg, classes, false), &BTreeMap::new()).is_ok()
         }
         Node::MatchArms { .. }
         | Node::Empty(_)
@@ -213,6 +218,7 @@ pub(crate) fn framed_candidate<'a>(
     styles: &BTreeMap<&str, &[Attr]>,
     (keyed, strict): (bool, bool),
     tied: &BTreeSet<&str>,
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
 ) -> Result<(bool, Signatures<'a>), &'static str> {
     let untyped = match signatures.get(c.name.as_str()) {
         None => Signatures::new(),
@@ -249,7 +255,7 @@ pub(crate) fn framed_candidate<'a>(
     if !(props_ok && states_ok && derives_ok && actions_ok) {
         return Err("incomplete-types-or-impure-action");
     }
-    if !framed_root_ok(&c.view) {
+    if !framed_root_ok(&c.view, declared_views) {
         return Err("disallowed-view-root");
     }
     let svg_root = root_element_tag(&c.view) == Some("svg");
@@ -270,6 +276,7 @@ pub(crate) fn framed_candidate<'a>(
         svg_root,
         classes,
         (keyed, strict),
+        declared_views,
         &mut saw_framed_feature,
         &mut scrolls,
     )?;
@@ -291,6 +298,7 @@ fn framed_view_ok(
     in_svg: bool,
     classes: Option<&BTreeSet<&str>>,
     (keyed, strict): (bool, bool),
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
     saw_framed_feature: &mut bool,
     scrolls: &mut bool,
 ) -> Result<(), &'static str> {
@@ -325,10 +333,10 @@ fn framed_view_ok(
                     }
                     let plain = |a: &&Attr| a.name != "listStyle";
                     let attrs: Vec<Attr> = attrs.iter().filter(plain).cloned().collect();
-                    framed_element("view", &attrs, (false, classes, keyed))?;
+                    framed_element("view", &attrs, (false, classes, keyed), declared_views)?;
                     *scrolls = true;
                 } else {
-                framed_element(tag, attrs, (in_svg, classes, keyed))?;
+                    framed_element(tag, attrs, (in_svg, classes, keyed), declared_views)?;
                 }
                 let child_in_svg = in_svg || tag == "svg";
                 framed_view_ok(
@@ -339,6 +347,7 @@ fn framed_view_ok(
                     child_in_svg,
                     classes,
                     (keyed, strict),
+                    declared_views,
                     saw_framed_feature,
                     scrolls,
                 )?;
@@ -360,10 +369,13 @@ fn framed_view_ok(
                     c,
                     children,
                     svg_root,
+                    icon,
                     in_svg,
                     classes,
                     (keyed, strict),
+                    declared_views,
                     saw_framed_feature,
+                    scrolls,
                 )?;
             }
             Node::Children { .. } => *saw_framed_feature = true,
@@ -373,10 +385,13 @@ fn framed_view_ok(
                     c,
                     body,
                     svg_root,
+                    icon,
                     in_svg,
                     classes,
                     (keyed, strict),
+                    declared_views,
                     saw_framed_feature,
+                    scrolls,
                 )?;
             }
             Node::MatchArms { .. }
@@ -394,6 +409,7 @@ fn framed_view_ok(
                         in_svg,
                         classes,
                         (keyed, strict),
+                        declared_views,
                         saw_framed_feature,
                         scrolls,
                     )?;
@@ -448,22 +464,26 @@ fn root_element_tag(view: &[Node]) -> Option<&str> {
     }
 }
 
-fn framed_root_ok(view: &[Node]) -> bool {
+fn framed_root_ok(view: &[Node], declared_views: &BTreeMap<String, crate::DeclaredView>) -> bool {
     !view.is_empty()
         && view.iter().all(|n| match n {
             Node::Element { tag, .. } => {
-                FRAMED_BODY_TAGS.contains(&tag.as_str())
+                is_framed_body_tag(tag.as_str(), declared_views)
                     && !SVG_INNER_TAGS.contains(&tag.as_str())
             }
             Node::Use { .. } => true,
-            Node::WithStyle { body, .. } => framed_root_ok(body),
+            Node::WithStyle { body, .. } => framed_root_ok(body, declared_views),
             Node::When {
                 then, otherwise, ..
-            } => framed_root_ok(then) && (otherwise.is_empty() || framed_root_ok(otherwise)),
-            Node::Match { some, none, .. } => {
-                framed_root_ok(&some.1) && (none.is_empty() || framed_root_ok(none))
+            } => {
+                framed_root_ok(then, declared_views)
+                    && (otherwise.is_empty() || framed_root_ok(otherwise, declared_views))
             }
-            Node::Each { body, .. } => framed_root_ok(body),
+            Node::Match { some, none, .. } => {
+                framed_root_ok(&some.1, declared_views)
+                    && (none.is_empty() || framed_root_ok(none, declared_views))
+            }
+            Node::Each { body, .. } => framed_root_ok(body, declared_views),
             Node::Children { .. } => true,
             _ => false,
         })

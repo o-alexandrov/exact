@@ -447,6 +447,7 @@ fn lower_expanded<'a>(
             expanded,
             capture != CaptureSites::Verification,
             tier.compiles_frames(),
+            &cx.declared_views,
             census,
             apart,
             &options,

@@ -17,7 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 /// pure-display bodies; `LLP 1243.002` D4). A `canvas` or a bare `button` changes only the
 /// look of a button ([`Lowerer::drawn_apart`](crate::Lowerer::drawn_apart)).
 const BAD_TAGS: &[&str] = &[
-    "dl", "g", "label", "ol", "option", "p", "select", "svg", "table", "text", "time", "tr", "ul",
+    "dl", "g", "ol", "option", "p", "select", "svg", "table", "text", "time",
+    "tr", "ul",
 ];
 /// The element tags a compiled body may hold. Their lowering reads `parent_tag` only for
 /// a paragraph, `select`, table or SVG parent, which [`PLAIN`] and [`BAD_TAGS`] exclude.
@@ -30,8 +31,8 @@ const BODY_TAGS: &[&str] = &[
 /// A use can share a body under these parents. Section containers lower to
 /// a `view` whose semantic tag leaves child lowering unchanged.
 const PLAIN: &[&str] = &[
-    "view", "column", "row", "button", "link", "main", "header", "section", "nav", "article",
-    "aside", "dialog", "footer", "fieldset", "legend",
+    "view", "column", "row", "button", "link", "scroll", "main", "header", "section", "nav",
+    "article", "aside", "footer", "form", "dialog", "label", "fieldset", "legend",
 ];
 /// What a body's root may be: its own lowering then reads `parent_tag` only to ask
 /// whether it is a paragraph, which no use under a [`PLAIN`] container is in.
@@ -206,6 +207,7 @@ fn use_contexts<'a>(
     boxed: &dyn Fn(&str) -> bool,
     around: &Around<'_>,
     strict: bool,
+    root_plain: bool,
 ) -> UseContexts<'a> {
     let mut out = UseContexts::new();
     // A press may supply a MouseEvent even with no explicit arguments.
@@ -236,7 +238,7 @@ fn use_contexts<'a>(
                 .is_some_and(|(target, bound)| takes(target) == Some(bound.len() + params.len()))
         })
     };
-    let start = Place::default();
+    let start = Place { plain: root_plain, ..Place::default() };
     let mut stack: Vec<_> = caller.view.iter().rev().map(|n| (n, start)).collect();
     while let Some((n, mut at)) = stack.pop() {
         match n {
@@ -597,12 +599,14 @@ pub(crate) fn prepare(
     capture_callers: bool,
     work: &mut AdmissionWork,
 ) -> Option<Prepared> {
+    let no_views = BTreeMap::new();
     prepare_with_expanded_tier(
         checked.file,
         &checked.types,
         &checked.expanded,
         capture_callers,
         false,
+        &no_views,
         None,
         &mut BTreeSet::new(),
         &Default::default(),
@@ -647,6 +651,7 @@ pub(crate) fn prepare_with_expanded_tier(
     expanded: &contract_syntax::Expanded,
     capture_callers: bool,
     allow_frames: bool,
+    declared_views: &BTreeMap<String, crate::DeclaredView>,
     mut census: Option<&mut crate::FramingCensus>,
     apart: &mut BTreeSet<String>,
     options: &crate::LowerOptions,
@@ -817,6 +822,7 @@ pub(crate) fn prepare_with_expanded_tier(
                 &style_map,
                 (keyed.contains(c.name.as_str()), strict),
                 &around.tied,
+                declared_views,
             )
         } else if !typed {
             Err("incomplete-or-action-prop-types")
@@ -1025,6 +1031,7 @@ pub(crate) fn prepare_with_expanded_tier(
             &boxed,
             &around,
             strict,
+            false,
         );
         // A key on another call can keep the frame of a page's component. The page's own call still
         // expands, so that its root element carries the visit's key.
@@ -1053,6 +1060,7 @@ pub(crate) fn prepare_with_expanded_tier(
                         &boxed,
                         &around,
                         strict,
+                        true,
                     );
                     for (name, list) in body_ctxs {
                         body_called.insert(name);
