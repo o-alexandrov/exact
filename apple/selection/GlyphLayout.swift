@@ -121,8 +121,15 @@ extension ExglWire {
       return [(0..<run.glyphs.count, nil)]
     }
     var parts: [(glyphs: Range<Int>, ink: Ink?)] = []
-    for (i, start) in run.sourceStarts.enumerated() {
-      let ink = inks.first { $0.bytes.contains(start) }
+    func find(_ i: Int) -> Ink? {
+      let (start, end) = (run.sourceStarts[i], run.sourceEnds[i])
+      // An ellipsis stands for no text and takes the ink beside it.
+      if start == end { return parts.last?.ink ?? (i + 1 < run.glyphs.count ? find(i + 1) : nil) }
+      if let last = parts.last?.ink, last.bytes.contains(start) { return last }
+      return inks.first { $0.bytes.contains(start) }
+    }
+    for i in run.glyphs.indices {
+      let ink = find(i)
       if let last = parts.last, last.ink == ink {
         parts[parts.count - 1].glyphs = last.glyphs.lowerBound..<i + 1
       } else {
@@ -155,12 +162,18 @@ extension ExglWire {
           ctx.setFillColor(
             part.ink.map { color(dark ? $0.dark : $0.light) }
               ?? (run.colorRgba == 0 ? ink : color(run.colorRgba)))
-          let points = Array(positions[part.glyphs])
-          CTFontDrawGlyphs(face, Array(run.glyphs[part.glyphs]), points, points.count, ctx)
+          run.glyphs.withUnsafeBufferPointer { glyphs in
+            positions.withUnsafeBufferPointer {
+              CTFontDrawGlyphs(
+                face, glyphs.baseAddress! + part.glyphs.lowerBound,
+                $0.baseAddress! + part.glyphs.lowerBound, part.glyphs.count, ctx)
+            }
+          }
           guard run.decorations != 0 else { continue }
           var left = CGFloat.greatestFiniteMagnitude
           var right = -CGFloat.greatestFiniteMagnitude
-          for (i, p) in zip(part.glyphs, points) {
+          for i in part.glyphs {
+            let p = positions[i]
             let end = p.x + (i < run.advances.count ? run.advances[i] : 0)
             left = min(left, p.x, end)
             right = max(right, p.x, end)

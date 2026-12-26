@@ -5,14 +5,14 @@ extension Snapshot {
     var stack = Array(children(id).reversed())
     while let child = stack.popLast() {
       guard node(child)?.kind == SceneKind.text.rawValue, !displayNone(child) else { continue }
-      let nested = children(child)
-      if !nested.isEmpty {
-        stack.append(contentsOf: nested.reversed())
-        continue
+      let length = text(child).utf8.count
+      // A live time shows its own text and keeps the children that it falls back to.
+      if length == 0 {
+        stack.append(contentsOf: children(child).reversed())
+      } else {
+        visit(child, offset..<offset + length)
+        offset += length
       }
-      let start = offset
-      offset += text(child).utf8.count
-      if offset > start { visit(child, start..<offset) }
     }
   }
 }

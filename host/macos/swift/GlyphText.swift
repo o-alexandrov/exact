@@ -53,7 +53,7 @@ final class MacGlyphTextView: SceneBitmapView, MacTextRaster, MacBorderSurface, 
     setBoxPaint(nil)
     textMark = MacGlyphMark()
     clearSelection()
-    if wire == nil { (host, ink, cachedGlyphBounds) = (nil, nil, nil) }
+    if wire == nil { (host, ink, inks, cachedGlyphBounds) = (nil, nil, [], nil) }
     // The wire includes font, positions and run paint. The old row owns both highlights.
     if wire.map({ macSameUTF8($0, wireString) }) != true {
       (wireString, document, cachedGlyphBounds) = ("", .empty, nil)
