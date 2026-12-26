@@ -574,6 +574,7 @@ fn lower_expanded<'a>(
     );
     if let Some(t) = t_lws {
         eprintln!("[exact-profile]   lower.lower_with_sites: {:.1}ms", t.elapsed().as_secs_f64() * 1000.0);
+    }
     let expand = |o: &LowerOptions| !cx.apart.is_empty() || cx.in_canvas.len() > o.in_canvas.len();
     if let Some(mut options) = again.filter(expand) {
         options.in_canvas.append(&mut cx.in_canvas);

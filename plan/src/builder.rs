@@ -1071,10 +1071,14 @@ impl PlanBuilder {
         self.plan.slots[id.0 as usize].owner = Some(arm);
     }
 
-    /// Whether `arm` and every enclosing region is a plain `When` region
-    /// admitted by `Plan::validate_mutation_slot`.
-    pub fn single_mutation_owner(&self, arm: Option<ArmsId>) -> bool {
-        self.plan.single_mutation_owner(arm)
+    /// Clear the owning arm of a slot.
+    pub fn clear_slot_owner(&mut self, id: SlotsId) {
+        self.plan.slots[id.0 as usize].owner = None;
+    }
+
+    /// Whether `arm` is an admitted owner for mutation `index`.
+    pub fn valid_mutation_owner(&self, index: usize, arm: Option<ArmsId>) -> bool {
+        self.plan.valid_mutation_owner(index, arm)
     }
 
     /// Make a root slot initialized at the boot render, after boot

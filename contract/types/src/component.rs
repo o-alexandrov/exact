@@ -463,7 +463,7 @@ pub(crate) fn check_component_expanded(
                 c,
                 &handlers,
                 &mut ct,
-                shapes,
+                types,
                 &mut miscounted,
             ));
             refuse(&miscounted[seen..], &ct, sink);
