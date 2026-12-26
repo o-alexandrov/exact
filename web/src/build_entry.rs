@@ -99,6 +99,7 @@ struct LastTsFast {
     names: Vec<String>,
     file_picker: bool,
     save_file: bool,
+    shares_files: bool,
     account: bool,
 }
 
@@ -216,6 +217,7 @@ fn build_cached(
                                 &[
                                     (prev.file_picker, "pickFiles"),
                                     (prev.save_file, "saveFile"),
+                                    (prev.shares_files, "shareFiles"),
                                 ]
                                 .into_iter()
                                 .filter_map(|(used, name)| used.then_some(name))
@@ -322,8 +324,12 @@ fn build_cached(
                             api_bases: map.api_bases().clone(),
                             contract_dts,
                             names,
-                            file_picker,
+                            file_picker: file_picker
+                                || web_plan
+                                    .view_handlers()
+                                    .any(|h| web_plan.reads_paste_files(&h)),
                             save_file: crate::commands::reaches_command(&web_plan, "saveFile"),
+                            shares_files: crate::outbound::shares_files(&web_plan),
                             account: crate::admission::auth::declared(&web_plan),
                         });
                     }

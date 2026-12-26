@@ -92,7 +92,10 @@ impl App {
                 let carrier = IbexAppCarrier::from_plan(
                     (*plan).clone(),
                     (*script).clone(),
-                    Default::default(),
+                    exact_js_api::EngineConfig {
+                        freeze_intrinsics: false,
+                        ..exact_js_api::EngineConfig::default()
+                    },
                 );
                 #[cfg(any(exact_app_secrets, test))]
                 let carrier = carrier.and_then(kept_secrets::install);

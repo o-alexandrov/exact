@@ -150,7 +150,10 @@ impl Actor {
         requests: Sender<super::Request>,
     ) -> Result<Self, String> {
         let vm = IbexActorRuntime::new(
-            EngineConfig::default(),
+            EngineConfig {
+                freeze_intrinsics: false,
+                ..EngineConfig::default()
+            },
             scope.epoch,
             ExecutionMode::StatefulActor,
             [],

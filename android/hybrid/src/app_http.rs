@@ -333,7 +333,14 @@ impl AppHttp {
                     client,
                     next,
                 };
-                let carrier = IbexAppCarrier::from_plan(plan, code, Default::default())
+                let carrier = IbexAppCarrier::from_plan(
+                    plan,
+                    code,
+                    exact_js_api::EngineConfig {
+                        freeze_intrinsics: false,
+                        ..exact_js_api::EngineConfig::default()
+                    },
+                )
                     .and_then(|carrier| carrier.with_http_transport(Arc::new(sender)));
                 // A mutation that sends can also keep a secret, so this carrier shares the store.
                 #[cfg(exact_app_secrets)]

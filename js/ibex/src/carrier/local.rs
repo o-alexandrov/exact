@@ -33,7 +33,7 @@ pub struct LocalRequest {
 
 pub(crate) struct Host {
     allowed: Rc<LocalAllowedMap>,
-    pub(crate) pending: BTreeMap<u64, Shape>,
+    pub(crate) pending: BTreeMap<u64, Option<Shape>>,
     pub(crate) requests: Vec<LocalRequest>,
     next: u64,
     pub(crate) response: Option<String>,
@@ -228,7 +228,7 @@ impl TurnHost for Host {
             }
             return Ok(out);
         }
-        if op == "exact/http#fetch" || op == "exact/timer#sleep" {
+        if op == "exact/timer#sleep" {
             let (package, operation) = op.split_once('#').unwrap();
             self.next += 1;
             let id = self.next;
@@ -265,7 +265,7 @@ impl TurnHost for Host {
         };
         self.next += 1;
         let id = self.next;
-        self.pending.insert(id, result.clone());
+        self.pending.insert(id, Some(result.clone()));
         self.requests.push(LocalRequest {
             id,
             package: package.clone(),
@@ -474,14 +474,21 @@ impl Host {
             .pending
             .remove(&id)
             .ok_or("unknown or duplicate provider completion")?;
-        let payload = result.and_then(|bytes| {
-            let value = match &mut self.arrays {
-                Some(arrays) => arrays.receive(&bytes).map_err(Self::unavailable)?,
-                None => &bytes,
-            };
-            let v = Value::from_bytes(value).map_err(|e| Self::unavailable(e.to_string()))?;
-            to_json(&v, &shape).map_err(Self::unavailable)
-        });
+        let payload = match shape {
+            Some(shape) => result.and_then(|bytes| {
+                let value = match &mut self.arrays {
+                    Some(arrays) => arrays.receive(&bytes).map_err(Self::unavailable)?,
+                    None => &bytes,
+                };
+                let v = Value::from_bytes(value).map_err(|e| Self::unavailable(e.to_string()))?;
+                to_json(&v, &shape)
+                    .map(|j| j.to_string())
+                    .map_err(Self::unavailable)
+            }),
+            None => result.and_then(|bytes| {
+                String::from_utf8(bytes).map_err(|e| Self::unavailable(e.to_string()))
+            }),
+        };
         self.response = Some(match payload {
             Ok(json) => format!("{id}:+{json}"),
             // The generated pump splits at the first space, which a validated code cannot contain.

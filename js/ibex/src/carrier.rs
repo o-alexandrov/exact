@@ -89,6 +89,17 @@ fn sent_operations(plan: &Plan) -> Vec<(Option<String>, String)> {
     sends
 }
 
+fn read_operations(plan: &Plan) -> Vec<(String, String)> {
+    let mut reads: Vec<(String, String)> = plan
+        .resources
+        .iter()
+        .map(|row| (plan.str(row.name).to_owned(), plan.str(row.source).to_owned()))
+        .collect();
+    reads.sort();
+    reads.dedup();
+    reads
+}
+
 /// Loading a module sends no request, so a check of one needs no network.
 struct Unsent;
 
@@ -351,12 +362,14 @@ impl IbexAppCarrier {
                 Some(handler) => [(None, handler.to_owned())].into(),
                 None => sent_operations(&self.plan).into(),
             },
+            reads: read_operations(&self.plan).into(),
             armed: Default::default(),
+            http_armed: Default::default(),
             secrets: None,
         };
         let mut resolver = crate::CapSecResolver::new(session.clone());
         if let Some(transport) = self.services.http.clone().filter(|_| !fetch.is_empty()) {
-            resolver = resolver.with_gated_http(transport, gate.armed.clone());
+            resolver = resolver.with_gated_http(transport, gate.http_armed.clone());
         }
         let bind = self.services.secrets.clone();
         let bind = bind.filter(|_| !secrets.is_empty());
@@ -456,6 +469,9 @@ impl IbexAppCarrier {
                     .any(|(mutation, source)| {
                         mutation.as_deref() == Some(target) && *source == call.source
                     })
+                    || read_operations(&self.plan)
+                        .iter()
+                        .any(|(resource, source)| resource == target && *source == call.source)
             })
     }
 
