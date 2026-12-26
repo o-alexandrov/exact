@@ -38,6 +38,9 @@ impl Plan {
                 return false;
             };
             let name = self.str(self.mutations[index].name);
+            if owner.is_none() && self.slot(p).owner.is_none() && failure.owner.is_none() {
+                return true;
+            }
             if self.str(self.slot(p).name).strip_prefix("@pending:") != Some(name)
                 || !matches!(self.str(failure.name).split_once(':'), Some(("@failure" | "@failed", n)) if n == name)
                 || owner.is_none()

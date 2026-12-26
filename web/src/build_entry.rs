@@ -213,8 +213,13 @@ fn build_cached(
                                 &prev.api_bases,
                                 &prev.contract_dts,
                                 &prev.names,
-                                prev.file_picker,
-                                prev.save_file,
+                                &[
+                                    (prev.file_picker, "pickFiles"),
+                                    (prev.save_file, "saveFile"),
+                                ]
+                                .into_iter()
+                                .filter_map(|(used, name)| used.then_some(name))
+                                .collect::<Vec<_>>(),
                                 prev.account,
                                 Some(&mut app_bundle),
                                 |path| session.record_input_lookup(path),
