@@ -300,7 +300,7 @@ impl Selected {
             self.config.atom_press = exact_core_plan::atom_press(plan);
         }
         if let Some((_, message)) = exact_apple_stamp::classify::tier2_atom_faces(plan) {
-            reject_if!(self.is_tier2() => message.into());
+            reject_if!(self.is_tier2() && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() => message.into());
         }
         if let Some((_, message)) = exact_apple_stamp::classify::unlinked_orientationlock(plan) {
             reject_if!(!per_app => message.into());

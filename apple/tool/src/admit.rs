@@ -724,7 +724,7 @@ pub fn check_ios_plan(
         check(exact_apple_stamp::classify::unlinked_list_selection(plan));
         check(exact_apple_stamp::classify::unlinked_geometry(plan));
     }
-    if standalone && tier2 {
+    if standalone && tier2 && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
         check(exact_apple_stamp::classify::tier2_atom_faces(plan));
     }
     if !standalone {

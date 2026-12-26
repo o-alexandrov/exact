@@ -788,6 +788,16 @@ pub(super) fn check_task_actions(
     if names.is_empty() {
         return;
     }
+    for resource in &root.resources {
+        for name in resource.request_reads() {
+            if let Some((state, owner)) = root.states.iter().zip(owners.iter_mut()).find(|(s, _)| s.name == name) {
+                let _ = state;
+                if matches!(owner, Owner::Arm { .. }) {
+                    *owner = Owner::Instance;
+                }
+            }
+        }
+    }
     for (state, owner) in root.states.iter().zip(owners.iter_mut()) {
         if matches!(owner, Owner::Arm { .. }) && names.contains(state.name.as_str()) {
             *owner = Owner::Instance;
