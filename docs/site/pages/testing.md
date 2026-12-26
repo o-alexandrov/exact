@@ -450,6 +450,20 @@ End with `close at 101` for a clean close or `error at 101` for a broken connect
 
 Closing the gate or leaving the page discards the remaining events. A fresh subscription starts the list again. An event `at 0` that opens its own stream again would repeat forever, so the test fails after 1,000 starts at one time. A stream without `reconnect` in `app.json` stays closed after it ends. To test recovery, put another `answer events` before the action that refreshes the resource. With `reconnect`, `close at` and `error at` drop the connection instead. The next one opens after 1, 2, 4, 8, 16 and then 30 seconds of test time and plays the list that the test has set by then. Count HTTP subscriptions with `expect fetch`. For a local stream named `samples`, use `expect sent samples times == 1`.
 
+Resources that read a `latest-value` stream of a local module with the same arguments [share one call](../../@main/modules/AUTHORING.md#share-one-observation-between-a-list-and-its-count), as they do in the app. Name one of them in `answer events`, and each value reaches all of them in one turn. Here `page` and `all` both ask for every bird, and `detail` watches one bird while the two counts agree.
+
+```contract-test
+test "The count follows the list":
+  answer events "page" with [at 0 {"rows":["robin","jay"],"count":2}, at 10 {"rows":["robin","jay","wren"],"count":3}]
+  answer events "detail" with [at 0 {"rows":["jay"],"count":1}]
+  expect text "total" == "2 cards"
+  clock +10
+  expect text "total" == "3 cards"
+  expect sent observeDeck times == 2
+```
+
+`expect sent` counts the calls that the provider gets, not the resources that read them. The `2` stands for the shared call and the one of `detail`, so the test fails if `detail` starts again. A resource that joins a running call takes its latest value. If you wrote the only `answer events` for that resource, its list starts when it joins. If the test gives two resources of one call different events, it fails and names both. To answer them differently, give them different arguments.
+
 `exact verify` runs the schedules in your authored tests. Its generated walk leaves out stream events.
 
 ## Answer requests
@@ -779,7 +793,7 @@ The app can use anything that only a host shows or performs, such as an SVG filt
 - A style that only paints has no effect. A style that changes the layout keeps its initial value while `exact test` cannot apply it, as with `field-sizing`, or cannot read its value, as with `row-gap="10vw"`. `expect layout` on a box that the style can move is `unknown`, and names the style and its line.
 - `visibility="hidden"` works. The control takes no tap or focus and has no name, and a visible element inside it still works.
 - A command such as `showPicker`, `saveFile` or `setMode` asks a host for something, so it does nothing. The rest of the action runs. A text command such as `selectText` still makes the test `unknown`.
-- `toggle` runs when a step or a command opens or closes a popover. `beforeinput`, `playing`, `waiting` and `drop` never run.
+- `toggle` runs when a step or a command opens or closes a popover, and when a step opens or closes a `details`. Tapping, typing in or calling `close` on the search field of a route's `header` does not run it. `beforeinput`, `playing`, `waiting` and `drop` never run.
 - `stopPropagation()` keeps a key or a focus change from the elements around the control. A `keydown` handler that takes only the key’s name does so too, as on iOS and macOS. Add a `KeyboardEvent` parameter to let the key go on.
 
 A few apps still cannot start, such as one with a virtualized list inside a row of another. The error says what stops the test in the web's model and in iOS's, with each line. Run that file with `exact test web`.
