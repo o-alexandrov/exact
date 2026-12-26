@@ -14,13 +14,13 @@ extension ExactMacAppDelegate {
       }
       window.layoutIfNeeded()
     }
-    /// The opaque colours of the line, with each channel as 0 or 1.
+    arrive("Stage 0")
+    guard let view = host.views[find("runs")!] as? MacGlyphTextView else {
+      fatalError("expected a shaped line")
+    }
+    /// The opaque colours that the line shows, with each channel as 0 or 1.
     func inks() -> [[Int]] {
-      guard let view = host.views[find("runs")!] as? MacGlyphTextView else {
-        fatalError("expected a shaped line")
-      }
-      window.displayIfNeeded()
-      guard let image = view.layer?.contents else { fatalError("the line drew nothing") }
+      guard let image = view.layer?.contents else { return [] }
       let bitmap = NSBitmapImageRep(cgImage: image as! CGImage)
       var found: [[Int]] = []
       for x in 0..<bitmap.pixelsWide {
@@ -38,12 +38,13 @@ extension ExactMacAppDelegate {
     }
     let black = [0, 0, 0]
     let white = [1, 1, 1]
+    // AppKit draws no window behind a locked screen. The view keeps its bitmap until it is invalidated.
     func check(_ look: NSAppearance.Name, _ expected: [[Int]], _ label: String) {
       window.appearance = NSAppearance(named: look)
+      view.updateLayer()
       let found = inks()
       if found != expected { fatalError("\(label): \(found), wanted \(expected)") }
     }
-    arrive("Stage 0")
     check(.aqua, [black, [0, 0, 1], black], "light")
     check(.darkAqua, [white, [1, 1, 0], [0, 1, 0], white], "dark")
     guard host.performAccessiblePress(find("advance")!) else { fatalError("no press") }
