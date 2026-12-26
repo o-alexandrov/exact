@@ -1095,11 +1095,18 @@ fn lower_body<'a>(
             let Some((id, _)) = l.arm_scopes.get(&(tag, arm)) else {
                 continue;
             };
-            if l.b.single_mutation_owner(Some(*id)) {
-                l.b.set_slot_owner(l.mutation_slots[i], *id);
+            // Set owners tentatively, then revert if not admitted by valid_mutation_owner.
+            l.b.set_slot_owner(l.mutation_slots[i], *id);
+            if let Some(slots) = l.b.plan().mutation_status(i) {
+                for slot in slots {
+                    l.b.set_slot_owner(slot, *id);
+                }
+            }
+            if !l.b.valid_mutation_owner(i, Some(*id)) {
+                l.b.clear_slot_owner(l.mutation_slots[i]);
                 if let Some(slots) = l.b.plan().mutation_status(i) {
                     for slot in slots {
-                        l.b.set_slot_owner(slot, *id);
+                        l.b.clear_slot_owner(slot);
                     }
                 }
             }
@@ -1109,7 +1116,9 @@ fn lower_body<'a>(
         let Owner::Arm { tag, arm } = owner else {
             unreachable!()
         };
-        let (id, scope) = l.arm_scopes[&(tag, arm)].clone();
+        let Some((id, scope)) = l.arm_scopes.get(&(tag, arm)).cloned() else {
+            continue;
+        };
         l.sharing.arm = Some(id);
         l.sharing.instance = instance;
         body(l, i, scope)?;

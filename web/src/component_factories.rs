@@ -541,7 +541,7 @@ pub(crate) fn parallel_preemit_defs(
         for &ri in &plan.facts.route_inputs {
             h.update((ri as u32).to_le_bytes());
         }
-        if let Some(ra) = &plan.facts.route_arms {
+        if let Some(ra) = plan.facts.route_arms.as_ref() {
             h.update((ra.len() as u32).to_le_bytes());
             for (&r, &a) in ra {
                 h.update(r.to_le_bytes());
@@ -672,7 +672,7 @@ pub(crate) fn parallel_preemit_defs(
                                         .set(shared_dead_length.clone());
                                     let _ = local_facts.outlet_key.set(shared_outlet);
                                     local_facts.route_inputs = route_inputs.clone();
-                                    local_facts.route_arms = route_arms.clone();
+                                    local_facts.route_arms = route_arms.clone().into();
                                     if !tx_const_map.is_empty() {
                                         local_facts.tx_constant_derives =
                                             crate::plan::ConstantDerives::new(tx_const_map.clone());
