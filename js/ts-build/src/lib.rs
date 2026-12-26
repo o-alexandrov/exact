@@ -490,7 +490,10 @@ fn filter_native_fetch_grants(lines: Vec<String>) -> Vec<String> {
         .into_iter()
         .filter(|line| {
             let mut tokens = line.split_whitespace();
-            !matches!((tokens.next(), tokens.next(), tokens.next()), (Some("net.fetch"), Some("self"), None))
+            !matches!(
+                (tokens.next(), tokens.next(), tokens.next()),
+                (Some("net.fetch"), Some("self"), None)
+            )
         })
         .collect()
 }
