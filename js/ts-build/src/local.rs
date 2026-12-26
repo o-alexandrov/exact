@@ -155,6 +155,7 @@ fn ty(t: &TypeRef) -> String {
 // This module lives in the call's realm. The carrier pumps only when the
 // exported promise is pending and parks that realm between completions.
 const BRIDGE_TS: &str = r#"
+import { fetch as __exactHttpFetch } from "exact:http";
 declare function __exact_turn_host(op:string, value:any): any;
 const pending = new Map<string, [(v:any)=>void, (error:Error)=>void]>();
 export function invoke(op:string, args:unknown):Promise<any> {
@@ -312,55 +313,87 @@ if (typeof g.atob !== "function") {
     };
 }
 if (typeof g.fetch !== "function") {
+    const decoder = new TextDecoder();
     class NativeResponse {
         status: number;
         statusText: string;
         ok: boolean;
         url: string;
         headers: any;
-        private _body: string;
+        exactBodyTo: string | undefined;
+        private _buf: ArrayBuffer;
         constructor(raw: any, url: string) {
             this.status = Number(raw?.status ?? 0);
-            this.statusText = String(raw?.statusText ?? "");
+            this.statusText = "";
             this.ok = this.status >= 200 && this.status < 300;
-            this.url = String(raw?.url ?? url);
-            this._body = String(raw?.body ?? "");
-            const pairs: [string, string][] = Array.isArray(raw?.headers) ? raw.headers : [];
-            const setCookies = pairs
-                .filter(([n]) => String(n).toLowerCase() === "set-cookie")
-                .map(([, v]) => String(v));
+            this.url = url;
+            this.exactBodyTo = typeof raw?.exactBodyTo === "string" ? raw.exactBodyTo : undefined;
+            this._buf = raw?.body instanceof ArrayBuffer ? raw.body : new ArrayBuffer(0);
+            const hdrObj = raw?.headers && typeof raw.headers === "object" ? raw.headers : {};
+            const setCookies: string[] = Array.isArray(raw?.setCookies) ? raw.setCookies.map(String) : [];
+            const pairs: [string, string][] = [];
+            for (const k of Object.keys(hdrObj)) {
+                const v = hdrObj[k];
+                if (v === undefined) continue;
+                if (k.toLowerCase() === "set-cookie" && setCookies.length > 0) continue;
+                pairs.push([k, String(v)]);
+            }
+            for (const c of setCookies) pairs.push(["set-cookie", c]);
             const base = typeof g.Headers === "function" ? new g.Headers(pairs) : {
                 get(k: string) {
-                    const lo = k.toLowerCase();
-                    const hit = pairs.find(([n]) => String(n).toLowerCase() === lo);
-                    return hit ? String(hit[1]) : null;
+                    const v = hdrObj[String(k).toLowerCase()];
+                    return v === undefined ? null : String(v);
+                },
+                has(k: string) {
+                    return hdrObj[String(k).toLowerCase()] !== undefined;
+                },
+                getSetCookie() {
+                    return setCookies.slice();
                 },
             };
-            if (typeof base.getSetCookie !== "function") {
-                base.getSetCookie = () => setCookies;
-            }
             this.headers = base;
         }
-        text() { return Promise.resolve(this._body); }
-        json() { return Promise.resolve().then(() => JSON.parse(this._body)); }
+        arrayBuffer() { return Promise.resolve(this._buf); }
+        text() { return Promise.resolve(decoder.decode(new Uint8Array(this._buf))); }
+        json() { return this.text().then((t) => JSON.parse(t)); }
         clone() { return this; }
     }
     g.Response = NativeResponse;
     g.fetch = (input: any, init?: any) => {
         const url = String(input && typeof input === "object" && "url" in input ? input.url : input);
-        const method = String(init?.method ?? "GET").toUpperCase();
-        const headers: [string, string][] = [];
+        const opts: any = { method: String(init?.method ?? "GET").toUpperCase() };
         if (init?.headers) {
+            const h: Record<string, string> = {};
             if (typeof init.headers.forEach === "function") {
-                init.headers.forEach((v: string, k: string) => headers.push([String(k), String(v)]));
+                init.headers.forEach((v: string, k: string) => { h[String(k)] = String(v); });
             } else if (Array.isArray(init.headers)) {
-                for (const p of init.headers) if (Array.isArray(p) && p.length >= 2) headers.push([String(p[0]), String(p[1])]);
+                for (const p of init.headers) if (Array.isArray(p) && p.length >= 2) h[String(p[0])] = String(p[1]);
             } else if (typeof init.headers === "object") {
-                for (const k of Object.keys(init.headers)) headers.push([k, String(init.headers[k])]);
+                for (const k of Object.keys(init.headers)) h[k] = String(init.headers[k]);
             }
+            opts.headers = h;
         }
-        const body = init?.body == null ? null : String(init.body);
-        return invoke("exact/http#fetch", { url, method, headers, body }).then((raw: any) => new NativeResponse(raw, url));
+        if (typeof init?.exactBodyTo === "string") {
+            opts.exactBodyTo = init.exactBodyTo;
+        }
+        if (init?.exactBodyFrom != null) {
+            opts.exactBodyFrom = init.exactBodyFrom;
+        } else if (init?.body != null) {
+            opts.body = typeof init.body === "string" || init.body instanceof ArrayBuffer || ArrayBuffer.isView(init.body)
+                ? init.body
+                : String(init.body);
+        }
+        return Promise.resolve().then(() => {
+            if (typeof init?.exactStream === "function") {
+                try {
+                    const resp = new NativeResponse(__exactHttpFetch(url, opts), url);
+                    return init.exactStream({ type: "load", status: resp.status });
+                } catch (err) {
+                    return init.exactStream({ type: "error", error: err });
+                }
+            }
+            return new NativeResponse(__exactHttpFetch(url, opts), url);
+        });
     };
 }
 export function __exactLocalPump():boolean {

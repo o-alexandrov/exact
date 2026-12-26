@@ -150,7 +150,9 @@ struct CachedEntry {
 #[derive(Clone)]
 pub(crate) struct CallGate {
     pub(crate) sends: Arc<[(String, String)]>,
+    pub(crate) reads: Arc<[(String, String)]>,
     pub(crate) armed: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) http_armed: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) secrets: Option<Arc<dyn capsec_secrets::Watch>>,
 }
 
@@ -175,6 +177,7 @@ impl Drop for GateOpen {
     fn drop(&mut self) {
         if let Some(gate) = &self.0 {
             gate.armed.store(false, Ordering::Release);
+            gate.http_armed.store(false, Ordering::Release);
             if let Some(secrets) = &gate.secrets {
                 secrets.set_open(false);
             }
@@ -292,7 +295,13 @@ impl IbexEngine {
                 .binary_search_by(|(m, s)| (m.as_str(), s.as_str()).cmp(&(target, export)))
                 .is_ok()
         });
+        let read = target.is_some_and(|target| {
+            gate.reads
+                .binary_search_by(|(r, s)| (r.as_str(), s.as_str()).cmp(&(target, export)))
+                .is_ok()
+        });
         gate.armed.store(sent, Ordering::Release);
+        gate.http_armed.store(sent || read, Ordering::Release);
         if let Some(secrets) = &gate.secrets {
             if !resumed {
                 secrets.begin();
@@ -333,11 +342,14 @@ impl IbexEngine {
         &mut self,
         resolver: impl ibex_vm::modules_rt::CapabilityResolver + Clone + Send + 'static,
     ) {
+        let freeze = self.config.freeze_intrinsics;
         self.cached = None;
         self.release_idle_vm();
         self.install_policy = Some(Box::new(move |vm| {
             vm.set_cap_resolver(Box::new(resolver.clone()));
-            vm.lockdown_intrinsics_with_options(true);
+            if freeze {
+                vm.lockdown_intrinsics_with_options(true);
+            }
         }));
     }
 

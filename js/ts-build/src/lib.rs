@@ -512,7 +512,7 @@ fn build_staged(
         )
     };
     for (used, name, declarations) in [
-        (snapshot.work.http, "exact-http.d.ts", http),
+        (snapshot.work.http || local::enabled(&stage), "exact-http.d.ts", http),
         (
             snapshot.work.secrets,
             "exact-secrets.d.ts",
