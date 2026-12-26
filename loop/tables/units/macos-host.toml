@@ -108,6 +108,7 @@ paths = [
     "apple/scene/PickerValue.swift",
     "apple/scene/RevealResults.swift",
     "apple/scene/SearchOptions.swift",
+    "apple/selection/GlyphInks.swift",
     "apple/selection/GlyphLayout.swift",
     "modules/apple-runtime/ExactAppModules.swift",
     "apple/vectors/swift/VectorRecord.swift",

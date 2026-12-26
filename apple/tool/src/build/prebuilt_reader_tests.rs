@@ -33,6 +33,7 @@ const OWN_BUILD_ONLY: [(&str, &str); 19] = [
         "apple/selection/GlyphLayout",
         "draws Tier-2 text (LLP 1186.003 D4)",
     ),
+    ("apple/selection/GlyphInks", "colours Tier-2 text"),
     ("apple/selection/MeasuredParagraph", "selects Tier-2 text"),
     ("apple/swift/GlyphTextView", "draws Tier-2 text"),
     (

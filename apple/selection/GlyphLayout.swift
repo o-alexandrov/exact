@@ -108,9 +108,34 @@ extension ExglWire.DecodedDocument {
 }
 
 extension ExglWire {
+  /// The colours of a part of the text, by its UTF-8 range. A run in the wire has only the light one.
+  struct Ink: Equatable {
+    let bytes: Range<Int>
+    let light: UInt32
+    let dark: UInt32
+  }
+
+  /// The glyphs of a run by their ink. The wire joins neighbours that differ only in the dark colour.
+  private static func parts(_ run: GlyphRun, _ inks: [Ink]) -> [(glyphs: Range<Int>, ink: Ink?)] {
+    guard !inks.isEmpty, run.sourceStarts.count == run.glyphs.count else {
+      return [(0..<run.glyphs.count, nil)]
+    }
+    var parts: [(glyphs: Range<Int>, ink: Ink?)] = []
+    for (i, start) in run.sourceStarts.enumerated() {
+      let ink = inks.first { $0.bytes.contains(start) }
+      if let last = parts.last, last.ink == ink {
+        parts[parts.count - 1].glyphs = last.glyphs.lowerBound..<i + 1
+      } else {
+        parts.append((i..<i + 1, ink))
+      }
+    }
+    return parts
+  }
+
   static func draw(
     _ lines: [DecodedLine], in ctx: CGContext, origin: CGPoint, height: CGFloat,
-    font: (UInt32, UInt32) -> UnsafeRawPointer?, ink: (UInt32, Int?) -> CGColor
+    font: (UInt32, UInt32) -> UnsafeRawPointer?, ink: CGColor, inks: [Ink], dark: Bool,
+    color: (UInt32) -> CGColor
   ) {
     ctx.saveGState()
     ctx.translateBy(x: 0, y: height)
@@ -121,30 +146,36 @@ extension ExglWire {
       for run in line.runs where !run.glyphs.isEmpty {
         guard let ref = font(run.faceIndex, run.sizeBits) else { continue }
         let face = Unmanaged<CTFont>.fromOpaque(ref).takeUnretainedValue()
-        ctx.setFillColor(ink(run.colorRgba, run.sourceStarts.first))
         positions.removeAll(keepingCapacity: true)
         positions.reserveCapacity(run.positions.count)
         for p in run.positions {
           positions.append(CGPoint(x: origin.x + p.x, y: height - (origin.y + p.y)))
         }
-        CTFontDrawGlyphs(face, run.glyphs, positions, run.glyphs.count, ctx)
-        guard run.decorations != 0 else { continue }
-        var left = CGFloat.greatestFiniteMagnitude
-        var right = -CGFloat.greatestFiniteMagnitude
-        for (i, p) in positions.enumerated() {
-          let end = p.x + (i < run.advances.count ? run.advances[i] : 0)
-          left = min(left, p.x, end)
-          right = max(right, p.x, end)
+        for part in parts(run, inks) {
+          ctx.setFillColor(
+            part.ink.map { color(dark ? $0.dark : $0.light) }
+              ?? (run.colorRgba == 0 ? ink : color(run.colorRgba)))
+          let points = Array(positions[part.glyphs])
+          CTFontDrawGlyphs(face, Array(run.glyphs[part.glyphs]), points, points.count, ctx)
+          guard run.decorations != 0 else { continue }
+          var left = CGFloat.greatestFiniteMagnitude
+          var right = -CGFloat.greatestFiniteMagnitude
+          for (i, p) in zip(part.glyphs, points) {
+            let end = p.x + (i < run.advances.count ? run.advances[i] : 0)
+            left = min(left, p.x, end)
+            right = max(right, p.x, end)
+          }
+          guard right > left else { continue }
+          let size = CGFloat(Float(bitPattern: run.sizeBits))
+          let thickness = max(1, (size / 16).rounded())
+          let baseline = height - (origin.y + line.originY + line.baseline)
+          func rule(_ y: CGFloat) {
+            ctx.fill(
+              CGRect(x: left, y: y - thickness * 0.5, width: right - left, height: thickness))
+          }
+          if run.decorations & decoUnderline != 0 { rule(baseline - max(1.8, size * 0.12)) }
+          if run.decorations & decoLineThrough != 0 { rule(baseline + size * 0.30) }
         }
-        guard right > left else { continue }
-        let size = CGFloat(Float(bitPattern: run.sizeBits))
-        let thickness = max(1, (size / 16).rounded())
-        let baseline = height - (origin.y + line.originY + line.baseline)
-        func rule(_ y: CGFloat) {
-          ctx.fill(CGRect(x: left, y: y - thickness * 0.5, width: right - left, height: thickness))
-        }
-        if run.decorations & decoUnderline != 0 { rule(baseline - max(1.8, size * 0.12)) }
-        if run.decorations & decoLineThrough != 0 { rule(baseline + size * 0.30) }
       }
     }
     ctx.restoreGState()
