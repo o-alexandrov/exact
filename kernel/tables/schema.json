@@ -2593,7 +2593,8 @@
       "_comment": "@ref LLP 1001 §6: CSS text-wrap-style, auto or balance; balance is bounded to six lines by the native breakers.",
       "values": [
         "auto",
-        "balance"
+        "balance",
+        "pretty"
       ],
       "default": "auto"
     },

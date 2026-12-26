@@ -50,7 +50,7 @@ pub(super) fn promotions<'p>(
             OverflowWrap if !input && b.direct_text(p) == Some("anywhere") => {
                 "CSS overflow-wrap: anywhere (min-content and line breaks)"
             }
-            TextWrapStyle if b.direct_text(p) != Some("auto") => "CSS text-wrap: balance",
+            TextWrapStyle if !matches!(b.direct_text(p), Some("auto") | Some("pretty")) => "CSS text-wrap: balance",
             WrapFlow => "CSS exclusions wrap-flow",
             ShapeOutside => "CSS shapes shape-outside",
             ShapeMargin => "CSS shapes shape-margin",
