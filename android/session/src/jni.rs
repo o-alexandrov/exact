@@ -9,6 +9,8 @@ pub use exact_core_engine::{edits, routes};
 pub use exact_core_plan::Links;
 #[cfg(feature = "ibex-carrier")]
 pub use exact_engine_api::Reply as IbexReply;
+#[cfg(feature = "ibex-carrier")]
+pub use exact_js_api::EngineConfig as IbexEngineConfig;
 #[cfg(feature = "gestures")]
 pub use exact_motion::gesture::{
     EdgeDistances, GestureEventKind, GestureId, GestureProgramEvent, PointerPhase, PointerSample,
@@ -407,7 +409,14 @@ macro_rules! __android_ibex_jni_entries {
             let ibc = env.convert_byte_array(&ibc)?;
             let worker = reported(
                 env,
-                AndroidIbexWorker::start(&guard.app, ibc, Default::default()),
+                AndroidIbexWorker::start(
+                    &guard.app,
+                    ibc,
+                    IbexEngineConfig {
+                        freeze_intrinsics: false,
+                        ..IbexEngineConfig::default()
+                    },
+                ),
             )?;
             Ok(ibex_shell(worker))
         });

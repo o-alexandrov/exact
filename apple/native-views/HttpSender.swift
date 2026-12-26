@@ -76,24 +76,56 @@ class HttpHop: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     completionHandler: @escaping (URLRequest?) -> Void
   ) { completionHandler(nil) }
 
+  #if DEVELOPMENT
+  func urlSession(
+    _ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+  ) {
+    let host = challenge.protectionSpace.host
+    let isRfc1918_172: Bool = {
+      guard host.hasPrefix("172.") else { return false }
+      let parts = host.split(separator: ".")
+      return parts.count == 4 && (16...31).contains(Int(parts[1]) ?? -1)
+    }()
+    let isLocal = host == "127.0.0.1" || host == "::1" || host == "localhost"
+      || host.hasSuffix(".local") || host.hasPrefix("192.168.") || host.hasPrefix("10.")
+      || isRfc1918_172
+    if isLocal, let trust = challenge.protectionSpace.serverTrust {
+      completionHandler(.useCredential, URLCredential(trust: trust))
+      return
+    }
+    completionHandler(.performDefaultHandling, nil)
+  }
+  #endif
+
   func urlSession(
     _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
     completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
   ) {
     guard let http = response as? HTTPURLResponse else { return completionHandler(.cancel) }
-    var bytes = 3
-    let fields = http.allHeaderFields
-    for (key, field) in fields {
+    var pairs: [(String, String)] = []
+    for (key, field) in http.allHeaderFields {
       guard let name = key as? String, let value = field as? String,
         !name.utf8.contains(10), !value.utf8.contains(10)
       else {
         return completionHandler(.cancel)
       }
-      bytes += name.utf8.count + value.utf8.count
+      if name.lowercased() == "set-cookie", let url = http.url {
+        let cookies = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": value], for: url)
+        if !cookies.isEmpty {
+          for cookie in cookies {
+            pairs.append(("set-cookie", "\(cookie.name)=\(cookie.value); Path=\(cookie.path)"))
+          }
+          continue
+        }
+      }
+      pairs.append((name, value))
     }
+    var bytes = 3
+    for (name, value) in pairs { bytes += name.utf8.count + value.utf8.count }
     guard event(out, 4, 0, nil, bytes) else { return completionHandler(.cancel) }
-    var text = Data(capacity: bytes + fields.count * 2)
-    for case (let name as String, let value as String) in fields {
+    var text = Data(capacity: bytes + pairs.count * 2)
+    for (name, value) in pairs {
       if !text.isEmpty { text.append(10) }
       text.append(contentsOf: name.utf8)
       text.append(10)

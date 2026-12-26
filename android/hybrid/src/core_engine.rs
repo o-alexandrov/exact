@@ -412,7 +412,13 @@ pub(crate) fn open_ibc_carrier(
     match ibc {
         Some(bytes) if bytes.is_empty() => Err("empty app.ibc bytecode is not allowed".into()),
         Some(bytes) => {
-            let carrier = engine.open_ibex_carrier(bytes, exact_js_api::EngineConfig::default());
+            let carrier = engine.open_ibex_carrier(
+                bytes,
+                exact_js_api::EngineConfig {
+                    freeze_intrinsics: false,
+                    ..exact_js_api::EngineConfig::default()
+                },
+            );
             #[cfg(exact_app_http)]
             let carrier = carrier.and_then(|carrier| {
                 carrier.with_http_transport(std::sync::Arc::new(crate::app_http::NoRequests))

@@ -132,7 +132,14 @@ pub unsafe extern "C" fn exact_ibex_carrier_create(
     } else {
         let plan_bytes = slice::from_raw_parts(plan, plan_len);
         let ibc_bytes = slice::from_raw_parts(ibc, ibc_len).to_vec();
-        AppleIbexCarrier::open(plan_bytes, ibc_bytes, EngineConfig::default())
+        AppleIbexCarrier::open(
+            plan_bytes,
+            ibc_bytes,
+            EngineConfig {
+                freeze_intrinsics: false,
+                ..EngineConfig::default()
+            },
+        )
     };
     Box::into_raw(Box::new(result.unwrap_or_else(|error| AppleIbexCarrier {
         carrier: None,

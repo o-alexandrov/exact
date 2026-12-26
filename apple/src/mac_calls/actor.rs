@@ -135,7 +135,10 @@ pub(super) struct Actor {
 impl Actor {
     pub fn new(sources: Sources, scope: Scope, bytes: &[u8]) -> Result<Self, String> {
         let vm = IbexActorRuntime::new(
-            EngineConfig::default(),
+            EngineConfig {
+                freeze_intrinsics: false,
+                ..EngineConfig::default()
+            },
             scope.epoch,
             ExecutionMode::StatefulActor,
             [],
