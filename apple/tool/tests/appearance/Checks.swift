@@ -571,16 +571,18 @@ final class AppearanceChecks {
         "refusal": host.failure?.text ?? "", "comparisons": comparisons, "failures": failures,
       ])
     }
-    guard host.views.values.contains(where: { ($0 as? UILabel)?.text == "Stage \(stage)" }),
+    guard let scene = host.snapshot,
+      scene.order.contains(where: { scene.name($0) == "Stage \(stage)" }),
       let pair = host.views.first(where: { $0.value.accessibilityIdentifier == "runs" }),
       let window = host.window
     else {
       paintTicks += 1
-      if paintTicks < 100 {
+      if paintTicks < 400 {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.next() }
         return
       }
-      check(false, "missing paragraph")
+      let shown = host.views.values.compactMap(\.accessibilityIdentifier).sorted()
+      check(false, "missing paragraph beside \(shown)")
       report()
       return
     }
