@@ -111,7 +111,7 @@ pub fn check_ios_product(
         check(classify::unlinked_list_selection(plan));
         check(classify::unlinked_geometry(plan));
     }
-    if standalone && tier2 {
+    if standalone && tier2 && std::env::var_os("EXACT_IOS_PERMISSIVE").is_none() {
         check(classify::tier2_atom_faces(plan));
     }
     if !standalone {

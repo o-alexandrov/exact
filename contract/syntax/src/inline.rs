@@ -730,6 +730,28 @@ fn expand_once<'a>(
         &mut ctx.errors,
     );
     root.tasks.extend(ctx.extra_tasks);
+    {
+        let mut res_reads = BTreeSet::new();
+        for r in &root.resources {
+            res_reads.extend(r.request_reads());
+        }
+        for t in &root.tasks {
+            let mut bound = BTreeSet::new();
+            if let Some(gate) = &t.gate {
+                routes::collect_expr_idents(gate, &mut bound, &mut res_reads);
+            }
+            if let Some(key) = &t.key {
+                routes::collect_expr_idents(key, &mut bound, &mut res_reads);
+            }
+            routes::collect_expr_idents(&t.timer.0, &mut bound, &mut res_reads);
+        }
+        ctx.instance_mutations.retain(|m| !res_reads.contains(m));
+        for (state, owner) in root.states.iter().zip(owners.iter_mut()) {
+            if matches!(owner, Owner::Arm { .. }) && res_reads.contains(&state.name) {
+                *owner = Owner::Instance;
+            }
+        }
+    }
     owned::check_task_actions(&root, &mut owners, &ctx.requests, &mut ctx.errors);
     let early = owned::early_states(&root, &owners, &ctx.owned, &mut ctx.errors);
     let visit_inputs = routes::visit_inputs(&root, &owners, &ctx.visits, &mut ctx.errors);

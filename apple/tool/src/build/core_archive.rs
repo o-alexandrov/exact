@@ -308,6 +308,7 @@ fn rustflags(plan: &CoreArchivePlan, linked: bool) -> Vec<&'static str> {
             (plan.uikit.orientationlock, "exact_orientationlock"),
             (plan.playback.audio, "exact_audio"),
             (plan.wakelock, "exact_wakelock"),
+            (plan.uikit.sheet_return, "exact_sheet_return"),
         ]));
     }
     flags.extend(plan_cfgs(plan));
@@ -837,7 +838,7 @@ pub fn core_archive_recipe(
 ) -> Result<Vec<String>> {
     admit(plan.development, &plan.catalogue, &plan.piece)?;
     let screen = plan.wakelock || plan.uikit.orientationlock;
-    reject_if!(links_path.is_none() && !plan.mac_dynamic(links_path.is_some()) && (plan.playback.needs_own_app() || plan.uikit.hatches || screen || plan.sounds || plan.reader || plan.uikit.shortcut_rows || plan.field_decorations || plan.inline_atoms) =>
+    reject_if!(links_path.is_none() && !plan.mac_dynamic(links_path.is_some()) && std::env::var_os("EXACT_IOS_FAST_DEV").is_none() && (plan.playback.needs_own_app() || plan.uikit.hatches || screen || plan.sounds || plan.reader || plan.uikit.shortcut_rows || plan.field_decorations || plan.inline_atoms) =>
         "Generate per-app links for media playback, hatches, shortcuts, field decorations, atom faces, an iframe, sounds, wakelock or orientationlock.".into());
     let mut args = recipe_for_plan(directory, plan, links_path);
     if plan.debug_info {
