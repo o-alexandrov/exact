@@ -914,14 +914,18 @@ fn compile_call(
         crate::formats::time_zones(&mut l.b, &args[f.arity() - 1]);
     }
     if f.platform() {
-        match l.cx.shortcut_platform {
-            Some("web") => {
-                asm.load_resource(l.keyboard()?).field(0);
-            }
-            host => {
-                asm.str(l.b.str(host.unwrap_or(exact_plan::page::HOST_PLATFORM)));
-            }
-        }
+        let platform = match l.cx.shortcut_platform {
+            Some("web") if !l.cx.hostless => None,
+            Some("web") | None if l.cx.hostless => Some(crate::HOSTLESS_KEYBOARD),
+            host => Some(host.unwrap_or(exact_plan::page::HOST_PLATFORM)),
+        };
+        match platform {
+            Some(name) => asm.str(l.b.str(name)),
+            None => asm.load_resource(l.keyboard()?).field(0),
+        };
+    }
+    if f.paged() {
+        l.push_page_language(asm)?;
     }
     if f.localized() {
         if let (Stdlib::FormatDate, Some(Expr::Str(style, _))) = (f, args.get(2)) {
@@ -929,6 +933,7 @@ fn compile_call(
         }
         l.format_fields.ranges |= f == Stdlib::FormatDateRange;
         l.format_fields.durations |= f == Stdlib::FormatDuration;
+        l.format_fields.relative_times |= f == Stdlib::RelativeTime;
         l.format_fields.file_sizes |= f == Stdlib::FormatNumber
             && matches!(args.get(1), Some(Expr::Str(style, _)) if style == "file");
         l.push_format_locale(asm)?;

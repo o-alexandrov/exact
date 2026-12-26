@@ -6,12 +6,16 @@ mod items;
 const LEADING_TITLES: bool = cfg!(any(not(exact_core_product), exact_leading_titles))
     && !cfg!(any(exact_host_appkit, exact_android_canvas));
 
+const TITLE_SEGMENTS: bool =
+    cfg!(any(not(exact_core_product), exact_title_segments)) && !cfg!(exact_android_canvas);
+
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct NavProps {
     pub(crate) facts: u32,
     pub(crate) name: Option<String>,
     pub(crate) bottom_toolbar: bool,
     search_control: bool,
+    scopes_on_entry: bool,
     button_role: u32,
     scrolls: bool,
     implicit_background: bool,
@@ -169,6 +173,7 @@ impl Navigation {
             disabled,
             node_type,
             search_control,
+            scopes_on_entry,
             button_role,
             facts,
         } = crate::bar::read(row, site, plan)?;
@@ -214,6 +219,7 @@ impl Navigation {
                 facts,
                 name,
                 search_control,
+                scopes_on_entry,
                 button_role,
                 bottom_toolbar: cfg!(any(test, target_os = "ios")) && role.as_deref() == Some("toolbar")
                     && props_read.carried().is_some_and(|c| {
@@ -401,7 +407,10 @@ impl Navigation {
             let subtitle = shape.as_ref().and_then(|s| s.subtitle).unwrap_or(0);
             let title_mode = if large {
                 1
-            } else if LEADING_TITLES && heading.is_some_and(|h| self.nodes[&h].props.leading_title)
+            } else if LEADING_TITLES
+                // The segments take the title's place.
+                && !(TITLE_SEGMENTS && shape.as_ref().is_some_and(|s| s.segments.is_some()))
+                && heading.is_some_and(|h| self.nodes[&h].props.leading_title)
             {
                 2
             } else {
@@ -443,6 +452,9 @@ impl Navigation {
                             ),
                             encode_chrome_spec("", "", ""),
                         );
+                    }
+                    if let Some(list) = shape.segments.filter(|_| TITLE_SEGMENTS) {
+                        self.publish_segments(sides, list, r.node, header);
                     }
                     for (ids, flags) in [(&shape.leading, 0), (&shape.trailing, 1)] {
                         for (ordinal, &id) in ids.iter().enumerate() {
@@ -565,13 +577,17 @@ impl Navigation {
         let Some(props) = row.properties.carried() else {
             return (sticky, 0, None);
         };
+        let is =
+            |id: PropId, word| matches!(props.get(id as u16), Some(Value::Str(s)) if *s == word);
+        let stacked = u32::from(is(PropId::SearchBarPlacement, "stacked")) << 16;
         // The resolved field hints alone cannot distinguish inputmode="search"
         // from the implicit keyboard of an ordinary search input.
         let authored = |id: PropId| u32::from(matches!(props.get(id as u16), Some(Value::Str(_))));
-        let flags =
-            sticky | (authored(PropId::InputMode) << 3) | (authored(PropId::Autocorrect) << 4);
-        if !matches!(props.get(PropId::SearchResultsPlacement as u16), Some(Value::Str(s)) if *s == "detail")
-        {
+        let flags = sticky
+            | stacked
+            | (authored(PropId::InputMode) << 3)
+            | (authored(PropId::Autocorrect) << 4);
+        if !is(PropId::SearchResultsPlacement, "detail") {
             return (flags, 0, None);
         }
         let flags = flags | 4;

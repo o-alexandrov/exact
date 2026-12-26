@@ -51,14 +51,17 @@ This app passes `exact check` on the web, iOS, macOS, Android and Linux.
 
 ## Names, images and headings
 
-- Give an image an `alt`. Use `alt=""` for a decorative one. The web refuses an image with neither. The other hosts accept it without a warning, so check the web even if you do not ship it.
-- Use `h1` to `h6`, or `role="heading"` with `aria-level`. macOS reads a heading as plain text, so VoiceOver on a Mac cannot jump between them.
+- Give an image an `alt`. Use `alt=""` for a decorative one. An image inside a named control, such as `button aria-label="Add"`, or inside a box with `aria-hidden=true` needs neither.
+- Name a `dialog` with `aria-label`, or with `aria-labelledby` and the `id` of its heading. An alert can take its name from its first text.
+- The web refuses an image or a dialog that breaks these rules. On iOS, macOS, Android, Linux and Windows, `exact check` and the build warn, and the warning says what to add.
+- Use `h1` to `h6`, or `role="heading"` with `aria-level`. VoiceOver on a Mac and on an iPhone can then jump from heading to heading.
 - Name a control with `aria-label` in an app that ships on Linux or Windows. Both refuse `aria-labelledby`.
 - On iOS, macOS and Android, `aria-labelledby` names a control from a `text` with that `id`. Write a literal `id`, or give both attributes the same expression: `` text label id=`t-${id}` `` and `` input aria-labelledby=`t-${id}` ``. Use each `id` once.
 - The `text` can be in another component, but keep it in the same branch or `for` row as the control. If a component call has a `key`, put both inside that component or both outside it.
 - These hosts ignore an `id` that they cannot match, without a message. A field then has no name unless it also has an `aria-label` or a `label` around it with a title.
-- `aria-description` adds a hint on the web and on iOS. macOS and Android accept it without using it, and Linux and Windows refuse it.
-- `aria-describedby` describes a control with the text of another element on the web, Linux and Windows. For example, `button "Save" press=save aria-describedby="help"` takes its description from `text "Saves a copy" id="help"`. iOS, macOS and Android accept the attribute without using it.
+- `aria-description` adds a hint on the web, iOS and macOS. Android accepts it without using it, and Linux and Windows refuse it.
+- `aria-describedby` describes a control with the text of another element on every host except Android, which accepts it without using it. For example, `button "Save" press=save aria-describedby="help"` takes its description from `text "Saves a copy" id="help"`. Write several `id`s with a space between them to join their texts.
+- On iOS and macOS, the `text` of a description follows the rules for `aria-labelledby` above, and a description that finds a text wins over `aria-description`. On iOS, a description works on buttons, links, switches, text fields and images. On macOS, it takes the place that a `title` has in VoiceOver. The `title` still shows as the tooltip.
 - On Linux, `aria-describedby` works on buttons, links, checkboxes, switches, sliders and text fields, including `textarea`. A `select` and a date, time or file input keep a description of their own, such as the current value.
 - Put help that everyone needs in visible text.
 
@@ -190,7 +193,7 @@ The hosts move the screen reader themselves when a screen changes:
 - **Linux:** closing a dialog returns focus to the control that opened it.
 - **Web:** the browser handles dialogs and popovers.
 
-`tabindex` works on the web and macOS. On iOS it can also make a separator with a `keydown` handler adjustable. Linux and Windows refuse it.
+`tabindex` works on the web and macOS. On iOS and Android it lets a `canvas` or a box with a `keydown` handler take the focus. On iOS it can also make a separator with one adjustable. A [spinbutton](#build-a-stepper) needs it on iOS, macOS and Android. Linux and Windows refuse it.
 
 `inert` turns off a part of the page:
 
@@ -231,7 +234,7 @@ component App:
 ## Actions beyond a press
 
 - **Reorder.** A row that can be dragged by a handle also gets "Move up" and "Move down" on iOS, macOS and Android. iOS and Android add "Move to" for each other list that takes the row. The host announces the move.
-- **Swipe to delete.** Give the row a visible delete button too. The web, Linux and Windows refuse `delete` on a row.
+- **Swipe to delete.** Give the row or [card](interactions.md#let-people-swipe-a-card-to-delete-it) a visible delete button too. The web, Linux and Windows refuse `delete` on either.
 - **Sliders.** VoiceOver on iOS and TalkBack on Android adjust an `input type="range"`. TalkBack moves it by one step, or by a twentieth of its range with `step="any"`. It reads `aria-valuetext` if you give one, and the number otherwise.
 
 ### Offer a button's press on another element
@@ -250,12 +253,47 @@ component App:
       text (playing ? "Playing" : "Paused")
 ```
 
-With VoiceOver on "Example sentence", "Listen" is in the Actions rotor on iOS and in the actions menu (VO-Command-Space) on macOS. It presses the button and leaves VoiceOver on the sentence.
+With VoiceOver on "Example sentence", "Listen" is in the Actions rotor on iOS and in the actions menu (VO-Command-Space) on macOS. With TalkBack it is under Actions in the TalkBack menu. It presses the button and leaves the screen reader on the sentence.
 
 - The action has the button's name. It goes away while the button is disabled or not shown.
 - Each id is a literal `id` of a `button` with `press` in the same component. In a list, put both in the same row.
 - Use the attribute on a `text`, a `button`, a `link` or an element with a widget role. Keep the button visible for everyone else.
-- Browsers are still adding support, so a web reader may have only the button. Android, Linux and Windows refuse the attribute, and `exact check` names the line to change.
+- Browsers are still adding support, so a web reader may have only the button. Linux and Windows refuse the attribute, and `exact check` names the line to change.
+
+### Build a stepper
+
+A count between two buttons is three stops for a screen reader. Give the count `role="spinbutton"` to make it a control of its own that has a name, a value and arrow keys:
+
+```contract
+component App:
+  state boxes = 2
+  action add:
+    boxes = min(9, boxes + 1)
+  action take:
+    boxes = max(0, boxes - 1)
+  action adjust(key: string):
+    if key == "ArrowUp":
+      boxes = min(9, boxes + 1)
+    elif key == "ArrowDown":
+      boxes = max(0, boxes - 1)
+  action reset:
+    boxes = 2
+  view:
+    row gap=12 padding=16 align-items="center":
+      button "−" id="take" press=take disabled=(boxes == 0) aria-label="Remove a box"
+      column role="spinbutton" tabindex=0 keydown=adjust aria-label="Boxes" aria-valuenow=boxes aria-valuemin=0 aria-valuemax=9 aria-valuetext=(boxes == 1 ? "1 box" : `${boxes} boxes`) aria-actions="take add reset" testId="boxes":
+        text `${boxes}`
+      button "+" id="add" press=add disabled=(boxes == 9) aria-label="Add a box"
+      button "Reset" id="reset" press=reset
+```
+
+This app passes `exact check` on the web, iOS, macOS and Android.
+
+- VoiceOver and TalkBack read "Boxes, 2 boxes". Swiping up or down on iOS and Android, and increasing or decreasing the value on macOS, sends `ArrowUp` or `ArrowDown` to the `keydown` action. A keyboard sends the same keys once the count has focus. On Android, a tap on the count gives it the focus.
+- iOS, macOS and Android need `tabindex` and `keydown` on the element, and no `press`. iOS and macOS refuse any other spinbutton. Without `aria-valuetext`, all three read `aria-valuenow`.
+- With both `aria-valuemin` and `aria-valuemax`, TalkBack sends no key past either end. Leave one of them out if your value starts again at the other end.
+- VoiceOver and TalkBack do not enter a spinbutton. Put its buttons beside it, not inside.
+- For a slider, use `input type="range"`. iOS and macOS refuse `role="slider"` on an element of your own.
 
 ## Adapt to the reader's settings
 

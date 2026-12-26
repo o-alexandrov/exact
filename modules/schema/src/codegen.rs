@@ -6,7 +6,7 @@
 
 use crate::{
     EnumDecl, ExecutionAffinity, FieldDecl, GrantSpec, ModuleSchema, OperationDecl, ShapeDecl,
-    StreamDecl, TypeRef,
+    StreamDecl, Target, TypeRef,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -112,6 +112,37 @@ pub fn reachable_types<'a>(schema: &'a ModuleSchema, slices: &[&str]) -> Reachab
             .filter(|s| reached.contains(s.name.as_str()))
             .collect(),
     }
+}
+
+/// The ID entities that a binding of the whole module names. It declares each shape, also one that
+/// no slice reaches.
+pub fn declared_ids(schema: &ModuleSchema) -> BTreeSet<&str> {
+    let slices: Vec<_> = schema.slices.iter().map(|s| s.name.as_str()).collect();
+    let mut ids = reachable_types(schema, &slices).ids;
+    for field in schema.shapes.iter().flat_map(|s| &s.fields) {
+        if let Some(TypeRef::Id { entity }) = nested(&field.ty).last() {
+            ids.insert(entity);
+        }
+    }
+    ids
+}
+
+/// The type that keeps the IDs of `entity` apart from other strings, in every language.
+pub fn id_type(entity: &str) -> impl fmt::Display + '_ {
+    fmt::from_fn(move |f| write!(f, "ExactId_{entity}"))
+}
+
+/// The class has the package name in full because a record can have the name `JvmInline`.
+pub fn kotlin_id(entity: &str) -> String {
+    let name = id_type(entity);
+    format!("@kotlin.jvm.JvmInline\nvalue class {name}(val value: String)\n")
+}
+
+/// The mark exists only in the type, so a string needs `as` to become an ID and a bundle has no
+/// trace of it.
+pub fn typescript_id(entity: &str) -> String {
+    let name = id_type(entity);
+    format!("export type {name} = string & {{ readonly __exactId: {entity:?} }};")
 }
 
 /// Refuses an empty slice list, a slice `schema` does not declare and a slice named twice.
@@ -256,10 +287,10 @@ fn check_declarations<'a>(
         entries.push((Cow::Borrowed(s.name.as_str()), Shape(&s.name)));
     }
     let mut record = |name: String, source| entries.push((Cow::Owned(name), source));
+    for &entity in &types.ids {
+        record(id_type(entity).to_string(), Id(entity));
+    }
     if language == Language::Swift {
-        for &entity in &types.ids {
-            record(format!("ExactId_{entity}"), Id(entity));
-        }
         for (st, args) in keyed_streams(schema).filter(|(st, _)| slices.contains(&&*st.slice)) {
             record(args, StreamArgs(&st.slice, &st.name));
         }
@@ -334,10 +365,7 @@ fn native_package(
     let types = reachable_types(schema, slices);
     check_declarations(schema, slices, &types, native.language)?;
     let mut files: Vec<(GeneratedFile, DeclSource<'_>)> = Vec::with_capacity(slices.len() + 1);
-    if !types.enums.is_empty()
-        || !types.shapes.is_empty()
-        || (native.language == Language::Swift && !types.ids.is_empty())
-    {
+    if !types.is_empty() {
         let mut out = (native.header)(&types_label(slices));
         (native.types)(&mut out, &types);
         let path = (native.path)(schema, "types");
@@ -444,10 +472,11 @@ fn emit_swift_types(out: &mut String, types: &ReachableTypes) {
     for entity in &types.ids {
         writeln!(
             out,
-            "public struct ExactId_{entity}: Swift.RawRepresentable, Codable, Swift.Hashable, Sendable {{
+            "public struct {}: Swift.RawRepresentable, Codable, Swift.Hashable, Sendable {{
     public let rawValue: String
     public init(rawValue: String) {{ self.rawValue = rawValue }}
-}}\n"
+}}\n",
+            id_type(entity)
         )
         .unwrap();
     }
@@ -642,7 +671,7 @@ impl fmt::Display for SwiftType<'_> {
             TypeRef::Bool => f.write_str("Bool")?,
             TypeRef::Int { .. } => f.write_str("Int64")?,
             TypeRef::Float { .. } => f.write_str("Double")?,
-            TypeRef::Id { entity } => write!(f, "ExactId_{entity}")?,
+            TypeRef::Id { entity } => write!(f, "{}", id_type(entity))?,
             TypeRef::String { .. } => f.write_str("String")?,
             TypeRef::Bytes { .. } => f.write_str("[UInt8]")?,
             TypeRef::Option { inner } => {
@@ -740,6 +769,9 @@ fn emit_kotlin_fields(out: &mut String, fields: &[FieldDecl]) {
 }
 
 fn emit_kotlin_types(out: &mut String, types: &ReachableTypes) {
+    for entity in &types.ids {
+        writeln!(out, "{}", kotlin_id(entity)).unwrap();
+    }
     for e in &types.enums {
         writeln!(out, "enum class {}(val wire: String) {{", kotlin(&e.name)).unwrap();
         for (i, m) in e.members.iter().enumerate() {
@@ -832,7 +864,8 @@ impl fmt::Display for KotlinType<'_> {
             TypeRef::Bool => f.write_str("Boolean")?,
             TypeRef::Int { .. } => f.write_str("Long")?,
             TypeRef::Float { .. } => f.write_str("Double")?,
-            TypeRef::Id { .. } | TypeRef::String { .. } => f.write_str("String")?,
+            TypeRef::Id { entity } => write!(f, "{}", id_type(entity))?,
+            TypeRef::String { .. } => f.write_str("String")?,
             TypeRef::Bytes { .. } => f.write_str("ByteArray")?,
             TypeRef::Option { inner } => {
                 write!(f, "{}?", KotlinType(inner, false))?;
@@ -891,6 +924,20 @@ fn rust_bindings(schema: &ModuleSchema, slice: &str, linux: bool) -> Result<Gene
     writeln!(out, "// Do not edit by hand (LLP 1172.008 E3, P15).").unwrap();
     writeln!(out, "#![forbid(unsafe_code)]\n").unwrap();
 
+    for entity in &types.ids {
+        writeln!(
+            out,
+            "#[allow(non_camel_case_types)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct {}(pub String);\n",
+            id_type(entity)
+        )
+        .unwrap();
+        if linux {
+            let ty = id_type(entity);
+            writeln!(out, "impl ::std::convert::From<{ty}> for Json {{ fn from(id: {ty}) -> Self {{ id.0.into() }} }}\n").unwrap();
+        }
+    }
     for e in &types.enums {
         writeln!(out, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]").unwrap();
         writeln!(out, "pub enum {} {{", rust(&e.name)).unwrap();
@@ -949,8 +996,12 @@ mod service;
 /// Emit the worker and GTK bindings of a Linux package (LLP 1231.000 D29).
 pub fn generate_linux(schema: &ModuleSchema) -> Result<String, String> {
     let id = &schema.package_id;
-    if !schema.streams.is_empty() || !schema.published_values.is_empty() {
-        return Err(format!("Linux has no streams or published values for {id}"));
+    let stream = schema.streams.first().map(|s| ("stream", &s.name));
+    let value = schema.published_values.first().map(|v| ("value", &v.name));
+    if let Some((kind, name)) = stream.or(value) {
+        return Err(format!(
+            "Linux has no streams or published values, so it refuses `{kind} {name}` of {id}. Declare a `read`, and refresh its resource for a new value"
+        ));
     }
     if schema.operations.is_empty() && schema.views.is_empty() {
         return Err(format!("{id} needs an operation or view on Linux"));
@@ -958,15 +1009,31 @@ pub fn generate_linux(schema: &ModuleSchema) -> Result<String, String> {
     let mut out = rust_bindings(schema, "core", true)?.content;
     out.push_str("pub use exact_linux::providers::Context;\n");
     out.push_str("use exact_linux::providers::{Fields, Json, Service};\n");
-    service::results("Linux", schema, &mut out)?;
+    service::results(linux::HOST, schema, &mut out)?;
     linux::emit(schema, &mut out)?;
     linux::operations(schema, &mut out)?;
     Ok(out)
 }
 
+/// A stream's `Sender` stands beside the types of the module.
+fn refuse_sender(schema: &ModuleSchema) -> Result<(), String> {
+    let types = schema.shapes.iter().map(|shape| &shape.name);
+    let mut types = types.chain(schema.enums.iter().map(|e| &e.name));
+    if types.any(|name| name == "Sender") {
+        return Err(format!(
+            "Rename the type `Sender` of {}. A stream in Rust has a `Sender` of its own",
+            schema.package_id
+        ));
+    }
+    Ok(())
+}
+
 /// Emit the bindings of a Windows package (LLP 1271.008).
 pub fn generate_windows(schema: &ModuleSchema) -> Result<String, String> {
-    const HOST: &str = "Windows";
+    const HOST: service::Host = service::Host {
+        name: "Windows",
+        bytes: false,
+    };
     let id = &schema.package_id;
     if let Some(value) = schema.published_values.first() {
         return Err(format!(
@@ -974,13 +1041,7 @@ pub fn generate_windows(schema: &ModuleSchema) -> Result<String, String> {
             value.name
         ));
     }
-    // A stream opens as an operation does, and then has a sender.
-    let mut linked = schema.clone();
-    let streams = std::mem::take(&mut linked.streams);
-    linked
-        .operations
-        .extend(streams.iter().map(StreamDecl::call));
-    let schema = &linked;
+    let (schema, streams) = &split_streams(schema);
     let operations = worker_operations(HOST, schema)?;
     for grant in schema.slices.iter().flat_map(|slice| &slice.grants) {
         if !matches!(grant, GrantSpec::Capability { name } if name == "clipboard.write" || name.starts_with("device."))
@@ -990,28 +1051,68 @@ pub fn generate_windows(schema: &ModuleSchema) -> Result<String, String> {
             ));
         }
     }
+    refuse_sender(schema)?;
     let mut out = rust_bindings(schema, "core", true)?.content;
     out.push_str(
         "pub use exact_windows_app::modules::{app_window, hold_shape, shaped, windows_sys, Context, Sender};\n",
     );
     out.push_str("use exact_windows_app::modules::{Fields, Json, Service};\n");
     service::results(HOST, schema, &mut out)?;
-    service::operations(HOST, &operations, &streams, &mut out)?;
+    service::operations(HOST, &operations, streams, &mut out)?;
     Ok(out)
 }
 
-/// Emit the Rust interface of a provider that a phone's app links (LLP 1172.008.003 D3).
+/// A stream opens as an operation does, and then has a sender.
+fn split_streams(schema: &ModuleSchema) -> (ModuleSchema, Vec<StreamDecl>) {
+    let mut schema = schema.clone();
+    let streams = std::mem::take(&mut schema.streams);
+    schema
+        .operations
+        .extend(streams.iter().map(StreamDecl::call));
+    (schema, streams)
+}
+
+/// Emit the Rust interface of a provider in `rust/` for `target` (LLP 1172.008.003 D3).
 /// The build puts it beside the provider and the `module` that runs it.
-pub fn generate_rust_provider(schema: &ModuleSchema) -> Result<String, String> {
-    let operations = worker_operations("Rust", schema)?;
+pub fn generate_rust_provider(schema: &ModuleSchema, target: Target) -> Result<String, String> {
+    let (id, system) = (&schema.package_id, target.as_str());
+    if let Some(value) = schema.published_values.first() {
+        let remedy = match target {
+            Target::Android => ". Declare it as a `latest-value` stream",
+            _ => "",
+        };
+        return Err(format!(
+            "A provider in Rust has no published values yet, so {system} refuses `value {}` of {id}{remedy}",
+            value.name
+        ));
+    }
+    let (schema, streams) = &split_streams(schema);
+    let refused = streams.first().filter(|_| target != Target::Android);
+    if let Some(stream) = refused {
+        return Err(format!(
+            "A provider in Rust sends streams on Android alone, so {system} refuses `stream {}` of {id}",
+            stream.name
+        ));
+    }
+    let host = service::Host {
+        name: "Rust",
+        bytes: target == Target::Android,
+    };
+    let operations = worker_operations(host, schema)?;
     if operations.is_empty() {
-        return Err(format!("{} needs an operation in Rust", schema.package_id));
+        return Err(format!("{id} needs an operation in Rust"));
+    }
+    if !streams.is_empty() {
+        refuse_sender(schema)?;
     }
     let mut out = rust_bindings(schema, "core", true)?.content;
     out.push_str("pub use super::module::Context;\n");
     out.push_str("use super::module::{Fields, Json, Service};\n");
-    service::results("Rust", schema, &mut out)?;
-    service::operations("Rust", &operations, &[], &mut out)?;
+    service::results(host, schema, &mut out)?;
+    if !streams.is_empty() {
+        out.push_str("pub use super::stream::Sender;\n");
+    }
+    service::operations(host, &operations, streams, &mut out)?;
     // The encoding of the plan has the values of a record in the order of their names.
     out.push_str("pub(super) fn arguments(operation: &str) -> &'static [&'static str] {\nmatch operation {\n");
     for op in operations {
@@ -1024,17 +1125,12 @@ pub fn generate_rust_provider(schema: &ModuleSchema) -> Result<String, String> {
 
 /// A worker thread answers `async` and `read` operations. It has no view and no way to publish.
 fn worker_operations<'a>(
-    host: &str,
+    host: service::Host,
     schema: &'a ModuleSchema,
 ) -> Result<Vec<&'a OperationDecl>, String> {
     let id = &schema.package_id;
     if !schema.views.is_empty() {
         return Err(format!("{host} cannot show the native views of {id} yet"));
-    }
-    if !schema.streams.is_empty() || !schema.published_values.is_empty() {
-        return Err(format!(
-            "{host} has no streams or published values for {id} yet"
-        ));
     }
     let operations: Vec<_> = schema.operations.iter().collect();
     match operations
@@ -1120,7 +1216,8 @@ impl fmt::Display for RustType<'_> {
             TypeRef::Bool => f.write_str("bool")?,
             TypeRef::Int { .. } => f.write_str("i64")?,
             TypeRef::Float { .. } => f.write_str("f64")?,
-            TypeRef::Id { .. } | TypeRef::String { .. } => f.write_str("String")?,
+            TypeRef::Id { entity } => write!(f, "{}", id_type(entity))?,
+            TypeRef::String { .. } => f.write_str("String")?,
             TypeRef::Bytes { .. } => f.write_str("Vec<u8>")?,
             TypeRef::Option { inner } => write!(f, "Option<{}>", RustType(inner, false))?,
             TypeRef::List { item, .. } => write!(f, "Vec<{}>", RustType(item, false))?,
@@ -1144,6 +1241,9 @@ pub fn generate_typescript_dts(schema: &ModuleSchema) -> GeneratedFile {
     )
     .unwrap();
     writeln!(out, "declare module {:?} {{", schema.package_id).unwrap();
+    for entity in declared_ids(schema) {
+        writeln!(out, "  {}", typescript_id(entity)).unwrap();
+    }
     let mut aliases = BTreeSet::new();
     let mut declaration = |out: &mut String, kind: &str, name: &str, at| {
         let ident = ts(name, at);
@@ -1306,7 +1406,8 @@ impl fmt::Display for TsType<'_> {
             TypeRef::Unit => f.write_str("void"),
             TypeRef::Bool => f.write_str("boolean"),
             TypeRef::Int { .. } | TypeRef::Float { .. } => f.write_str("number"),
-            TypeRef::Id { .. } | TypeRef::String { .. } => f.write_str("string"),
+            TypeRef::Id { entity } => write!(f, "{}", id_type(entity)),
+            TypeRef::String { .. } => f.write_str("string"),
             TypeRef::Bytes { .. } => f.write_str("Uint8Array"),
             TypeRef::Option { inner } => write!(f, "{} | null", TsType(inner)),
             TypeRef::List { item, .. } => write!(f, "Array<{}>", TsType(item)),

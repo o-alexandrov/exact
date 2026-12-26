@@ -1,8 +1,138 @@
 # LLP 1009: The GPU canvas
 
 **Type:** RFC
-**Status:** Stub; public text pending
+**Status:** Partly built: the trait, its test stage, the grid of text cells and the iOS and macOS hosts
+**Systems:** a canvas's drawer (`gpu/surface`); a grid of text cells for one (`gpu/cells`); its adapter to the frame thread (`game/surface`); the build's shader bake (`gpu/bake`); the Apple world table (`apple/world`)
+**Related:** LLP 1172 (P9, P11, P12); LLP 1183 D0 to D2; LLP 1187.000 A14; LLP 1221.000 D6
+**Governs:** `gpu/surface/`, `gpu/cells/`, `game/surface/`, `gpu/bake/src/surface.rs`, `apple/world/src/surface.rs`, `apple/surface/`, `apple/tool/src/build/surface.rs`, `apps/surface-meter/`
 
-An app draws with the GPU through a `canvas` leaf node whose content it renders in Rust against wgpu, the same code on every host. That code lives in a separate per-app module, loaded the first time a canvas is on screen, so an app without one carries none of its cost.
+## Properties
 
-Its public text has not been written. Cite it by number, and do not rely on content it does not yet have.
+| Id | Statement | Check | Status |
+|---|---|---|---|
+| `1009/rest-draws-nothing` | A surface that returned `Next::Rest` draws nothing until an input, a resize or a wake (D3). | `cargo test --manifest-path gpu/Cargo.toml -p exact-gpu-surface --test stage` | holds |
+| `1009/one-wake-one-draw` | Wakes before a draw ask for one draw together, and a wake during a draw asks for one more (D4). | `cargo test --manifest-path gpu/Cargo.toml -p exact-gpu-surface --test stage` | holds |
+| `1009/arguments-once` | A surface gets the newest arguments once before a draw, before a message of the same turn, and not at all when none changed (D3). | `cargo test --manifest-path game/Cargo.toml -p exact-game-surface` | holds |
+| `1009/messages-in-order` | The app gets every message that `send` accepted, in order. The 65th that waits is refused, and `send` never waits (D6). | `cargo test --manifest-path gpu/Cargo.toml -p exact-gpu-surface --test args` | holds |
+| `1009/loss-redraws` | After a device loss `device` runs again and the picture is the same (D3). | `cargo test --manifest-path game/Cargo.toml -p exact-apple-world --test metal_surface` | holds |
+| `1009/cells-upload-changes` | A grid uploads its changed rows and no others (D12). | `cargo test --manifest-path gpu/Cargo.toml -p exact-gpu-cells --test grid` | holds |
+| `1009/cells-keep-their-glyphs` | No cell shows the glyph of another, however many characters pass (D13). | `cargo test --manifest-path gpu/Cargo.toml -p exact-gpu-cells --test grid` | holds |
+
+## Summary
+
+An app that is not a game declares a `canvas` in Contract and draws it in Rust with its own
+shaders. The case that sets the bar is a terminal: 200 by 60 cells, up to 120 Hz while output
+streams, and no work at rest. An app without such a canvas ships the same bytes (P9).
+
+The [authors' page](../contract/reference/docs/recipes/gpu-module.md) shows a whole app.
+
+## 1. The trait
+
+**D1. The app implements `Surface`, from a crate that depends on `gpu/device` alone.** `app.json`
+names the type for each canvas surface: `"surfaces": { "meter": "meter_view::Meter" }`.
+
+**D2. A host mounts it as a `World`.** The adapter `game/surface` implements the interface that a
+game's world has, so `game/mount` paces, sleeps, recovers and presents for both. A second mount
+would repeat the hardest code (P11). `surfaces` and `worlds` share one generated table, and an
+app can have both. The adapter links no game session.
+
+**D3. Each method has one time to run.**
+
+| Item | When it runs |
+|---|---|
+| `ARGS`, `PIPELINES` | The build reads them, and refuses a `canvas` that passes other arguments. |
+| `new(cx)` | Once for each mount. State on the CPU only. |
+| `device(gpu)` | After `new`, and again after each device loss. Makes buffers and textures. |
+| `args(args, cx)` | Before the first draw, and when a value changed. The latest values win. |
+| `input(input, cx)` | For each pointer event, key, focus change and message. |
+| `draw(view, gpu)` | Once after any of the above, after a resize or a wake, and when `Next` asks. A draw with no pass leaves the picture as it is. |
+
+- `Next` is `Rest`, `At(time)` or `Frame`, at up to 120 Hz.
+- `View` has the size in pixels, the scale, the frame's clock and whether the surface has focus.
+- `Gpu` holds the declared pipelines and writes a `gpu/device` `Frame`. k bytes written are k bytes
+  uploaded.
+- When the display skips a picture, the adapter presents it again. The author does not see it.
+
+The engine evaluates the arguments of each mounted `canvas` after every turn. The mount holds the
+newest set and drops one that equals the last, so a turn that changes none costs the surface
+nothing. The adapter hands a set over at the start of a frame, and before each input, so a message
+never meets arguments older than the turn that posted it. A surface with `ARGS` draws nothing until
+it has them. A Contract edited since the build can pass others; the surface then keeps the ones it
+has, and the log gets the refusal.
+
+## 2. Ownership and wake-up
+
+**D4. The app's own thread wakes the surface.** `cx.waker()` is `Send` and `Clone`. `wake()` asks for
+one frame, however often it is called before that frame, and does nothing after the unmount. The
+mount holds one coalesced flag for it, which survives a wake during a draw.
+
+**D5. The mounted surface owns its state, on its own frame thread.** Nothing is process-wide (P12).
+The state lives as long as the `canvas` node. While hidden it stays and draws nothing. A surface has
+no save file, since two surfaces of one name would need one lock (LLP 1187.000 A14).
+
+**D6. Bulk data stays out of Contract.** A terminal's crate opens its connection, parses the bytes and
+keeps the scrollback. Contract passes settings in and hears events.
+
+- **In:** `surface=name(arg=value)` for settings, and `postMessage(text, name)` for events, within the
+  mount's queue of 64 entries and 64 KiB.
+- **Out:** `cx.send(text)` runs the action of `message=` for each text, in order. The queue holds 64
+  messages and 64 KiB; a full one answers `Err(Full)`, since a frame thread that waited for the app
+  would hold up its own drawing. `cx.publish(json)` keeps only the newest object, which
+  `exactSurface(name)` reads.
+- **Failure:** an error at run time ends the surface, not the app, and runs the action of `error=` with
+  the reason, after every message that the surface sent.
+
+A message or a failure also reaches a canvas behind another page, as a module view's does (LLP
+1172.023.000). It waits while the host shows no page that it could name.
+
+**D7. An edit to Rust or WGSL rebuilds the app and restarts it.** An edit to Contract keeps the surface
+mounted while its `canvas` node survives.
+
+## 3. Shaders
+
+**D8. There is one WGSL source, and the build compiles it.** The build compiles the surface's crate for
+the build machine, reads `PIPELINES`, bakes the platform's shaders with `gpu/bake` and puts them in the
+generated table. The author runs nothing. The crate must therefore build on the build machine, which
+`cargo test` needs too.
+
+**D9. A native release build holds no WGSL.** There `wgsl!` expands to the file's name alone, and the
+baked bundle gives each pipeline's shader key by the pipeline's place in `PIPELINES`. The list must
+therefore be the same for every target. A bundle baked for a list of another length is refused, and so
+is a shader that `draw` makes from WGSL.
+
+**D10. Render pipelines only.** Compute waits for a user.
+
+## 4. Text
+
+**D11. A surface draws text through the trait `Glyphs`.** It measures a monospaced font and draws one
+cluster in a family, weight, slant and pixel size, as coverage or in colour. `gpu/surface` declares it,
+and no host supplies one yet, so an app brings its own.
+
+**D12. `gpu/cells` is a grid of text cells for any `Surface`.** The 2D canvas is no short cut to one: a
+text operation for each cell would be about 2 MB a frame. The surface lists the grid's two pipelines
+beside its own and paints the grid in its pass.
+
+- A cell has 16 bytes: glyph, foreground, background and flags. The flags that LLP 1211.002's packed cell
+  has too are the same bits.
+- One instanced draw covers the backgrounds and one the glyphs. Both read the same buffer.
+- The rows are a ring in that buffer. At 200 by 60 cells a full screen uploads 192,000 bytes and a uniform
+  of 128, a changed row 3,200, a new line one row and the uniform, and a scroll by pixels the uniform alone.
+- A steady cursor asks for no draw. A blinking one asks for two a second, and for none without focus.
+- U+2500 to U+259F are drawn as shapes of the cell's exact size, so that they meet at its edges.
+
+**D13. The atlas has places of one size, and a place on the screen is never reused.** One texture holds
+coverage and grows to 2048 by 2048 pixels; one holds colour and grows to 1024 by 1024. A place counts the
+cells that show it. When a texture is full, the place that has been off the screen longest is reused. When
+the screen shows every place, a further glyph stays blank until one leaves. A wide character takes two
+cells and two places, so every place has the same size. The shader reads whole pixels, so the places need
+no gap between them.
+
+## 5. Hosts
+
+| Host | State |
+|---|---|
+| iOS, macOS | Built. A view in the canvas's node, arguments, one pointer, keys, focus, `postMessage`, `message=`, `error=` and `exactSurface` |
+| Android, web, Linux, Windows | `exact check` refuses `surfaces` by name |
+
+Each mounted surface has its own device and thread; sharing a device is deferred (LLP 1221.000 D6). One
+at a time is supported, since two have not been measured.

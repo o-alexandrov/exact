@@ -90,6 +90,19 @@ fn access_actions() {
 }
 
 #[test]
+#[ignore = "adjusts the app's own spinbutton in an AppKit window as VoiceOver does"]
+fn own_spinbutton() {
+    for worker in [false, true] {
+        exercise_list_fixture(
+            worker,
+            "OwnSpinbutton",
+            include_str!("spinbutton.contract"),
+            include_str!("SpinbuttonWindow.swift"),
+        );
+    }
+}
+
+#[test]
 #[ignore = "joins an element's actions and hides those of buttons that no window shows"]
 fn access_shown() {
     for worker in [false, true] {
@@ -98,6 +111,22 @@ fn access_shown() {
             "AccessShown",
             include_str!("access-shown.contract"),
             include_str!("AccessShownWindow.swift"),
+        );
+    }
+}
+
+#[test]
+#[ignore = "reads headings and descriptions from an AppKit window as an assistive app does"]
+fn headings_and_descriptions() {
+    let contract = include_str!("headings.contract");
+    // Without a named text, the app has no code that sets or clears the value of one.
+    let unnamed = contract.replace(" aria-label=\"Nine hours\"", "");
+    for (worker, contract) in [(false, contract), (true, &unnamed)] {
+        exercise_list_fixture(
+            worker,
+            "Headings",
+            contract,
+            include_str!("HeadingsWindow.swift"),
         );
     }
 }

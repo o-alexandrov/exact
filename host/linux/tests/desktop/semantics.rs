@@ -1063,7 +1063,7 @@ fn seeded_pressable_owns_its_face_and_keyboard_focus() {
     }
 }
 
-fn button_window(input: Sender<Action>) -> WindowState {
+pub(super) fn button_window(input: Sender<Action>) -> WindowState {
     let root = gtk4::Overlay::new();
     let window = Window::builder().child(&root).build();
     let fixed = Fixed::new();
@@ -1080,6 +1080,7 @@ fn button_window(input: Sender<Action>) -> WindowState {
         #[cfg(feature = "tray")]
         tray: None,
         gesture: None,
+        motion: None,
         reorder: None,
         receipt: Rc::default(),
         name: String::new(),
@@ -1100,6 +1101,7 @@ fn button_window(input: Sender<Action>) -> WindowState {
         serial: Rc::default(),
         widgets: HashMap::new(),
         spare: None,
+        parked: Default::default(),
         sources: Default::default(),
         #[cfg(feature = "providers")]
         views: Default::default(),

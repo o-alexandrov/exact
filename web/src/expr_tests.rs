@@ -18,6 +18,7 @@ use std::{collections::BTreeMap, path::Path};
 pub(crate) mod days;
 mod grapheme_tests;
 mod helper_tests;
+mod locale_tests;
 #[path = "expr_math_tests.rs"]
 mod math;
 mod scalar_tests;
@@ -478,6 +479,8 @@ const CASES: &[(Of, Ty, &str)] = &[
     (F(Stdlib::Exp), Ty::N, "exp(r.n)"),
     (F(Stdlib::Log), Ty::N, "log(r.n)"),
     (F(Stdlib::Pow), Ty::N, "pow(r.n, r.m)"),
+    (F(Stdlib::FormatDecimal), Ty::S, "formatDecimal(r.n, 0)"),
+    (F(Stdlib::FormatDecimal), Ty::S, "formatDecimal(r.n * 9007199254740991, 20)"),
 ];
 
 /// The view each data row repeats, beside its cases: an inner list's item
@@ -923,6 +926,7 @@ fn expr_cases_for_the_browser() {
         "html": html, "script": script_hash(&html), "rows": serde_json::to_string(&rows()).unwrap(),
         "ids": ids, "engine": engine(&source, &ids), "seeds": seeds,
         "graphemes": grapheme_tests::cases(),
+        "languages": locale_tests::cases(),
         "scalars": scalar_tests::cases(),
         "math": math::cases(),
         "colors": math::colors(),

@@ -1,6 +1,9 @@
 //! Project only the app approvals used by a selected Apple provider.
 use super::*;
-use exact_plan_analysis::device::{Device, DEVICES};
+use exact_plan_analysis::device::{
+    icloud_container as container_named, Device, CLOUDKIT, DEVICES, ICLOUD_CONTAINERS,
+    ICLOUD_DOCUMENTS, ICLOUD_ENVIRONMENT, ICLOUD_GRANTS, UBIQUITY_CONTAINERS,
+};
 
 #[derive(Default, serde::Serialize)]
 pub struct AppleAccess {
@@ -17,6 +20,12 @@ pub struct AppleAccess {
     pub live_activities: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passkey_domain: Option<String>,
+    /// The CloudKit container that the grant names. Without one it follows the iOS bundle ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icloud_container: Option<String>,
+    /// The same for the iCloud Documents grant.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icloud_documents: Option<String>,
     /// iOS `Info.plist` keys set to true. A release pins them through `names`.
     #[serde(skip)]
     pub flags: BTreeSet<&'static str>,
@@ -31,6 +40,15 @@ fn purpose<'a>(permissions: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 impl AppleAccess {
+    /// The iCloud container that the app's line for this grant names.
+    pub fn container(&self, grant: &str) -> Option<&str> {
+        match grant {
+            CLOUDKIT => self.icloud_container.as_deref(),
+            ICLOUD_DOCUMENTS => self.icloud_documents.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Take the texts that the app gives for these keys. Return whether it gives any.
     fn offer(&mut self, keys: &[&str], permissions: &Value) -> bool {
         let mut any = false;
@@ -66,6 +84,8 @@ pub(super) const NO_PUSH: &str =
     "Remove device.calls-push. Exact cannot wake the app for a VoIP push. \
     On iOS, use device.calls only for calls while the app is running.";
 const RECORDING: &str = "geolocation.background-updates";
+/// The provider runs at each start of the process, before a window opens.
+pub const LAUNCH: &str = "app.launch";
 const PURPOSE: &str = "NSLocationWhenInUseUsageDescription";
 
 pub(super) fn check_background_requirements(
@@ -77,7 +97,11 @@ pub(super) fn check_background_requirements(
             .iter()
             .any(|grant| matches!(grant, GrantSpec::Capability { name } if name == key))
     };
-    for (capability, base) in [(RECORDING, "geolocation"), (CALLS, "media.microphone")] {
+    for (capability, base) in [
+        (RECORDING, Some("geolocation")),
+        (CALLS, Some("media.microphone")),
+        (LAUNCH, None),
+    ] {
         if !requires(capability) {
             continue;
         }
@@ -87,9 +111,23 @@ pub(super) fn check_background_requirements(
                 target.as_str()
             ));
         }
-        if !requires(base) {
+        if let Some(base) = base.filter(|base| !requires(base)) {
             return Err(format!(
                 "Declare requires {base} alongside requires {capability} in module.contract."
+            ));
+        }
+    }
+    for (grant, instead) in [
+        (
+            CLOUDKIT,
+            "reach the container through CloudKit Web Services",
+        ),
+        (ICLOUD_DOCUMENTS, "read a file that the person picks"),
+    ] {
+        if requires(grant) && target != Target::Ios {
+            return Err(format!(
+                "{grant} is iOS only. On {}, select a module without it. That module can {instead}.",
+                target.as_str()
             ));
         }
     }
@@ -129,6 +167,91 @@ fn row(name: &str) -> Option<&'static Device> {
             .filter(|name| !name.starts_with("geolocation"))?,
     };
     DEVICES.iter().find(|row| row.name == name)
+}
+
+/// The row of a device whose iOS entitlements the build signs. Both signers check these.
+fn signed_row(name: &str) -> Option<&'static Device> {
+    row(name).filter(|row| {
+        matches!(
+            row.name,
+            "health-read" | "health-write" | "cloudkit" | "icloud-documents"
+        )
+    })
+}
+
+/// Whether this grant line of `app.json` can add an iOS signing entitlement.
+pub fn signs_entitlements(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .and_then(signed_row)
+        .is_some()
+}
+
+/// What a device's capability signs on iOS.
+pub fn ios_entitlements(
+    name: &str,
+    app_id: &str,
+    container: Option<&str>,
+    development: bool,
+) -> BTreeMap<String, Value> {
+    let Some(row) = signed_row(name) else {
+        return BTreeMap::new();
+    };
+    let value = |key: &str| match key {
+        ICLOUD_CONTAINERS | UBIQUITY_CONTAINERS => {
+            vec![container.map_or_else(|| format!("iCloud.{app_id}"), str::to_owned)].into()
+        }
+        ICLOUD_ENVIRONMENT if development => "Development".into(),
+        ICLOUD_ENVIRONMENT => "Production".into(),
+        _ => (row.ios_entitlement_values.iter())
+            .find(|(name, _)| *name == key)
+            .map_or(Value::Bool(true), |(_, values)| (*values).into()),
+    };
+    (row.ios_entitlements.iter())
+        .map(|key| ((*key).into(), value(key)))
+        .collect()
+}
+
+/// The container that this iCloud grant names in `app.json`. Other grants name none.
+pub fn icloud_container(manifest: &Value, grant: &str) -> Result<Option<String>, String> {
+    if !ICLOUD_GRANTS.contains(&grant) {
+        return Ok(None);
+    }
+    let container = container_named(grant, grant_lines(manifest))
+        .map_err(|errors| format!("app.json grants: {}", errors.join("; ")))?;
+    Ok(container.map(str::to_owned))
+}
+
+/// `NSUbiquitousContainers` describes containers of the app, so the app must have each one.
+pub(super) fn ubiquitous_containers(manifest: &Value, value: &Value) -> Result<(), String> {
+    let field = "host.ios.infoPlist.NSUbiquitousContainers";
+    let Some(containers) = value.as_object() else {
+        return Err(format!(
+            "{field}: use an object whose keys are iCloud container names"
+        ));
+    };
+    let granted = if approves(manifest, ICLOUD_DOCUMENTS) {
+        let id = [
+            &manifest["host"]["ios"]["bundleId"],
+            &manifest["app"]["id"],
+            &manifest["id"],
+        ];
+        let own = id.iter().find_map(|id| id.as_str()).unwrap_or_default();
+        icloud_container(manifest, ICLOUD_DOCUMENTS)?.or_else(|| Some(format!("iCloud.{own}")))
+    } else {
+        None
+    };
+    match containers
+        .keys()
+        .find(|name| Some(*name) != granted.as_ref())
+    {
+        Some(name) => Err(format!(
+            "{field} names {name}, which the app does not have. \
+             Add \"{ICLOUD_DOCUMENTS} {name}\" to app.json grants, or remove {name}. \
+             An app has one iCloud Documents container."
+        )),
+        None => Ok(()),
+    }
 }
 
 fn mac_location(name: &str) -> Option<&'static Device> {
@@ -283,11 +406,13 @@ pub fn check_ios_background(
 ) -> Result<(), String> {
     location_keys(manifest)?;
     granted_modes(manifest)?;
-    let recording = manifest["grants"]
-        .as_array()
-        .is_some_and(|grants| grants.iter().any(|grant| grant == RECORDING));
+    let granted = |name| {
+        let grants = manifest["grants"].as_array();
+        grants.is_some_and(|grants| grants.iter().any(|grant| grant == name))
+    };
     for (name, requested) in [
-        (RECORDING, recording),
+        (RECORDING, granted(RECORDING)),
+        (LAUNCH, granted(LAUNCH)),
         (CALLS, ios_calls_requested(manifest)?),
     ] {
         if requested && !selected.contains(&GrantSpec::Capability { name: name.into() }) {
@@ -369,6 +494,14 @@ pub fn apple_access(
             }
             passkeys::GRANT => {
                 result.passkey_domain = Some(passkeys::rp_id(&manifest)?.into());
+                continue;
+            }
+            CLOUDKIT => {
+                result.icloud_container = icloud_container(&manifest, name)?;
+                continue;
+            }
+            ICLOUD_DOCUMENTS => {
+                result.icloud_documents = icloud_container(&manifest, name)?;
                 continue;
             }
             LIVE_ACTIVITIES => {
@@ -516,6 +649,7 @@ pub fn apple_provider(
         (schema, folder, sources)
     } else if let package @ (contacts::PACKAGE_ID
     | device::PACKAGE_ID
+    | dictionary::PACKAGE_ID
     | local_auth::PACKAGE_ID
     | location::PACKAGE_ID
     | passkeys::PACKAGE_ID) = provider_interface(id)
@@ -523,6 +657,7 @@ pub fn apple_provider(
         let schema = match package {
             contacts::PACKAGE_ID => contacts_provider(plan, id, contacts_schema()),
             device::PACKAGE_ID => device_provider(plan, id, device_schema()),
+            dictionary::PACKAGE_ID => dictionary_provider(plan, id),
             local_auth::PACKAGE_ID => local_auth_provider(plan, id, local_auth_schema()),
             location::PACKAGE_ID => location_provider(plan, id, location_schema()),
             _ => passkeys_provider(plan, id, passkeys_schema()),
@@ -533,6 +668,12 @@ pub fn apple_provider(
             .adapter_sources(target)
             .ok_or_else(|| format!("No {name} provider for {}", target.as_str()))?;
         let sources = paths.iter().map(|path| folder.join(path)).collect();
+        (schema, folder, sources)
+    } else if target == Target::Ios && id == SCANNER_PROVIDER {
+        let schema = scanner::linked(plan)?;
+        let folder = root.join("modules/packages/barcode-scanner");
+        let sources = scanner::sources(&schema);
+        let sources = sources.into_iter().map(|name| folder.join(name)).collect();
         (schema, folder, sources)
     } else if matches!(target, Target::Ios | Target::Macos)
         && provider_interface(id) == translation::PACKAGE_ID
@@ -584,11 +725,6 @@ pub fn apple_provider(
             (
                 webview::provider(plan, target)?,
                 root.join("modules/packages/webview"),
-            )
-        } else if id == SCANNER_PROVIDER {
-            (
-                scanner::provider(plan, target)?,
-                root.join("modules/packages/barcode-scanner"),
             )
         } else if id == MAPS_PROVIDER {
             use sha2::{Digest, Sha256};

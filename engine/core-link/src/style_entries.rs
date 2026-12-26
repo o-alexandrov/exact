@@ -86,7 +86,16 @@ pub(super) fn style_entries<const EMIT: bool>(
     // A product whose plan has a guard that calls reads each binding's alternatives, and
     // bakes them, by the links that admit the call.
     let guarded = choices & exact_core_plan::GUARD_CALLS != 0;
+    let pressed = exact_core_plan::pressed_rows(p).filter(|_| host.plays_press());
+    let pressed: std::collections::BTreeMap<_, _> = pressed.collect();
+    if !pressed.is_empty() {
+        selection |= paint::PRESSED_CHILDREN;
+    }
     'bindings: for (index, b) in p.bindings.iter().enumerate() {
+        let b = pressed
+            .get(&exact_plan::BindingsId(index as u32))
+            .copied()
+            .unwrap_or(b);
         if exact_core_plan::bound_overflow(p, &b)
             && !used_overflows.get(index).copied().unwrap_or(false)
         {
@@ -717,7 +726,9 @@ pub(super) fn style_entries<const EMIT: bool>(
             (_, true, _) => format!("bound_with::<{selection}>()"),
             (_, false, _) => format!("fixed_with::<{selection}>()"),
         };
-        if let Some(choices) = filters {
+        if host == AdmissionHost::AndroidCanvas && filters.is_some() {
+            unit.push_str(".picture_filters()");
+        } else if let Some(choices) = filters {
             write!(
                 unit,
                 ".filter_checks::<{components}, {choices}, {indirect_filter}>()"

@@ -11,7 +11,9 @@ use publish::{copy_dir_recursive, directory_bytes};
 
 pub use crate::links::emit_links;
 use crate::package::{self, run_tool, MacosPackage, ReleaseOptions};
-pub use crate::select::{macos_target_triple, select_for_plan, swift_target_triple, SelectedPlan};
+pub use crate::select::{
+    macos_target_triple, select_for_plan, swift_defines, swift_target_triple, SelectedPlan,
+};
 use crate::{plist::render_plan_plist, select, MacosAppConfig, MacosBuildOptions, MacosProduct};
 use exact_apple_tool::{
     build::{
@@ -262,6 +264,8 @@ fn host_sources(s: &SelectedPlan, work: &Path, calls: bool) -> Vec<PathBuf> {
         (s.field && s.recipient_fields, "Recipients"),
         (s.tier2, "GlyphText"),
         (s.character_ranges, "CharacterRange"),
+        (s.definitions, "Definitions"),
+        (s.definitions && s.tier2, "GlyphDefinitions"),
         (s.archive_plan.images, "Images"),
         (s.vectors, "Vectors"),
         (s.transport, "TransportHost"),
@@ -298,10 +302,12 @@ fn host_sources(s: &SelectedPlan, work: &Path, calls: bool) -> Vec<PathBuf> {
         (s.video_reports, "apple/video/VideoReports.swift"),
         (s.worlds, "apple/world/swift/WorldAudio.swift"),
         (s.worlds, "apple/world/swift/WorldGamepads.swift"),
+        (s.surfaces, "apple/surface/swift/SurfaceView.swift"),
         (
             s.vectors || s.template_icons,
             "apple/vectors/swift/VectorRecord.swift",
         ),
+        (s.vector_dashes, "apple/vectors/swift/VectorDashes.swift"),
         (s.transport, "apple/transport/Carrier.swift"),
     ] {
         if enabled {
@@ -358,6 +364,9 @@ fn write_host_headers(
     };
     if selected.worlds {
         copy("apple/world/include", "exact_world.h")?;
+        if selected.surfaces {
+            copy("apple/world/include", "exact_world_surface.h")?;
+        }
         if plan.development {
             copy("apple/world/include", "exact_world_snapshot.h")?;
         }
@@ -758,6 +767,10 @@ fn build_compiled(
         origin.is_some(),
         options.release,
     )?;
+    // Only a release that takes signed updates pays for them.
+    config.any_expression = manifest.updates_use_any_expression("macos")?
+        && options.release
+        && app_dir.join("delivery.json").is_file();
     let mut selected = compiled.select(&mut config, options.release);
     selected.archive_plan.app_http = exact_apple_tool::build::app_http(ibc.as_deref());
     selected.archive_plan.app_upload = exact_apple_tool::build::app_upload(ibc.as_deref());
@@ -781,7 +794,8 @@ fn build_compiled(
         fs::create_dir_all(&out_dir).map_err(|e| format!("create {}: {e}", out_dir.display()))?;
     }
 
-    let stage = package::private_stage(&out_dir, ".mac-build-")?;
+    // A build that is stopped leaves its stage. In `work`, nobody takes it for the product.
+    let stage = package::private_stage(&work_dir, ".mac-build-")?;
     let stage_root = stage.path();
     let exec_name = config.executable_name();
     let stage_bundle = stage_root.join(format!("{exec_name}.app"));
@@ -808,9 +822,13 @@ fn build_compiled(
     let world_archive = if selected.origin {
         None
     } else {
+        let calls = exact_apple_tool::build::surface_calls(plan, &compiled.map);
         let world = apple_tool!("build macOS Metal world archive" =>
-            build_world(app_dir, macos_target_triple(), &work_dir, options.release, !options.release));
-        world.map(|(archive, _)| archive)
+            build_world(app_dir, &calls, macos_target_triple(), &work_dir, options.release, !options.release));
+        world.map(|(archive, rows)| {
+            selected.surfaces = exact_apple_tool::build::has_drawer(&rows);
+            archive
+        })
     };
     if world_archive.is_some() {
         selected.worlds = true;
@@ -970,9 +988,7 @@ fn build_compiled(
     swift_args.extend_from_slice(&clipboard_args);
     swift_args.extend(swift_imports(work_dir));
     swift_args.extend(swift_job_flags(work_dir, options.release, &help));
-    if selected.captured.is_some_and(|c| c.shown) {
-        swift_args.extend(strings(&["-D", "CAPTURED_SHOWN"]));
-    }
+    swift_args.extend(swift_defines(&selected));
     if reuse_host {
         swift_args.extend(strings(&["-module-name", "ExactHost"]));
         let object = apple_tool!("compile macOS Swift development host" =>
@@ -1127,20 +1143,12 @@ fn build_compiled(
     Ok((product, image))
 }
 
-/// Check whether `app_dir/app.json` declares any Metal `worlds`.
+/// Check whether `app_dir/app.json` declares any Metal `worlds` or `surfaces`.
 pub fn app_has_worlds(app_dir: &Path) -> Result<bool, String> {
-    let manifest_path = app_dir.join("app.json");
-    if !manifest_path.is_file() {
+    if !app_dir.join("app.json").is_file() {
         return Ok(false);
     }
-    let text = fs::read_to_string(&manifest_path)
-        .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
-    let val: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
-    Ok(val
-        .get("worlds")
-        .and_then(|w| w.as_object())
-        .is_some_and(|obj| obj.values().any(|v| v.is_string())))
+    contract::Manifest::read(app_dir).map(|manifest| manifest.draws_in_rust())
 }
 
 /// Compute the cache invalidation key for `ExactDevHost.app` (`LLP 1258.002` D2).
@@ -1167,6 +1175,7 @@ pub fn dev_host_cache_key(minimum_os: &str, swift_dir: &Path) -> Result<String, 
         "transport/Carrier.h",
         "transport/Carrier.swift",
         "vectors/swift/VectorRecord.swift",
+        "vectors/swift/VectorDashes.swift",
         "image-pipeline/ExactAppFiles.swift",
     ] {
         let path = apple.join(source);
@@ -1331,7 +1340,7 @@ pub fn build_dev_generation_observing(
             let mut args = swift_driver(&swift_triple, &sdk);
             args.extend(swift_imports(&work_dir));
             args.extend(development_flags());
-            args.extend(strings(&["-D", "CAPTURED_SHOWN"]));
+            args.extend(swift_defines(&dynamic_selected));
             args.extend(frameworks(&dynamic_selected));
             let sources = host_sources(&dynamic_selected, &work_dir, false);
             args.extend(path_args(sources));

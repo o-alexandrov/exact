@@ -119,11 +119,13 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
         P::Placeholder => Attribute("placeholder", Printer::String, Target::Input),
         P::Value => Attribute("value", Printer::String, Target::Value),
         P::Type => Attribute("type", Printer::String, Target::Type),
-        P::InputMode => Attribute("inputmode", Printer::String, Target::Input),
+        P::InputMode => Attribute("inputmode", Printer::String, Target::Html(&["input", "textarea", "div"])),
         P::Autocapitalize => Attribute("autocapitalize", Printer::String, Target::Input),
         P::Autocorrect => Attribute("autocorrect", Printer::String, Target::Input),
         P::Spellcheck => Attribute("spellcheck", Printer::String, Target::Input),
-        P::DropAccept | P::DropReject => NotYet("local drops require browser drag delivery"),
+        P::WritingSuggestions => Attribute("writingsuggestions", Printer::String, Target::Input),
+        P::DropAccept => Attribute("data-exact-drop", Printer::String, Target::Any),
+        P::DropReject => NotYet("the web starts no drags inside the app, so no item can be refused"),
         P::LiftInset | P::LiftRadius | P::LiftBackground =>
             NotYet("link lifts require browser drag delivery"),
         P::Draggable | P::TransferText | P::TransferHtml | P::TransferType | P::TransferData
@@ -131,6 +133,7 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
             NotYet("link transfers require browser drag delivery"),
         P::Springload =>
             Inert("the browser owns drag navigation for ordinary links"),
+        P::SearchBarPlacement | P::SearchScopeActivation => Inert("the page shows the authored control"),
         P::SearchResultsPlacement =>
             Inert("the browser lays out the results in the authored tree and exposes aria-controls"),
         P::SmartQuotes | P::SmartDashes | P::TextReplacement =>
@@ -252,6 +255,7 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
         }
         P::Virtualized => List("data-exact-list", Printer::Boolean),
         P::EstimatedItemHeight => List("data-exact-estimate", Printer::Number),
+        P::EstimatedItemWidth => Elsewhere("each row that the browser skips in a row list takes it as its width"),
         P::KeepMounted => Elsewhere("windowed rows retain requested keys"),
         P::IntersectMargin => Attribute("data-exact-intersect-margin", Printer::String, Target::Any),
         P::ReachMargin => List("data-exact-margin", Printer::String),
@@ -301,14 +305,14 @@ pub(crate) fn disposition(id: PropId) -> Disposition {
         P::ShowsScrollIndicator | P::Selectable | P::Focusable | P::ScrollLocked | P::NativeViewModuleName |
         P::NativeViewProps | P::ScrollTop | P::SwipeIndicator |
         P::ScrollLeft | P::EmojiPicker | P::ListItemKey |
-        P::EstimatedItemWidth | P::InitialItemCount |
+        P::InitialItemCount |
         P::NavigationSplit | P::Action |
         P::BitmapWidth | P::BitmapHeight | P::SymbolEffectValue | P::SharedElement |
         P::SeekbackwardOffset |
         P::SeekforwardOffset | P::ColorSpace | P::ColorType | P::StatusBarStyle | P::StatusBarAnimation |
         P::Wakelock | P::MidiInputs | P::NavigationInitialDetent |
         P::Start | P::End |
-        P::Decorations | P::DecorationStyles | P::Partition | P::AppleAllowsBackForwardNavigationGestures | P::AppleAllowsMagnification | P::AppleInactiveSchedulingPolicy |
+        P::Decorations | P::DecorationStyles | P::Partition | P::MessageOrigins | P::AppleAllowsBackForwardNavigationGestures | P::AppleAllowsMagnification | P::AppleInactiveSchedulingPolicy |
         P::Orientationlock |
         P::ParagraphDirs | P::NavigationHistory | P::ReturnPresses | P::SystemBarsHidden |
         P::AccessibilityDefaultFocus | P::ButtonRole | P::NeutralValue |
@@ -862,7 +866,12 @@ pub(crate) fn expression_scoped(
         && artwork::dynamic(plan, &plan.node(exact_plan::NodesId(site as u32)))
     {
         plan.facts.live_rows.borrow_mut().symbols = true;
-        return artwork::live_source(plan, site, code, scope, retained()?);
+        let alt = pick(
+            undescribed(plan, site) && artwork::address(plan, site, code),
+            "alt:'',",
+        );
+        let source = artwork::live_source(plan, site, code, scope, retained()?)?;
+        return Ok(format!("{alt}{source}"));
     }
     if id == PropId::ImageSource && tag == "svg" {
         plan.facts.live_rows.borrow_mut().artwork = true;
@@ -953,6 +962,19 @@ pub(crate) fn expression_scoped(
     Ok(out)
 }
 
+/// Whether an image has no name of its own. The compiler accepts one only where nothing reads it,
+/// such as in a named button. HTML asks for an empty `alt` there.
+fn undescribed(plan: &Plan, site: usize) -> bool {
+    use PropId::*;
+    ![
+        AccessibilityLabel,
+        AccessibilityLabelledBy,
+        AccessibilityElementsHidden,
+    ]
+    .into_iter()
+    .any(|id| has_prop(plan, site, id))
+}
+
 // An explicit loading hint wins. High priority defaults to eager loading (LLP 1240.006 D2).
 fn image_attributes(
     plan: &Plan,
@@ -962,6 +984,9 @@ fn image_attributes(
     attr: impl Fn(&mut String, &str, &dyn Display),
 ) -> String {
     let mut out = String::with_capacity(source.len() + 64);
+    if tag == "img" && undescribed(plan, site) {
+        attr(&mut out, "alt", &"");
+    }
     if !has_prop(plan, site, PropId::Loading) {
         let high = literal(plan, site, PropId::Fetchpriority).as_deref() == Some("high");
         attr(&mut out, "loading", &choose(high, "eager", "lazy"));
@@ -1028,19 +1053,6 @@ pub(crate) fn dialog(plan: &Plan, node: &exact_plan::NodesRow) -> bool {
             _ => false,
         }
     })
-}
-
-pub(crate) fn dialog_named(plan: &Plan, site: usize) -> bool {
-    let given = |id| {
-        binding(plan, site, id).is_some_and(|b| {
-            crate::mode::literal(plan, b.expr).is_none_or(|s| !s.trim().is_empty())
-        })
-    };
-    given(PropId::AccessibilityLabel)
-        || given(PropId::AccessibilityLabelledBy)
-        || given(PropId::Title)
-        // Only a compiler-marked alert title generates a label reference.
-        || alert_parts(plan, site, "title").next().is_some()
 }
 
 fn alert_parts<'a>(

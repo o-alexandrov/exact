@@ -114,8 +114,11 @@ pub(super) fn admit(
         }
         let has_world = !app_worlds.is_empty();
         reject_if!(has_world && resident.is_some() =>
-            "resident iOS sessions cannot mount declared worlds; build a standalone iOS app instead".into());
+            "resident iOS sessions cannot mount declared worlds or surfaces; build a standalone iOS app instead".into());
         own.set_worlds(has_world);
+        if let Some(why) = canvas_refusals(&compiled.0, app_worlds).into_iter().next() {
+            return Err(Failure::check(why));
+        }
         // Before the kind refusals: this one names each canvas and its surface.
         if selected_canvas.is_none() && !has_world {
             standalone_drawers = selection::app_canvas(&compiled.0, app_dir, compile_only)?;
@@ -157,7 +160,7 @@ pub(super) fn admit(
             ));
         }
         let check = ["exact", "check", "ios", &source.to_string_lossy()];
-        (own.config.bar_menus, own.packages) = crate::admit::check_product(
+        (own.config.uikit.bar_menus, own.packages) = crate::admit::check_product(
             &compiled, app_dir, has_canvas, has_world, refusals, &check,
         )?;
         if origin.as_ref().is_some_and(|o| o.account_files) {

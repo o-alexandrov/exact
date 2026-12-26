@@ -56,15 +56,20 @@ reinstalls the bundle and relaunches the app. Press Read again to see
 save. Exact names the file and links a new executable.
 
 Reuse lasts for one run of `exact dev`. It covers plain Swift providers,
-including shared Apple sources, and one self-contained Swift library in
+including shared Apple sources, and one Swift library in
 `ios/SDK/<Product>/`. Use SwiftPM’s default source layout with Swift files
 only. For example, import `MeterKit` in `Meter.swift` and return
 `reading()` from `read`. Changing the string in
 `ios/SDK/MeterKit/Sources/MeterKit/Reading.swift` triggers a new link even
 when the provider and `modules/Package.resolved` stay the same.
 
-Exact links on every save for packages with dependencies, custom target
-paths, exclusions, build settings or resources. It builds a library that
+The library can depend on packages from Git, such as SQLiteData.
+[Pin them](#pin-swift-dependencies) in `modules/Package.resolved`. A changed
+pin triggers a new link.
+
+Exact links on every save for a library that depends on a package at a
+local path, uses a build plugin or has custom target paths, exclusions,
+build settings or resources. It builds a library that
 uses `#filePath` or another source location directive in place so it sees
 the original paths. Toolchain and Rust providers, frameworks, resource
 bundles and inputs Exact cannot verify also require a new link.
@@ -540,6 +545,11 @@ refreshes it if needed and saves the new credentials before the insert.
 Only a login identifier crosses into app code. A `secret.keep` grant alone
 doesn't give a TypeScript function a store.
 
+The same module lists, updates, upserts and deletes notes, uploads, lists and
+removes photos, and calls two Edge Functions. A photo from the system picker
+stays in the provider, and the app passes its name to `uploadPhoto`. The bytes
+would otherwise have to fit in the memory of the TypeScript worker.
+
 ## Tell a refresh from a relaunch
 
 If your app saves a marker to detect an interrupted run, save the process
@@ -603,8 +613,9 @@ module:
     command focus() once
 ```
 
-Write each member on one line. Only a list of arguments in parentheses can
-continue on the lines below.
+Declare types above `module:` and members below it. Write each member on
+one line. Only a list of arguments in parentheses can continue on the lines
+below.
 
 A declaration describes all the members the provider must implement.
 Keep helper functions private. Import a shared record with
@@ -748,10 +759,35 @@ module:
   async move(card: Id<Card>, destination: Id<Deck>) -> Moved
 ```
 
-In Contract, use `parseId<Card>("01")` to create a card ID. In Swift, use
-`ExactId_Card(rawValue: "01")` and read its `rawValue` to get the original string.
-Both compilers reject a card ID passed as the destination. JSON, Kotlin,
-Rust and TypeScript keep the string `"01"`. Local modules require string IDs.
+Each language has a type for each kind of ID, and its compiler rejects a card ID
+passed as the destination. Local modules require string IDs, and JSON has the
+string `"01"`.
+
+| Language | Make a card ID | Get its string |
+|---|---|---|
+| Contract | `parseId<Card>("01")` | `formatId(card)` |
+| Swift | `ExactId_Card(rawValue: "01")` | `card.rawValue` |
+| Kotlin | `ExactId_Card("01")` | `card.value` |
+| Rust | `ExactId_Card("01".into())` | `card.0` |
+| TypeScript in `app.ts` | `"01" as ExactId_Card` | `card` |
+
+In `app.ts`, import the types with the calls:
+
+```ts
+import { move, type ExactId_Card, type ExactId_Deck } from "local/cards";
+
+export async function file(card: string, deck: string): Promise<string> {
+  const moved = await move({
+    card: card as ExactId_Card,
+    destination: deck as ExactId_Deck,
+  });
+  return moved.deck;
+}
+```
+
+The build does not check the types of a provider in `web/`, which gets strings.
+A view in Kotlin gets the IDs in its props and commands as strings, and sends
+strings in its events.
 
 For a view prop, you can declare a default in `module.contract` with
 `prop card: Id<Card> = "01"`. Omit the prop to use that ID or pass a typed
@@ -875,7 +911,7 @@ bytes. To discard the pick, also declare `requires fs.write`, grant
 
 On macOS, a Swift provider can read files dropped from Finder on a view with
 `dropAccept="x-exact/file"`. Use the same `withFile` and `readFile` calls. Pass
-a path from the drop action's `e.files`, declare `requires fs.read` and grant
+the `path` of a file in the drop action's `e.files`, declare `requires fs.read` and grant
 `"fs.read app:/tmp"`.
 
 Leave out the `removeFile` step on macOS. `exact check macos` refuses a provider
@@ -985,6 +1021,52 @@ to `read` changes the module interface and requires a new app build.
 
 Android, the web and Linux use their own [provider entries](#implement-the-same-member-on-each-host)
 with the same Contract. Linux supports required scalar arguments.
+
+## Give a module a server address
+
+A provider cannot read `app.json` or `.env`. Read the address in `app.ts`
+and pass it to the module as an argument. This works on the web, iOS,
+Android and macOS.
+
+List the setting in `app.json`, and write `LEDGER_URL=https://ledger.example`
+in the `.env` file beside it:
+
+```json
+{
+  "app": { "id": "org.example.ledger", "name": "Ledger" },
+  "env": ["LEDGER_URL"],
+  "modules": ["app-sources"],
+  "packages": ["local/ledger"]
+}
+```
+
+```ts
+export function server(): string {
+  return import.meta.env.LEDGER_URL ?? "";
+}
+```
+
+The operation in `modules/ledger/module.contract` takes the address:
+
+```text
+module:
+  read openBooks(server: string) -> string
+```
+
+```contract
+use openBooks from "local/ledger"
+
+component App:
+  resource address = server() as shape string
+  resource books = openBooks(server=address) when address != "" as shape string
+  view:
+    text books
+```
+
+Only the web reads `app-sources`. It runs `app.ts` as [trusted browser
+code](https://exact.expo.dev/docs/learn/typescript), which can read settings but
+cannot call the module, so call the module from Contract. The value ships
+with the app. Keep secrets out of it.
 
 ## Cancel a thumbnail read when its key changes
 
@@ -1215,9 +1297,21 @@ module’s later calls in that session fail too. Save files under
 directory first.
 
 Arguments and results are those of a Linux operation, as in
-`type Page = { rows: Row[], best: Row? }`. A result has no bytes or enums. Views,
-streams, published values and `present` operations need a provider in the
-host’s own folder, if that host has them.
+`type Page = { rows: Row[], best: Row? }`. A result has no enums.
+
+On Android, `bytes` can also be an argument, a result, or part of a result,
+as in `type Thumbnail = { pixels: bytes, width: number }`. In Rust they are a
+`Vec<u8>`. Call such an operation from `app.ts`, where they are a
+`Uint8Array`, because Contract has no bytes. A call copies its bytes several
+times within the 64 MiB of memory that `app.ts` has. On an Android 16 emulator,
+1 MB crossed to a module and back, and 3 MB was too much. Keep a larger file
+under `context.data_dir()` and pass its name. On iOS and macOS, a module whose
+operations use `bytes` needs a provider in Swift. Linux and Windows refuse such
+a module, because `app.ts` cannot call a module there.
+
+A provider in Rust can [send a stream](#send-a-stream-from-rust) on Android. On
+other hosts, streams need a provider in the host’s own folder, if that host has
+them. So do views, published values and `present` operations on every host.
 
 The build needs [Rust](https://rustup.rs) and the target
 `aarch64-apple-ios`, `aarch64-apple-ios-sim` for the simulator,
@@ -1299,6 +1393,130 @@ minimum against the API bounds alone.
 On Windows, restage the host pack after changing the minimum.
 If a library needs a higher API than the app supports, select a compatible
 version of the library or raise the app minimum and rebuild.
+
+### Send a stream from Rust
+
+On Android, a provider in `rust/` can keep one connection open and send what
+arrives to the page. On iOS and macOS, write the stream in Swift. On Windows,
+the same Rust works in `windows/lib.rs`, without other crates. Linux has no
+streams. The check names a stream that a host refuses.
+
+Declare the stream in `modules/room/module.contract`, with what happens when
+messages arrive faster than the page takes them:
+
+```text
+type Message = { number: number, text: string }
+module:
+  stream messages(room: string): Message lossless(32)
+  async post(text: string) -> unit
+```
+
+| Policy | When the page has not taken the values before |
+|---|---|
+| `lossless(32)` | `send` waits while 32 values wait. On Android one more can be on its way to the page. |
+| `loss-tolerant(32)` | The oldest of 32 waiting values gives way. |
+| `latest-value` | Only the newest value waits. The page takes one for each frame at most. |
+
+In `modules/room/rust/lib.rs`, the function of a stream takes a `Sender`. Return
+soon, because the module’s other calls wait for it, and send the values from a
+thread. This provider reads lines from a server on your computer, which the
+device reaches after `adb reverse tcp:7000 tcp:7000`.
+
+```rust
+use super::api::{Context, Message, MessagesArgs, Operations, PostArgs, Sender};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::{Shutdown, TcpStream},
+    thread,
+};
+
+const SERVER: &str = "127.0.0.1:7000";
+
+#[derive(Default)]
+pub struct Provider {
+    connection: Option<TcpStream>,
+}
+
+impl Operations for Provider {
+    fn messages(
+        &mut self,
+        _: &Context,
+        args: MessagesArgs,
+        sender: Sender<Message>,
+    ) -> Result<(), String> {
+        let connect = || {
+            let mut connection = TcpStream::connect(SERVER)?;
+            writeln!(connection, "join {}", args.room)?;
+            Ok((connection.try_clone()?, connection.try_clone()?, connection))
+        };
+        let (writing, closing, reading) = connect().map_err(|e: std::io::Error| e.to_string())?;
+        self.connection = Some(writing);
+        // The thread waits for the socket, so closing the page has to end that wait.
+        sender.on_close(move || {
+            let _ = closing.shutdown(Shutdown::Both);
+        });
+        thread::spawn(move || {
+            for (index, line) in BufReader::new(reading).lines().enumerate() {
+                let Ok(text) = line else { break };
+                let number = index as f64 + 1.0;
+                if sender.send(Message { number, text }).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn post(&mut self, _: &Context, args: PostArgs) -> Result<(), String> {
+        let connection = self.connection.as_mut().ok_or("no room is open")?;
+        writeln!(connection, "{}", args.text).map_err(|e| e.to_string())
+    }
+}
+```
+
+The page opens the stream as a resource, and other calls of the module run
+while it is open:
+
+```contract
+use messages, post, Message from "local/room"
+
+component App:
+  resource message = messages(room="birds") as shape Message
+  action greet:
+    post(text="hello")
+  view:
+    column:
+      if current(message):
+        text `${message.number}: ${message.text}`
+      button "Say hello" press=greet
+```
+
+When the page closes the resource, or the session ends, `send` fails and each
+function given to `on_close` runs once. `closed()` says whether that has
+happened. The stream ends when the last `Sender` is dropped, also by a panic in
+its thread, and the resource keeps the last value. A stream has failed if it
+ends without a value, if its function returns an `Err`, or if it sends an
+infinite number or NaN.
+
+Android 15 and later
+[restrict the network](https://developer.android.com/about/versions/15/behavior-changes-all#background-network-access)
+of an app that has left the screen. Its sockets close some seconds later, and
+the stream above stays silent from then on. Open it only while the page shows,
+so that it connects again when the user returns:
+
+```contract
+use messages, Message from "local/room"
+
+type Page = { visibilityState: string }
+
+component App:
+  resource page = exactPage() as shape Page
+  resource message = messages(room="birds") when page.visibilityState == "visible" as shape Message else empty()
+  view:
+    column:
+      if current(message):
+        text `${message.number}: ${message.text}`
+```
 
 ### Approve Android library declarations
 
@@ -1530,6 +1748,23 @@ suspend fun start(context: ExactModuleContext): String {
 The service has to call `startForeground` with a notification within a few
 seconds. Each [type](https://developer.android.com/develop/background-work/services/fgs/service-types)
 has its own permission. Google Play asks for the reason that an app uses it.
+
+A service of the type `specialUse` states its use in a
+[`<property>`](https://developer.android.com/develop/background-work/services/fgs/service-types#special-use).
+Write it in the module’s element and in the app’s copy, with the same text:
+
+```xml
+<service android:name="exact.local.recorder.RecorderService"
+         android:exported="false"
+         android:foregroundServiceType="specialUse">
+  <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+            android:value="Records the ride until the user stops it"/>
+</service>
+```
+
+The text cannot be a resource such as `@string/reason` or contain a backslash.
+Exact also accepts this property on a service that a library declares, and no
+other `<property>`.
 
 ### Lock a Gradle library
 
@@ -1835,9 +2070,11 @@ component App:
 ### Share one observation between a list and its count
 
 Resources that read a `latest-value` stream with the same arguments share one
-call of your provider. The list and the count below both ask for every bird, so
-Exact calls `observeDeck` once. A search gives the list a call of its own, and
-the count keeps the first one. The first call ends when neither reads it.
+call of your provider and take each value together. This holds on iOS, macOS,
+tvOS, Android, Windows and the web, and in `exact test`. Linux has no module
+streams. The list and the count below both ask for every bird, so Exact calls
+`observeDeck` once. A search gives the list a call of its own, and the count
+keeps the first one. The first call ends when neither reads it.
 
 Declare the stream in `modules/cards/module.contract`.
 
@@ -1941,13 +2178,16 @@ component App:
         text row
 ```
 
+- The list and the count never show different values of one call, and a
+  resource that waits for them to agree is not closed in between.
 - A resource that joins a running call shows its latest value at once.
 - An error reaches every resource that reads the call. `refresh` then opens a new
   call for the resource that you name.
 - While a call runs, `refresh` replaces it for every resource that reads it. The
   others keep their value until the new call answers.
-- A `lossless(n)` or `loss-tolerant(n)` stream is never shared. On the web, each
-  resource has its own call.
+- A `lossless(n)` or `loss-tolerant(n)` stream is never shared.
+- In a test, one [`answer events`](https://github.com/expo/exact/blob/main/docs/site/pages/testing.md#answer-a-stream)
+  for either resource answers both.
 
 ### Rebuild the Swift adapter with the app
 
@@ -3003,6 +3243,71 @@ The provider reports the selection only. Each element has the bounds of the
 list, because a selected row may have no view. For number keys, declare the
 prop as `int[]` and convert each key to your entity's identifier.
 
+The system can also ask which rows are
+[in a rectangle](https://developer.apple.com/documentation/appintents/appentityuielementscontext/elementsrequest/visible(rect:)).
+Let each row answer for itself. Add a second view to `module.contract`.
+
+```text
+  view article-row:
+    prop article: string
+    prop selected: bool
+```
+
+Let it fill each row. The row itself cannot be positioned, so the view goes
+into a positioned box inside the row.
+
+```contract
+use article-selection, article-row from "local/library"
+
+component App:
+  state articles: string[100] = ["A", "B", "C"]
+  state selected: string[100]? = some([])
+  derive keys = match selected { case some(ids) => ids, case none => [] }
+  view:
+    column position="relative":
+      list virtualized=true bind=selected height=290 estimated-item-height=48:
+        for article in articles key=article:
+          button padding=0:
+            column position="relative" padding=14:
+              text article
+              article-row article=article selected=keys.includes(article) position="absolute" inset=0 pointer-events="none"
+      article-selection keys=keys position="absolute" inset=0 pointer-events="none"
+```
+
+In `Library.swift`, add `Row.tag: Row.factory { _, events in Row(events: events) }`
+to `views`, and this class.
+
+```swift
+/// Each row makes one of these and drops it when the row leaves the list.
+private final class Row: LocalLibrary_ArticleRow {
+  private let anchor = ExactNativeView()
+  override var view: ExactNativeView { anchor }
+
+  override func update(_ props: Props) {
+    guard #available(iOS 18.4, macOS 15.4, *) else { return }
+    let (article, selected) = (props.article, props.selected)
+    anchor.appEntityUIElementProvider = { view, context in
+      let visible = context.requests.contains { request in
+        guard case .visible(let rect) = request else { return false }
+        return rect.intersects(view.bounds)
+      }
+      guard visible else { return [] }
+      return [
+        AppEntityUIElement(
+          identifier: EntityIdentifier(for: ArticleEntity.self, identifier: article),
+          bounds: view.bounds, state: .init(isSelected: selected))
+      ]
+    }
+  }
+}
+```
+
+The rectangle and the bounds are in the coordinates of the row's own view, so
+they stay right when the list scrolls or a row changes its height. The list
+keeps some rows ready outside the screen. They answer only if the rectangle
+reaches them. If the system asks for the selection and a rectangle at once, a
+selected row in the rectangle is in the answer twice, once from each view.
+
 On iOS, `bind` on a list needs a standalone app, so
 [build one from a clone of Exact](https://exact.expo.dev/docs/platforms/ios#build-a-standalone-simulator-app)
 to try this in Simulator. Siri also needs your entity type in the app's App
@@ -3314,6 +3619,78 @@ the [HealthKit entitlement](https://developer.apple.com/documentation/bundlereso
 Enable HealthKit for the App ID and regenerate the provisioning profile
 before signing. Background delivery requires a separate capability.
 
+A Swift provider that uses
+[CloudKit](https://developer.apple.com/documentation/cloudkit) on iOS declares
+`requires device.cloudkit`, and the app adds `"device.cloudkit"` to `grants`.
+This needs no purpose text. The builder requests the CloudKit
+[service](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.icloud-services)
+and one container. Its name is `iCloud.` and the iOS bundle ID, which is
+`app.id` unless `host.ios.bundleId` names another. For another container, name
+it in the app's grant:
+
+```json
+{
+  "packages": ["local/notes-sync"],
+  "grants": ["device.cloudkit iCloud.org.example.shared"]
+}
+```
+
+An app has one CloudKit container. The
+[container environment](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.icloud-container-environment)
+is `Production` in a distribution signature and `Development` in any other.
+Deploy the schema to production in the CloudKit Console before you ship.
+Turn on iCloud for the App ID, assign it the container and
+regenerate the provisioning profile. Signing refuses a profile that does not
+allow the service, the container and the environment. The grant adds no push
+notifications. No other host accepts it: there, select
+a module without the grant, which can reach the container through
+[CloudKit Web Services](https://developer.apple.com/library/archive/documentation/DataManagement/Conceptual/CloudKitWebServicesReference/).
+A new container requires a new native release.
+
+A Swift provider that reads and writes files in an app's
+[iCloud Documents](https://developer.apple.com/documentation/foundation/filemanager/url(forubiquitycontaineridentifier:))
+container on iOS declares `requires device.icloud-documents`. The app grants it,
+and names the container unless it is `iCloud.` and the iOS bundle ID:
+
+```json
+{
+  "packages": ["local/library"],
+  "grants": ["device.icloud-documents iCloud.org.example.reader"],
+  "host": {
+    "ios": {
+      "infoPlist": {
+        "NSUbiquitousContainers": {
+          "iCloud.org.example.reader": {
+            "NSUbiquitousContainerIsDocumentScopePublic": true,
+            "NSUbiquitousContainerName": "Reader",
+            "NSUbiquitousContainerSupportedFolderLevels": "Any"
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+[`NSUbiquitousContainers`](https://developer.apple.com/documentation/bundleresources/information-property-list/nsubiquitouscontainers)
+is optional: it shows the container's `Documents` folder in the Files app. The
+build refuses it for a container that the grant does not name.
+
+The app is signed for the `CloudDocuments` service, the container and its
+environment, which follows the signature as for CloudKit. An app can use both
+grants, with the same container or with two. To see what the build requests, run
+`exact build ios --plan --json` and read `entitlements`. Before you sign, turn
+on iCloud for the App ID, assign it the container and regenerate the
+provisioning profile. Signing refuses a profile that lacks a value, and names
+the container.
+
+In Swift, call `FileManager.default.url(forUbiquityContainerIdentifier:)` off
+the main thread, because it can take a while. It returns `nil` when nobody is
+signed in to iCloud. The provider downloads files and coordinates access to
+them itself. No other host accepts the grant: there, select a module without it,
+which can read a file that the person picks. A new container requires a new
+native release.
+
 A Swift provider that starts its own
 [Live Activity](https://developer.apple.com/documentation/activitykit) on iOS declares
 `requires device.live-activities`, and the app adds `"device.live-activities"` to `grants`.
@@ -3549,13 +3926,21 @@ Adding recording or changing the purpose requires a new binary.
 
 Use a `present` operation for Start. Check the live foreground session with
 `self.context.present(call)` and recheck authorization before starting
-updates. Never start on a scheduled wake or resume after termination.
+updates. Never start on a scheduled wake. After termination, resume only
+a recording that the user started, from
+[`launch()`](#run-a-module-at-launch-on-ios).
 Always authorization is refused. Stop updates on Stop, permission
 revocation and `destroy()`.
 
+Hold a [`CLBackgroundActivitySession`](https://developer.apple.com/documentation/corelocation/clbackgroundactivitysession)
+and read [`CLLocationUpdate.liveUpdates`](https://developer.apple.com/documentation/corelocation/cllocationupdate)
+while recording, as TrackProbe does. iOS then starts the app again if it ends
+the process during a recording. It does not for `startUpdatingLocation()`.
+Both types need `"minimumOS": "17.0"` under `host.ios`.
+
 The mode applies to the whole app. Only the approved recorder should
-enable it. Guard the assignment even when reusing the same Swift source
-in a foreground build. [Core Location terminates the app](https://developer.apple.com/documentation/corelocation/cllocationmanager/allowsbackgroundlocationupdates)
+enable it. With `startUpdatingLocation()`, guard the assignment even when
+reusing the same Swift source in a foreground build. [Core Location terminates the app](https://developer.apple.com/documentation/corelocation/cllocationmanager/allowsbackgroundlocationupdates)
 if the flag is true without the mode. `exact check ios` checks declarations
 and cannot detect every Swift assignment.
 
@@ -3566,8 +3951,47 @@ manager.allowsBackgroundLocationUpdates = modes?.contains("location") == true
 
 Use a bounded `lossless(n)` stream or buffer in the provider when every
 sample matters. Use `loss-tolerant(n)` if dropping samples is acceptable.
-A `latest-value` stream flushes on `CADisplayLink`, which pauses while the
-screen is locked.
+A `latest-value` stream delivers at most one value for each frame of the
+display, and at most ten a second while there are no frames, as when the screen
+is locked.
+
+### Run a module at launch on iOS
+
+A module can rejoin work that outlived the process, such as a recording,
+before a window opens. Declare `requires app.launch` in `module.contract`,
+approve `app.launch` in the app's `grants` and add `launch()` to the module.
+Write the module in Swift, and use one of its operations, streams or views in
+the app, because an unused module is not linked.
+
+```swift
+final class RecorderModule: ExactModule {
+  func launch() {
+    guard UserDefaults.standard.bool(forKey: Track.recording) else { return }
+    if track.manager.authorizationStatus == .authorizedWhenInUse {
+      track.record()
+    } else {
+      track.stop()
+    }
+  }
+}
+```
+
+The app calls `launch()` once for each process, on the main actor, from
+[`application(_:willFinishLaunchingWithOptions:)`](https://developer.apple.com/documentation/uikit/uiapplicationdelegate/application(_:willfinishlaunchingwithoptions:)).
+That includes a launch in the background, where no window may follow. The
+first window takes over the same instance, so its calls and streams reach what
+`launch()` started. Closing that window calls `destroy()`. A later window makes
+a new instance without a call to `launch()`.
+
+Return quickly, because the app's first frame waits for `launch()`. Don't ask
+for a permission there: no window can show the prompt. A module that requires
+the grant and has no `launch()` does not compile. Adding the grant requires a
+new binary. `exact check` refuses a module that requires it on other hosts.
+
+The prebuilt iOS hosts have no launch hook. From an Exact checkout, run
+`exact build ios --sdk simulator` or `exact build ios --sdk device --unsigned`
+without a host pack, which links a standalone app. [Sign a device
+build](#sign-externally) separately.
 
 ## Open a link in the app
 

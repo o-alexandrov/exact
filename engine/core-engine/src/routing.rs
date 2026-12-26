@@ -453,6 +453,13 @@ pub fn checked(routes: RouteLinks) -> RouteLinks {
 impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
     CoreEngine<DATA, EDITS, ROUTES, SELECT>
 {
+    /// Whether a mounted page has changed the presentation it requests since the entries were
+    /// projected. The panes' layout already follows the new request.
+    pub(super) fn requests_changed(&self) -> bool {
+        let changed = |session: &Session<DATA, SELECT>| session.presentation_requests_changed();
+        ROUTES && self.session.as_ref().is_some_and(changed)
+    }
+
     /// Route writes require a URL for the top entry. If the table cannot
     /// spell it here, keep the last URL and entries together so the host
     /// only sees URLs supplied by the table.
@@ -498,6 +505,7 @@ impl<const DATA: bool, const EDITS: bool, const ROUTES: bool, const SELECT: u32>
                 now.follow(*before);
             }
             (self.url, *entries) = (next_url, next);
+            session.presentation_requests_projected();
         }
     }
 

@@ -75,10 +75,11 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     _ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions
   ) {
     let activity = options.userActivities.first
-    let url =
-      options.urlContexts.first?.url.absoluteString ?? activity.flatMap(activityLocation)
     guard let scene = scene as? UIWindowScene else { return }
     let controller = makeWindowScreen(scene)
+    let url =
+      options.urlContexts.first?.url.absoluteString ?? quickActionLocation(controller, options)
+      ?? activity.flatMap(activityLocation)
     let restorable = supportsWindowRestoration(controller)
     let incoming: String?
     if restorable {
@@ -237,6 +238,9 @@ func sheetKeyboardDepth(_ view: SessionView, _ page: CGRect, in content: UIView?
 @MainActor private func refreshWallClock(_: some UIViewController) {}
 @MainActor private func receiveSharedText(_: some UIViewController, foreground: Bool) {}
 @MainActor private func askForMicrophone(_: some UIViewController) {}
+@MainActor private func quickActionLocation(
+  _: some UIViewController, _: UIScene.ConnectionOptions
+) -> String? { nil }
 
 @MainActor private func makeWindowScreen<T: UIScene>(_: T) -> ScreenController {
   ScreenController()
@@ -310,6 +314,8 @@ class ScreenController: WindowScreen {
       view.addSubview(session)
       installAppTransport(self, session)
       installIbexCarrier(self, session)
+      followPage(self, session)
+      adoptLaunchedModules(self, session)
       #if !RESIDENT
         session.open(location, launching: true)
         if i == 0, let activity = restorationActivity {
@@ -616,19 +622,38 @@ class ScreenController: WindowScreen {
 
       override func layoutSubviews() {
         super.layoutSubviews()
+        reportLayout()
+      }
+      private func reportLayout() {
         guard let host else { return }
         sceneContentDidLayoutHook(host, self)
         // Another title or page can change the bar alone. What stands below the page ends with it.
         if host.contentRect.size != host.viewport { host.setNeedsLayout() }
       }
-      // UIKit can move a bar after it has laid out the page.
       override func layoutMarginsDidChange() {
         super.layoutMarginsDidChange()
-        setNeedsLayout()
+        followBar()
       }
       override func safeAreaInsetsDidChange() {
         super.safeAreaInsetsDidChange()
-        setNeedsLayout()
+        followBar()
+      }
+      private var barMoves = 0
+      // UIKit can move a bar after it has laid out the page, so the page lays out again.
+      // During an animated push each of these layouts can expand or shrink a large title once
+      // more, and the pass never ends. Rotation, the most in ordinary use, moves the edges 8
+      // times in one turn of the run loop. After 20, report the last position in the next turn.
+      private func followBar() {
+        if barMoves == 0 {
+          DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let unreported = barMoves > 20 && window != nil
+            barMoves = 0
+            if unreported { reportLayout() }
+          }
+        }
+        barMoves += 1
+        if barMoves <= 20 { setNeedsLayout() }
       }
     #endif
     private func exposedElements(_ read: (SessionView) -> [Any]) -> [Any]? {
@@ -674,6 +699,8 @@ private func keepsViewportHeight(_: some UIView) -> Bool { false }
 @MainActor private func readsKeyboardHeight(_: some UIView) -> Bool { false }
 private func scheduleModalBoundsSyncHook(_: some UIView) {}
 private func installIbexCarrier<S: UIViewController, V: UIView>(_: S, _: V) {}
+@MainActor private func followPage(_: some UIViewController, _: some UIView) {}
+@MainActor private func adoptLaunchedModules(_: some UIViewController, _: some UIView) {}
 private func usesOwnerViewport(_: some UIView) -> Bool { false }
 private func prepareKeyboardHost<S: UIViewController>(_: S) {}
 private func recordKeyboardLayout<S: UIViewController>(_: S, _: CGRect, _: CGFloat?) {}

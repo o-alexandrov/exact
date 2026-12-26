@@ -119,7 +119,7 @@ impl Linked {
         Ok(())
     }
 
-    fn of(
+    pub(super) fn of(
         build: BuildAction<'_>,
         options: Options,
         source: &Path,
@@ -168,7 +168,7 @@ fn hooks(links: &str) -> BTreeSet<&str> {
 }
 
 /// The names and texts of the Swift files, by their longest line.
-type Included = BTreeMap<String, Vec<(String, String)>>;
+pub(super) type Included = BTreeMap<String, Vec<(String, String)>>;
 
 fn files(dir: &str, extension: &str) -> Vec<PathBuf> {
     let (mut dirs, mut found) = (vec![root().join(dir)], Vec::new());

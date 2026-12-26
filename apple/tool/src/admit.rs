@@ -7,7 +7,7 @@ use exact_apple_stamp::classify::{touch_action_refusal, TOUCH_ACTION_HINT};
 pub use exact_apple_stamp::popovers::last_prop;
 use exact_apple_stamp::popovers::{self, all_closed_words, node_scope, single_constant_word};
 use exact_core_link::{self as link, PaintGap, COMPUTED, FILTER_VALUE};
-use exact_core_plan::{AdmissionSite, BindingKey};
+use exact_core_plan::{hosts_spinbutton, AdmissionSite, BindingKey};
 use exact_diag::Range;
 use exact_module_schema::local as modules;
 use exact_plan::{NodesId, NodesRow, Plan};
@@ -86,11 +86,18 @@ pub fn format_refusal_guidance(raw: &str) -> (Option<String>, Option<String>) {
         ("style.scroll_behavior", "Omit `scroll-behavior` on this host. Use `scrollLeft` or `scrollTop` for an immediate update."),
         ("style.backdrop_filter", "use `backgroundMaterial=\"thin\"` (or `\"regular\"` / `\"thick\"` / `\"ultra-thin\"`) for a system material or its translucent fallback"),
         ("list.window-insets", "put padding and gap on the row wrapper inside the virtualized `<list>` rather than `padding`/`gap` directly on `<list>`"),
+        ("value.style.border_style-run", "Give the border of an element inside a paragraph a literal `solid`, `inset` or `none` line style."),
+        ("handlers.hover-event", "Take only `inside: bool` in this action. The web, iOS and macOS send a `HoverEvent`."),
+        ("nodes.image-in-text", "On iOS and macOS an `image` inside a `text` is a literal `symbol:` with a `width` and a `height` in pixels, and takes `color`, a label and no handler. Put any other image beside the `text`."),
         ("handlers.contextmenu-conditional", "AppKit must decide whether to show the text menu before `contextmenu` runs. Move `preventDefault()` before any branch or omit it."),
         ("handlers.event.intersect", "Build a standalone UIKit app for visibility events. For paging, put `reachend=` on a `list virtualized=true` with one direct keyed `for`. To read offsets, put `scroll=` on the scroller."),
         ("handlers.event.resize", "Build a standalone UIKit app to hear the size of an element. For the size of the window, read `exactViewport()`."),
         ("handlers.event.transformgeometry", r#"If you only need the release, remove `transformDragFor` and `transformgeometry`. Put `gesture="photo-transform()"` and `transformrelease=` on the moving element."#),
+        ("handlers.toggle-target", "Only the web and macOS report `toggle` on a popover. Change your state in the action that shows or hides this popover."),
+        ("handlers.swipe-toggle", "Only Android reports `toggle` on a row with swipe actions. Remove it here and change your state in the action of `delete` or of each button."),
         ("handlers.scrolldragstart-target", "attach `scrolldragstart=` to a `scroll` or `list`"),
+        ("handlers.drop-target", "Add `dropAccept` with one type of your app, such as `x-exact/card`. On macOS, `x-exact/file` takes files from Finder."),
+        ("value.prop.dropAccept", "Use one type of your app here, such as `x-exact/card`. On macOS, `x-exact/file` takes files from Finder. Only the web takes other types and lists of them."),
         ("handlers.player-target", "Put this handler on a `video` or an `audio`."),
         ("handlers.picture-target", "Put this handler on a `video`."),
         ("handlers.refresh-target", "attach `refresh=` only on `<scroll>` or `<list>` nodes"),
@@ -211,6 +218,7 @@ fn minute_picker_supported(plan: &Plan, node: &NodesRow) -> bool {
         })
 }
 
+pub const SPINBUTTON_REPAIR: &str = "Write the role on a `column`, `row` or `view` with `tabindex=0` and a `keydown` handler for `ArrowUp` and `ArrowDown`, and without `press`.";
 pub const DATE_TIME_REPAIR: &str =
     "Write literal values as YYYY-MM-DDTHH:mm and put min before max.";
 
@@ -515,14 +523,19 @@ pub fn check_ios_plan(
         ));
     }
     let tier2 = !is_origin && selection::needs_tier2_text(plan);
-    if let Err(finding) = build::check_worlds(app_dir, &manifest.json) {
-        let mut error = app_error(finding.actual, finding.message, finding.expected);
-        error.range = finding.range;
-        refusals.push(error);
+    match build::check_worlds(app_dir, &manifest.json) {
+        Ok((rows, _)) => refusals.extend(
+            build::canvas_refusals(plan, &rows)
+                .into_iter()
+                .map(|message| app_error(Some("surfaces".into()), message, None)),
+        ),
+        Err(finding) => {
+            let mut error = app_error(finding.actual, finding.message, finding.expected);
+            error.range = finding.range;
+            refusals.push(error);
+        }
     }
-    let has_world = manifest.json["worlds"]
-        .as_object()
-        .is_some_and(|worlds| !worlds.is_empty());
+    let has_world = manifest.draws_in_rust();
     let canvas = !has_world && selection::app_drawers_requested(plan, app_dir, false);
     let standalone = !is_origin && !canvas && !has_world;
     if let Err(message) = build::widgets::check(&manifest, plan, standalone) {
@@ -734,7 +747,7 @@ pub fn check_ios_plan(
         tier2,
         exact_core_plan::AdmissionHost::UIKit,
         native_hints.then_some(scene_admission),
-        false,
+        link::Reach::Plan,
         &mut paint_gaps,
     ) {
         reject_if!(collect_product_refusals(plan, &paint_gaps, &mut refusals) => refusals);
@@ -844,6 +857,8 @@ fn paste_refusals(
         ..Default::default()
     })
 }
+
+const CONTROL_REPAIR: &str = "use a styled pressable toggle/control or target `macos` / `web`";
 
 fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
     let mut refusals = Vec::new();
@@ -1006,10 +1021,18 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
                 refuse(
                     format!("host.ios.unpresented-control.{kind_name}"),
                     format!("{host} cannot present a native `{kind_name}` control."),
-                    "use a styled pressable toggle/control or target `macos` / `web`",
+                    CONTROL_REPAIR,
                 );
                 continue;
             }
+        }
+        if canvas && selection::control_kind(plan, &node) == Some(ControlKind::Color) {
+            refuse(
+                "host.ios.unpresented-control.color".into(),
+                "UIKit with Canvas cannot present a native `color` control.".into(),
+                CONTROL_REPAIR,
+            );
+            continue;
         }
         if let Some(ref rb) = role_binding {
             let presented = |role| match role {
@@ -1019,6 +1042,7 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
                         .as_deref()
                         == Some("bottom")
                 }
+                Role::Spinbutton if hosts_spinbutton(plan, &node) => true,
                 Role::Combobox | Role::Slider | Role::Spinbutton => native_role == Some(role),
                 Role::Menu | Role::Menuitem | Role::Menuitemradio | Role::Menuitemcheckbox => {
                     role.presented(Host::Uikit) && popovers.menus.contains(&node_id)
@@ -1030,7 +1054,13 @@ fn inspect_scene(plan: &Plan, canvas: bool, has_world: bool) -> SceneAdmission {
                     Ok(Some(role)) if !presented(role) => {
                         let name = role.name();
                         let key = format!("host.ios.unpresented-role.{name}");
-                        if !rb.written && role == Role::Paragraph {
+                        if role == Role::Spinbutton {
+                            refuse(
+                                key,
+                                "UIKit cannot adjust this `role=\"spinbutton\"`.".into(),
+                                SPINBUTTON_REPAIR,
+                            );
+                        } else if !rb.written && role == Role::Paragraph {
                             refuse(
                                 key,
                                 "UIKit cannot present the `paragraph` role implied by `p`.".into(),

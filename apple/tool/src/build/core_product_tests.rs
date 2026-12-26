@@ -341,7 +341,9 @@ fn dynamic_recipe_is_isolated_from_per_app_core_products() {
         "exact_slider_neutral",
         "exact_arrangement",
         "exact_date_input",
+        "exact_color_input",
         "exact_wall_clock",
+        "exact_page",
         "exact_live_options",
     ] {
         assert_eq!(flags.matches(&format!("'{cfg}'")).count(), 1, "{flags}");
@@ -818,7 +820,12 @@ fn register(
     (header, registry)
 }
 
-fn registered_product(plan: &exact_plan::Plan, own: Own, hints: bool, admission: bool) -> Selected {
+pub(in crate::build) fn registered_product(
+    plan: &exact_plan::Plan,
+    own: Own,
+    hints: bool,
+    admission: bool,
+) -> Selected {
     let mut product = Selected::of(&BuildAction::LinkOwn(own));
     register(&mut product, plan, false, hints, admission, ("", ""));
     product
@@ -947,15 +954,17 @@ fn a_separator_that_stops_a_key_selects_the_route_at_runtime() {
 fn bar_menu_reader_only_enters_selected_products() {
     let mut own = Selected::of(&BuildAction::LinkOwn(Own::Core));
     for enabled in [false, true] {
-        own.config.bar_menus = enabled;
+        own.config.uikit.bar_menus = enabled;
         own.config.header_default = enabled;
-        own.config.leading_titles = !enabled;
+        own.config.uikit.leading_titles = !enabled;
+        own.config.title_segments = enabled;
         let plan = own.ios_plan(false, ("rust-native", "aarch64-apple-ios", "session"), true);
         let args = core_archive_recipe("out", &plan, Some("links.rs")).unwrap();
         let selected = |flag: &str| args.iter().any(|arg| arg.contains(flag));
         assert_eq!(selected("exact_header_default"), enabled);
         assert_eq!(selected("exact_bar_menus"), enabled);
         assert_eq!(selected("exact_leading_titles"), !enabled);
+        assert_eq!(selected("exact_title_segments"), enabled);
     }
 }
 
@@ -1017,6 +1026,45 @@ fn date_picker_selects_the_scene_reader_only_in_products_that_present_dates() {
 }
 
 #[test]
+fn a_color_well_links_only_with_a_color_input() {
+    let dir = tempfile::tempdir().unwrap();
+    for (kind, reloadable, expected) in [
+        ("color", false, true),
+        ("email", false, false),
+        ("email", true, true),
+    ] {
+        let source =
+            format!("component App:\n  view:\n    input type=\"{kind}\" aria-label=\"Tint\"\n");
+        let app = contract::compile(&source).unwrap();
+        let mut sources = Vec::new();
+        let mut own = Selected::of(&BuildAction::LinkOwn(Own::Core));
+        let hosts = swift_link::select_opt_in_hosts(
+            &app,
+            dir.path(),
+            false,
+            reloadable,
+            false,
+            &mut sources,
+            &own,
+        )
+        .unwrap();
+        for file in ["ColorWell.swift", "ColorChoice.swift", "PickerButton.swift"] {
+            let linked = sources.iter().any(|p| p.ends_with(file));
+            assert_eq!(linked, expected, "{kind} {file}");
+        }
+        assert_eq!(crate::selection::native(&app, "Field"), kind == "email");
+        own.config.color_well = hosts.color_well;
+        let plan = own.ios_plan(false, ("rust-native", "aarch64-apple-ios", "session"), true);
+        let args = core_archive_recipe("out", &plan, Some("links.rs")).unwrap();
+        assert_eq!(
+            args.join(" ").contains("exact_color_input"),
+            expected,
+            "{kind}"
+        );
+    }
+}
+
+#[test]
 fn standalone_wall_clock_selects_preferences_only_with_catalogs() {
     let hello = contract::compile_path(&root().join("apps/hello/app.contract")).unwrap();
     let viewport = contract::compile(
@@ -1045,24 +1093,12 @@ component App:
 "#,
     )
     .unwrap();
-    let live = contract::compile(
-        r#"source title() -> string:
-  url "https://rooms.example/title"
-  live
-component App:
-  resource room = title()
-  view:
-    text room
-"#,
-    )
-    .unwrap();
     let catalog =
         contract::compile_path(&root().join("semantics/corpus/localized/texts.contract")).unwrap();
     for (app, selected) in [
         (&hello, false),
         (&viewport, false),
         (&wall, true),
-        (&live, true),
         (&place, true),
         (&catalog, true),
     ] {

@@ -1,35 +1,303 @@
-# Recipe: a GPU module (a canvas drawn in Rust)
+# Recipe: a canvas that you draw with the GPU
 
-Custom Rust GPU rendering lives on the `gpu/` and `game/` track (`gpu/README.md`):
-`exact-gpu-device` defines the typed GPU command records and wire codec, and
-`gpu/metal`, `gpu/vulkan`, `gpu/ring`, and `gpu/wgpu` execute them across
-Apple, Android, and WebGPU without pulling `gpu/` into UI-only apps (`P9`).
+An app can draw a `canvas` in Rust with its own WGSL shaders: a meter, a waveform, a
+terminal. You write a type that implements `Surface` and name it in `app.json`. The build
+compiles the shaders and links the type into the app.
 
-A `canvas surface=name(…)` in Contract binds a host surface to a registered
-renderer. For in-tree GPU/game worlds (`game/fixtures/plant-life`,
-`game/fixtures/vector-swarm`, `apps/plant-life`, `apps/vector-swarm`), author
-the world and shader pipeline in Rust under the app's workspace and register
-its surfaces on the app's GPU module.
+macOS and
+[standalone iOS builds](../../../../docs/site/pages/platforms/ios.md#build-a-standalone-simulator-app)
+have this today. `exact check` refuses `surfaces` for Android, the web,
+Linux and Windows. The trait may still change until an example terminal is built on it.
 
-```sh
-# Check the standalone GPU workspace (device codec, lifecycle, and wgpu executor):
-cargo test --manifest-path gpu/Cargo.toml
-cargo build --manifest-path gpu/Cargo.toml -p exact-gpu-wgpu --target wasm32-unknown-unknown
+For a game with a simulation, use `worlds` and the [game guide](../../../../game/GUIDE.md).
+
+## The files
+
+[`apps/surface-meter`](../../../../apps/surface-meter) is a whole app: a bar whose width
+follows a number that the canvas passes. `app.json` names the crate and the type for each
+canvas surface:
+
+```json
+{ "app": { "id": "org.example.meter", "name": "Meter" }, "surfaces": { "meter": "meter_view::Meter" } }
 ```
 
-For apps embedding a custom GPU surface crate beside `app.contract`:
-
-1. Keep the app's Contract UI thin (`canvas surface=clear() width=200 height=120 testId="sky"`)
-   and check it with `exact check app.contract`.
-2. Build and test the Rust GPU crate with `cargo test` (and `wasm32-unknown-unknown`
-   for web portability), then build the app target with `exact build web`,
-   `exact build macos`, `exact build ios`, or `exact build android`.
-
-Example surface placement in Contract:
+The Contract places the canvas, passes it the level and counts the taps that it reports:
 
 ```text
-canvas surface=clear() width=200 height=120 testId="sky"
+component MeterApp:
+  state level = 0.4
+  state taps = 0
+
+  action set(next: number):
+    level = next
+  action heard(message: string):
+    taps = taps + 1
+
+  view:
+    column gap=12:
+      canvas surface=meter(level=level) message=heard width=320 height=48 aria-label="Input level"
+      button press=set(0.75) min-height=44:
+        text "High"
+      text `Taps ${taps}`
 ```
 
-See `gpu/README.md` for the `exact-gpu-device` wire contract, upload belt,
-baked shader keys (`gpu/bake`), and hardware acceptance checks.
+`Cargo.toml` beside `app.json` is the crate itself, as here, or lists the crate as a path
+dependency. `exact-gpu-surface` is a path into your Exact checkout.
+
+```toml
+[package]
+name = "meter-view"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+exact-gpu-surface = { path = "../exact/gpu/surface" }
+```
+
+`src/lib.rs` draws, and `src/bar.wgsl` holds the `corner` and `fill` shaders:
+
+```rust
+use exact_gpu_surface::*;
+
+pub struct Meter {
+    level: f32,
+    bar: Option<VertexBuffer>,
+}
+
+impl Surface for Meter {
+    const ARGS: &'static [Arg] = &[Arg::number("level")];
+    const PIPELINES: &'static [Pipeline] = &[Pipeline {
+        wgsl: wgsl!("bar.wgsl"),
+        vertex: "corner",
+        fragment: "fill",
+        instance: &[VertexFormat::Float32x4, VertexFormat::Unorm8x4],
+        bindings: &[],
+        topology: Topology::TriangleStrip,
+        blend: Blend::Over,
+    }];
+
+    fn new(_cx: &mut Cx) -> Result<Self, Refusal> {
+        Ok(Self { level: 0.0, bar: None })
+    }
+
+    fn device(&mut self, gpu: &mut Gpu<'_>) -> Result<(), Refusal> {
+        self.bar = Some(gpu.vertex_buffer(20)?);
+        Ok(())
+    }
+
+    fn args(&mut self, args: &Args, _cx: &mut Cx) -> Result<(), Refusal> {
+        self.level = args.number("level")? as f32;
+        Ok(())
+    }
+
+    fn input(&mut self, input: Input<'_>, cx: &mut Cx) {
+        match input {
+            Input::Pointer(p) if p.phase == Phase::Down => {
+                // A tap that finds the queue full is not worth waiting for.
+                let _ = cx.send("tap");
+            }
+            _ => {}
+        }
+    }
+
+    fn draw(&mut self, _view: &View, gpu: &mut Gpu<'_>) -> Result<Next, Refusal> {
+        let bar = self.bar.ok_or("device runs before draw")?;
+        // The corners in clip space, then the colour.
+        let mut one = Vec::with_capacity(20);
+        for edge in [-1.0, -1.0, self.level * 2.0 - 1.0, 1.0] {
+            one.extend(edge.to_le_bytes());
+        }
+        one.extend([40, 180, 90, 255]);
+        gpu.write(bar, 0, &one)?;
+        gpu.pass([0.8, 0.8, 0.8, 1.0], |pass| {
+            pass.pipeline(0);
+            pass.vertices(bar);
+            pass.draw(4, 1);
+        })?;
+        Ok(Next::Rest)
+    }
+}
+```
+
+Run `exact check macos`, then `exact build macos`. For iOS, build from your Exact checkout,
+because `exact dev ios` and `exact build ios` use a host that cannot link your crate:
+
+```sh
+cargo run --locked -p exact-apple-tool --bin exact-apple-tool -- build simulator core development --app ../meter/app.contract
+```
+
+## When each method runs
+
+| Item | When |
+|---|---|
+| `ARGS`, `PIPELINES` | The build reads them, checks each `canvas` and compiles each shader. Declare the same lists for every target. |
+| `new(cx)` | Once each time the canvas is mounted. There is no GPU yet. |
+| `device(gpu)` | Before the first `draw`, and again after the system takes the GPU away. Make every buffer and texture here. |
+| `args(args, cx)` | Before the first `draw`, and when an argument changed. Values that changed again before a frame are skipped. |
+| `input(input, cx)` | For each pointer event, key, focus change and message. |
+| `draw(view, gpu)` | Once after new arguments, an input, a resize or a wake, and when the last `draw` asked for it. |
+
+`draw` returns `Next::Rest` to wait for the next event, `Next::At(time)` to draw at a time on
+`view.time`'s clock, or `Next::Frame` to draw at the display's next update, up to 120 Hz.
+Return `Rest` when nothing moves: a surface at rest does no work. If `draw` calls no `gpu.pass`,
+the picture stays as it is.
+
+Give `gpu.pass` an opaque colour. The canvas does not show what is behind it, so transparent
+parts of a picture can come out black.
+
+All methods run on the surface's own thread. The state lives as long as the `canvas` node,
+including while it is hidden, and nothing saves it.
+
+An `Err` ends the surface and leaves the rest of the app running. The reason goes to the action
+that `error=` names on the `canvas`, to the system log on iOS and to standard error on macOS:
+
+```text
+canvas surface=meter(level=level) message=heard error=failed width=320 height=48
+```
+
+`failed` takes the reason as a string. The canvas stays as it is; remove it and add it again to
+start a new surface.
+
+## Draw when your own data arrives
+
+A crate that reads a socket keeps the bytes to itself and wakes the surface. Give the thread
+that reads a waker from `new`:
+
+```rust
+let waker = cx.waker();
+std::thread::spawn(move || {
+    // Store the new data where `draw` reads it, then ask for a frame.
+    waker.wake();
+});
+```
+
+Many wakes before a frame give one `draw`. A wake during a `draw` gives one more, and a wake
+after the canvas is gone does nothing.
+
+## Draw a grid of text
+
+`exact-gpu-cells` draws a terminal's or an editor's cells, so that you write no shader for
+them. Add it beside `exact-gpu-surface`, from `gpu/cells` in your Exact checkout. The
+surface lists the grid's pipelines, uploads what changed and paints it in its pass:
+
+```rust
+use exact_gpu_cells::{Cell, Cursor, Grid, PIPELINES, Shape};
+use exact_gpu_surface::*;
+
+pub struct Terminal {
+    grid: Grid,
+    face: Face,
+}
+
+impl Terminal {
+    fn fill(&mut self) {
+        let cells: Vec<Cell> = "$ ls".chars().map(|c| Cell {
+            glyph: c.into(),
+            foreground: [220, 220, 220, 255],
+            ..Cell::default()
+        }).collect();
+        self.grid.set(0, 0, &cells);
+        self.grid.cursor = Some(Cursor {
+            row: 0,
+            column: cells.len(),
+            shape: Shape::Block,
+            blinks: true,
+            color: [220, 220, 220, 255],
+        });
+    }
+}
+
+impl Surface for Terminal {
+    const PIPELINES: &'static [Pipeline] = &PIPELINES;
+
+    fn new(_cx: &mut Cx) -> Result<Self, Refusal> {
+        let mut terminal = Self { grid: Grid::new(80, 24), face: Face };
+        terminal.fill();
+        Ok(terminal)
+    }
+
+    fn device(&mut self, _gpu: &mut Gpu<'_>) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    fn draw(&mut self, view: &View, gpu: &mut Gpu<'_>) -> Result<Next, Refusal> {
+        let mut next = self.grid.upload(view, gpu, &mut self.face)?;
+        // The first upload measures the font, which says how many cells fit.
+        let [width, height] = self.grid.cell().ok_or("upload measures the font")?;
+        let [columns, rows] = [view.size[0] / width, view.size[1] / height].map(|n| n.max(1) as usize);
+        if [columns, rows] != [self.grid.columns(), self.grid.rows()] {
+            self.grid.resize(columns, rows);
+            self.fill();
+            next = self.grid.upload(view, gpu, &mut self.face)?;
+        }
+        gpu.pass([0.0, 0.0, 0.0, 1.0], |pass| self.grid.paint(pass))?;
+        Ok(next)
+    }
+}
+```
+
+`Face` is your own type that implements `Glyphs`: it measures a monospaced font and draws one
+character into a bitmap. Exact does not supply one yet.
+
+- **Your own shaders:** to draw them in the same pass, list `PIPELINES[0]` and `PIPELINES[1]` next to
+  each other among your pipelines, and set `grid.first` to the place of the first.
+- **New output:** call `grid.scroll(1)` and then `grid.set` for the last row. That uploads one
+  row, whatever the size of the grid.
+- **Smooth scrolling:** set `grid.offset` in pixels, and give the grid one row more than fits.
+- **Style:** `Cell::flags` takes the bits of `cell_flag`: bold, faint, italic, underline, strike,
+  reverse and wide. A wide character also covers the next cell.
+- **Emoji and accents:** `grid.cluster(text)` gives the glyph number for several `char`s that
+  a reader sees as one.
+- **Box and block characters** (U+2500 to U+259F) need no font. The grid draws them so that
+  they join.
+
+## Talk to the app
+
+| Direction | With | What it is for |
+|---|---|---|
+| In | `surface=meter(level=level)` | A setting. `ARGS` declares each argument as `Arg::number` or `Arg::string`, and the `canvas` passes all of them by name. |
+| In | `postMessage(text, "meter")` | An event, which arrives as `Input::Message`. Send it once the canvas is on the screen; a message sent earlier is dropped. |
+| Out | `cx.send(text)` | An event. Each text runs the action that `message=` names, in the order sent. |
+| Out | `cx.publish(json)` | The current state: one JSON object of up to 64 KiB, which `exactSurface("meter")` reads. The app sees the newest object. |
+
+`cx.send` never waits for the app. Up to 64 messages and 64 KiB can wait together; `send` answers
+`Err(Full)` for one more. Keep large data, such as a terminal's output, in your crate, and send
+small events such as a new title or an ended session.
+
+A surface hears one pointer, physical keys and focus.
+
+Mount one of these canvases at a time. Two at once have not been measured.
+
+## Test without a GPU
+
+`Stage` runs the surface in `cargo test` with a clock that the test moves. It checks each
+frame as a device would and keeps its commands:
+
+```rust
+#[test]
+fn a_new_level_moves_the_bar_once() {
+    let level = |level| Args::default().with_number("level", level);
+    let mut stage = Stage::<Meter>::new().unwrap();
+    stage.args(&level(0.25)).unwrap();
+    stage.run(Duration::from_secs(1)).unwrap();
+    stage.args(&level(0.75)).unwrap();
+    stage.run(Duration::from_secs(60)).unwrap();
+    assert_eq!(stage.frames().len(), 2);
+}
+```
+
+`stage.message()` takes the oldest message that the surface sent. Call `stage.lose()` to check
+that `device` makes everything again.
+
+## When the build refuses
+
+| Message | What to do |
+|---|---|
+| `surface "terminal" has no drawer. …` | Add the canvas's name to `surfaces`. |
+| `"terminal" is in "surfaces" and in "worlds". Keep one.` | Remove one of the two keys. |
+| `surface "garden" raises no error. …` | Remove `error=`. Only a canvas under `surfaces` raises it. |
+| `surface terminal takes frame and font, not fnt.` | Correct the name, or declare it in `ARGS`. |
+| `surface terminal takes font as a number, not a string.` | Pass a number, or declare `Arg::string`. |
+| `terminal_view must also build on this machine, which bakes its shaders. …` | Move device-only dependencies under `[target.…dependencies]`. |
+| `terminal_view PIPELINES[0], cells.wgsl:14: …` | Fix the shader at that line. |
+| `Declare this shader in PIPELINES. …` | Move a shader made with raw commands into `PIPELINES`. An app holds no WGSL. |

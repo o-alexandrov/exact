@@ -5,6 +5,8 @@ use std::rc::Rc;
 
 #[path = "cold_and_general/baseline_rows.rs"]
 mod baseline_rows;
+#[path = "cold_and_general/block_items.rs"]
+mod block_items;
 #[path = "cold_and_general/calculations.rs"]
 mod calculations;
 #[path = "cold_and_general/captions.rs"]
@@ -13,12 +15,16 @@ mod captions;
 mod column_items;
 #[path = "cold_and_general/flex_bases.rs"]
 mod flex_bases;
+#[path = "cold_and_general/flex_order.rs"]
+mod flex_order;
 #[path = "cold_and_general/floats.rs"]
 mod floats;
 #[path = "cold_and_general/grid_heights.rs"]
 mod grid_heights;
 #[path = "cold_and_general/grid_placement.rs"]
 mod grid_placement;
+#[path = "cold_and_general/image_widths.rs"]
+mod image_widths;
 #[path = "cold_and_general/implicit_column.rs"]
 mod implicit_column;
 #[path = "cold_and_general/keyword_heights.rs"]

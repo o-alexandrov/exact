@@ -7,6 +7,7 @@ impl Helper {
             Helper::CountScalars => ("$scalars", "Array.from(slug).length"),
             Helper::Slice => ("$slice", "slug.slice(0, 1)"),
             Helper::FirstGraphemes => ("$graphemes", "firstGraphemes(slug, 1)"),
+            Helper::Locale => ("$locale", "canonicalLocale(slug)"),
             Helper::Number => ("$num", "parseNumber(slug)"),
             Helper::Parsed => ("$parsed", "parseNumber(Row(text=slug).text)"),
             Helper::MsunNotice | Helper::Trig | Helper::High | Helper::ExpKernel => return None,
@@ -18,6 +19,7 @@ impl Helper {
             Helper::Sin => ("$sin", "sin(count)"),
             Helper::Cos => ("$cos", "cos(count)"),
             Helper::Fixed => ("$fixed", "count.toFixed(2)"),
+            Helper::Units => ("$units", "formatDecimal(count, 2)"),
             Helper::Decimal => ("$decimal", r#"formatNumber(count, "decimal")"#),
             Helper::Styled => ("$styled", r#"formatNumber(count, "percent")"#),
             // A development page alone reaches it.
@@ -42,7 +44,10 @@ impl Helper {
             | Helper::LocalForm
             | Helper::LocalFileSize
             | Helper::Elapsed
-            | Helper::LocalDuration => return None,
+            | Helper::LocalDuration
+            | Helper::Relative
+            | Helper::LocalRelativeTime => return None,
+            Helper::RelativeTime => ("$relativeTime", "relativeTime(count)"),
             Helper::Duration => ("$duration", r#"formatDuration(count, "short")"#),
             Helper::FileSize => ("$fileSize", r#"formatNumber(count, "file")"#),
             Helper::Month => ("$date", r#"formatDate(slug, 0, "month-short")"#),

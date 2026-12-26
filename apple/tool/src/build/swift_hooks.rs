@@ -299,12 +299,19 @@ pub(super) struct SwiftHooks {
     pub spaced_fields: bool,
     pub field_input: bool,
     pub field_keys: bool,
+    pub key_releases: bool,
+    /// A canvas opens the software keyboard.
+    pub canvas_keyboard: bool,
     pub shortcuts: bool,
     pub press_detail: bool,
     pub popover_side: bool,
     pub popover_anchor: bool,
     pub background_layers: bool,
     pub menu_commands: bool,
+    /// The page lists rows in the menu of the app's icon.
+    pub icon_rows: bool,
+    /// `host.ios.infoPlist` gives that menu items of its own.
+    pub icon_items: bool,
     pub button_hints: bool,
     pub textarea: bool,
     pub field_selection: bool,
@@ -319,12 +326,17 @@ pub(super) struct SwiftHooks {
     pub atom_checks: bool,
     pub field_atom_checks: bool,
     pub atom_press_checks: bool,
+    pub run_checks: bool,
+    pub selected_run_checks: bool,
+    /// A label can own the selection of its paragraph.
+    pub selected_labels: bool,
     pub growing_textarea: bool,
     pub markdown: bool,
     pub native_hints: bool,
     pub vectors: bool,
     /// The system colours that the drawings name, as their records number them.
     pub vector_colours: std::collections::BTreeSet<u8>,
+    pub vector_motion: bool,
     /// The system colours that the backgrounds of boxes name.
     pub background_colours: std::collections::BTreeSet<u8>,
     pub hrefs: bool,
@@ -352,6 +364,7 @@ pub(super) struct SwiftHooks {
     pub live_options: bool,
     pub slider: bool,
     pub stepper: bool,
+    pub color_well: bool,
     pub slider_text: bool,
     pub slider_neutral: bool,
     pub switch_control: bool,
@@ -418,6 +431,8 @@ pub(super) struct SwiftHooks {
     pub worlds: bool,
     pub world_selector: String,
     pub contact_surfaces: Vec<String>,
+    pub surfaces: bool,
+    pub surface_events: bool,
     pub sdui: bool,
     pub canvas_field_events: bool,
     pub resident: bool,
@@ -563,6 +578,8 @@ impl SwiftHooks {
             atom_checks, "atoms", "AtomChecks";
             field_atom_checks, "field-atoms", "FieldAtomChecks";
             atom_press_checks, "press-atoms", "AtomPressChecks";
+            run_checks, "runs", "RunChecks";
+            selected_run_checks, "selected-runs", "SelectedRunChecks";
             fields_acceptance, "fields", "FieldChecks";
             image_acceptance, "image", "ImageProductChecks";
             list_acceptance, "list", "ListChecks";
@@ -731,7 +748,8 @@ struct HistoryPop {
             let attribute = swift(controls, "", "@inline(__always) ");
             let inline = swift(controls, " && !(view is InlineLabel)", "");
             let menu = swift(menu_interactions, " && !hasMenuInteraction(view)", "");
-            writeln!(out, "  {attribute}func isNonInteractiveTextView(_ view: UIView) -> Bool {{ view is UILabel{inline}{menu} }}").unwrap();
+            let selection = swift(self.selected_labels, " && !showsSelection(view)", "");
+            writeln!(out, "  {attribute}func isNonInteractiveTextView(_ view: UIView) -> Bool {{ view is UILabel{inline}{menu}{selection} }}").unwrap();
         }
         let bench = self.tier2_text && self.tier2_stress_lab;
         methods! { out;
@@ -751,7 +769,7 @@ struct HistoryPop {
                 self.appearance, "reorderPaintLayer(_ id: UInt32) -> CALayer?" => self.paint_layer(), "nil";
             }
             swift_sources! { out;
-                self.row_recycle => ["  @MainActor func reorderEnqueueScroll(_ scroll: UIScrollView, interactive: Bool) { enqueueReorderAutoScroll(scroll, interactive: interactive) }\n"]
+                self.row_recycle => ["  @MainActor func reorderEnqueueScroll(_ scroll: UIScrollView, interactive: Bool) { enqueueAutoScroll(scroll, interactive: interactive) }\n"]
                     else "  @inline(__always) func reorderEnqueueScroll(_ scroll: UIScrollView, interactive: Bool) {}\n";
                 self.gesture_commits => [r#"  @MainActor var gestureCommit: ((UInt64, UInt32, String) -> Void)? {
     { [weak self] node, wire, payload in self?.dispatchGestureCommit(node, wire, payload) }
@@ -802,9 +820,10 @@ struct HistoryPop {
             self.images, "refreshImages()";
             self.hover, "updateHover(_ view: UIView, _ node: ExactSceneNode)";
             self.visual_effects, "applyNativeAppearances(_ touched: Set<UInt32>, _ gates: Set<UInt32>)";
-            self.shortcuts, "updateShortcutMenu(_ revision: Revision, _ whole: Bool, _ generations: [UInt32], _ rootsChanged: Bool, _ reordered: [UInt32])" =>
-                swift(self.menu_commands, "updatePlacedCommands(self, revision, whole || rootsChanged || !reordered.isEmpty || !generations.isEmpty)",
-                    "if whole || !generations.isEmpty || revision.tableMask & (1 << SceneTable.shortcut.rawValue) != 0, usesShortcutMenu { UIMenuSystem.main.setNeedsRebuild() }");
+            self.shortcuts || self.icon_rows, "updateShortcutMenu(_ revision: Revision, _ whole: Bool, _ generations: [UInt32], _ rootsChanged: Bool, _ reordered: [UInt32])" =>
+                &[swift(self.menu_commands, "updatePlacedCommands(self, revision, whole || rootsChanged || !reordered.isEmpty || !generations.isEmpty)",
+                    swift(self.shortcuts, "if whole || !generations.isEmpty || revision.tableMask & (1 << SceneTable.shortcut.rawValue) != 0, usesShortcutMenu { UIMenuSystem.main.setNeedsRebuild() }", "")),
+                  swift(self.icon_rows, "\n    updateIconMenu(self, revision, whole)\n ", "")].concat();
             self.document_head, "presentDocumentTitle()";
             self.document_head, "updateDocumentTitle(contextChanged: Bool, revision: Revision)";
             self.accessibility, "presentAccess(_ view: UIView, _ id: UInt32, inert: @autoclosure () -> Bool? = nil)";
@@ -834,6 +853,8 @@ struct HistoryPop {
             self.scroll && self.viewport, "rememberFloatingSearch(_ field: UITextField)";
             self.scene_admission_acceptance && self.viewport, "captureViewportFrame(_ revision: UInt64)";
         }
+        // A page can hear keys without a field.
+        out.when(self.field_keys && !self.key_releases, "  @inline(__always) func releaseKey(_ node: UInt32, _ generation: UInt32, _ record: @autoclosure () -> String) {}\n  @inline(__always) static func releaseKeysWhenInactive(_ window: KeyWindow) -> NSObjectProtocol? { nil }\n");
         if self.field {
             out.when(!self.spaced_fields, "  @inline(__always) func applyFieldSpacing(_ field: UITextField, _ id: UInt32) {}\n");
             let _ = writeln!(
@@ -860,7 +881,8 @@ struct HistoryPop {
     runPosted(activation: true)
   "#);
             }
-            out.when(self.field_keys, "  func clearTextInputHeldKeys(_ id: UInt32) { heldKeys = heldKeys.filter { $0.value != id } }\n");
+            // The release still belongs to a field that loses its focus while the key is down.
+            out.when(self.field_keys && !self.key_releases, "  func clearTextInputHeldKeys(_ id: UInt32) { heldKeys = heldKeys.filter { $0.value.node != id } }\n");
             if self.development {
                 out.push_str("  func clearTextInputPrivateCapture(_ id: UInt32) { privateFieldCaptures.remove(id) }\n");
                 swift_sources! { out;

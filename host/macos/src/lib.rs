@@ -13,6 +13,7 @@ mod document;
 mod launch;
 pub mod links;
 mod links_desktop;
+mod links_menus;
 mod links_optional;
 mod links_router;
 mod links_window;
@@ -154,6 +155,9 @@ pub struct MacosAppConfig {
     /// In a mixed app only these calls run in the native store.
     #[serde(default)]
     pub store_sources: Vec<String>,
+    /// Link every expression for signed updates. The build sets it, not `app.json` alone.
+    #[serde(skip)]
+    pub any_expression: bool,
     #[serde(default)]
     pub transport_security: TransportSecurity,
     /// Literal keys from `host.macos.infoPlist`.
@@ -294,6 +298,8 @@ impl MacosAppConfig {
                 })?;
             }
         }
+        reject_if!(macos.get("mcpHttp").is_some() && !config.store =>
+            "host.macos.mcpHttp requires host.macos.store. Supply a store.rs that opens LocalMcpHttp or remove mcpHttp.");
         if let Some(exceptions) = macos.get("appTransportSecurity") {
             config.transport_security = TransportSecurity::deserialize(exceptions)
                 .map_err(|e| format!("invalid host.macos.appTransportSecurity: {e}"))?;
@@ -343,6 +349,7 @@ impl MacosAppConfig {
             mcp_relay: false,
             rust_package: None,
             store_sources: Vec::new(),
+            any_expression: false,
             transport_security: TransportSecurity::default(),
             info_keys: BTreeMap::new(),
             launch: Vec::new(),

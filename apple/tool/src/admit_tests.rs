@@ -945,13 +945,56 @@ component App:
         ("action=\"hide\"", "action=\"show\""),
         ("press=save ", ""),
         ("button popovertarget=", "button press=save popovertarget="),
-        ("text trip", "text trip\n                    text \"Other\""),
+        (
+            "text trip",
+            "text trip\n                    text \"Other\"\n                    text \"More\"",
+        ),
     ] {
         let (dir, plan) = compile_ios_plan(&source.replace(from, to));
         assert!(
             admit_ios_plan(&plan, dir.path(), false).is_err(),
             "{from} -> {to}"
         );
+    }
+}
+
+#[test]
+fn an_own_spinbutton_needs_the_focus_and_the_arrow_keys() {
+    let spinbutton = r#"role="spinbutton""#;
+    let choice = r#"role=(on ? "spinbutton" : "group")"#;
+    for (role, attributes, admitted) in [
+        (spinbutton, "tabindex=0 keydown=adjust", true),
+        (choice, "tabindex=0 keydown=adjust", true),
+        (spinbutton, "keydown=adjust", false),
+        (choice, "tabindex=0", false),
+        (spinbutton, "tabindex=0 keydown=adjust press=reset", false),
+    ] {
+        let (dir, plan) = compile_ios_plan(&format!(
+            r#"component App:
+  state on = true
+  state quantity = 1
+  action adjust(key: string):
+    quantity = key == "ArrowUp" ? quantity + 1 : quantity - 1
+  action reset:
+    on = !on
+  view:
+    column {role} {attributes} aria-label="Boxes" aria-valuenow=quantity:
+      text `${{quantity}}`
+"#
+        ));
+        let refused = admit_ios_plan(&plan, dir.path(), false)
+            .err()
+            .unwrap_or_default();
+        assert_eq!(
+            refused.is_empty(),
+            admitted,
+            "{role} {attributes}: {refused:?}"
+        );
+        for refusal in refused {
+            let key = refusal.key.as_deref();
+            assert_eq!(key, Some("host.ios.unpresented-role.spinbutton"));
+            assert_eq!(refusal.guidance.as_deref(), Some(SPINBUTTON_REPAIR));
+        }
     }
 }
 
@@ -1025,6 +1068,17 @@ fn a_stepper_needs_no_slider_and_a_slider_brings_no_stepper() {
         assert_eq!(crate::selection::stepper(&plan, false, false), steps);
         assert_eq!(crate::selection::slider(&plan, false, false), slides);
     }
+}
+
+#[test]
+fn a_color_input_needs_the_native_well() {
+    let (dir, plan) =
+        compile_ios_plan("component App:\n  view:\n    input type=\"color\" aria-label=\"Tint\"\n");
+    admit_ios_plan(&plan, dir.path(), false).unwrap();
+    check_ios_plan(&plan, dir.path(), false, false).unwrap();
+    let canvas = inspect_scene(&plan, true, false).refusals;
+    let keys: Vec<_> = canvas.iter().filter_map(|r| r.key.as_deref()).collect();
+    assert_eq!(keys, ["host.ios.unpresented-control.color"]);
 }
 
 #[test]

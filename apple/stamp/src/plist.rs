@@ -3,6 +3,7 @@
 
 use crate::host_manifest::{RequiredPrivacyApi, SdkMetadata};
 use crate::{SdkTarget, StampError};
+use exact_module_schema::local::ios_entitlements;
 pub use exact_module_schema::{local::info_keys, Target};
 use exact_plan::Plan;
 use serde::Deserialize;
@@ -841,10 +842,6 @@ pub fn render_info_plist(opts: &PlistOptions) -> String {
 
 pub const APPLE_SIGN_IN: &str = "signin.apple";
 
-pub fn requires_healthkit(name: &str) -> bool {
-    matches!(name, "device.health-read" | "device.health-write")
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct Entitlements {
@@ -859,12 +856,6 @@ pub struct Entitlements {
     #[serde(rename = "com.apple.developer.applesignin")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     apple_sign_in: Vec<String>,
-    #[serde(
-        rename = "com.apple.developer.healthkit",
-        default,
-        skip_serializing_if = "std::ops::Not::not"
-    )]
-    pub healthkit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     aps_environment: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -875,6 +866,9 @@ pub struct Entitlements {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub application_groups: Vec<String>,
+    /// What the app's device grants sign.
+    #[serde(flatten)]
+    pub devices: BTreeMap<String, Value>,
 }
 
 const APP_PREFIX: &str = "$(AppIdentifierPrefix)";
@@ -897,6 +891,19 @@ fn keychain_groups(
     std::iter::once(identifier.to_owned())
         .chain(shared.filter(|group| group != identifier))
         .collect()
+}
+
+fn declared_app_groups(manifest: &contract::Manifest) -> impl Iterator<Item = &str> {
+    strings(&manifest.json["host"]["ios"]["appGroups"])
+}
+
+/// The group that `share_target` delivers through comes first.
+fn app_groups(manifest: &contract::Manifest, identifier: &str) -> Vec<String> {
+    let share = (manifest.json.get("share_target")).map(|_| share_group(identifier));
+    let declared = declared_app_groups(manifest)
+        .filter(|group| share.as_deref() != Some(*group))
+        .map(str::to_owned);
+    share.iter().cloned().chain(declared).collect()
 }
 
 pub fn share_group(identifier: &str) -> String {
@@ -922,16 +929,12 @@ impl Entitlements {
                 &application_identifier,
                 local_modules || account_origin,
             ),
-            application_groups: if manifest.json.get("share_target").is_some() {
-                vec![share_group(identifier)]
-            } else {
-                Vec::new()
-            },
+            application_groups: app_groups(manifest, identifier),
             application_identifier,
             team: "$(TeamIdentifier)".into(),
             get_task_allow: device && development,
             apple_sign_in: Vec::new(),
-            healthkit: false,
+            devices: BTreeMap::new(),
             aps_environment: None,
             associated_domains: strings(&ios["associatedDomains"])
                 .map(str::to_owned)
@@ -945,7 +948,8 @@ impl Entitlements {
     }
 
     pub fn widget_extension(&self, manifest: &contract::Manifest) -> Self {
-        self.extension(manifest, "widgets", Vec::new())
+        let groups = declared_app_groups(manifest).map(str::to_owned);
+        self.extension(manifest, "widgets", groups.collect())
     }
 
     /// The watch app keeps its state in its own container.
@@ -972,7 +976,7 @@ impl Entitlements {
             application_groups,
             associated_domains: Vec::new(),
             apple_sign_in: Vec::new(),
-            healthkit: false,
+            devices: BTreeMap::new(),
             aps_environment: None,
         }
     }
@@ -1003,6 +1007,21 @@ impl Entitlements {
         }
     }
 
+    /// Request what a device grant signs. `development` is the kind of signature.
+    /// Two iCloud grants share a list, which then holds the values of both.
+    pub fn enable_device(&mut self, name: &str, container: Option<&str>, development: bool) {
+        let id = &self.application_identifier;
+        let id = id.strip_prefix(APP_PREFIX).unwrap_or(id);
+        for (key, value) in ios_entitlements(name, id, container, development) {
+            let signed = self.devices.entry(key).or_insert_with(|| value.clone());
+            if let (Value::Array(all), Value::Array(more)) = (signed, value) {
+                all.extend(more);
+                all.sort_by(|a, b| a.as_str().cmp(&b.as_str()));
+                all.dedup();
+            }
+        }
+    }
+
     pub fn enable_apple_sign_in(&mut self) {
         self.apple_sign_in = vec!["Default".into()];
     }
@@ -1024,14 +1043,12 @@ impl Entitlements {
             w.str_entry("aps-environment", environment);
         }
         w.str_array("com.apple.developer.applesignin", &self.apple_sign_in);
-        if self.healthkit {
-            w.bool_entry("com.apple.developer.healthkit", true);
-        }
         w.str_array("keychain-access-groups", &self.keychain_access_groups);
         w.str_array(
             "com.apple.security.application-groups",
             &self.application_groups,
         );
+        write_info_keys(&mut w.0, &self.devices);
         format!("{PLIST_HEADER}\n<dict>\n{}</dict>\n</plist>\n", w.0)
     }
 }

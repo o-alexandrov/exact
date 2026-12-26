@@ -312,8 +312,10 @@ component App
                     image "symbol:forward-chevron"
         if e.name == "recipe"
           column navigationKey=`${e.id}` position="absolute" inset=0
-            header padding="8px 16px"
-              text e.params.name role="heading" aria-level=2
+            header display="flex" align-items="center" gap=8 padding="8px 16px"
+              button id="back" press=back aria-label="Back"
+                image "symbol:back"
+              text e.params.name role="heading" aria-level=2 flex=1
             text "Two eggs, a cup of flour, a cup of milk." padding=16 testId="recipe-body"
 ```
 
@@ -348,6 +350,9 @@ component App
   is the root's `navigationBack` runs your action and titles the button. Android, Linux and
   the web add no Back button and draw that control in the `header`, so write one there:
   `button id="back" press=back aria-label="Back"` with `image "symbol:back"`.
+  They draw the `header` as an ordinary box: `display="flex" align-items="center"` on it and
+  `flex=1` on the heading, or on a `column` around the heading and its subtitle, put its
+  parts in one row.
 - The Back button's title: exact3 leaves UIKit's default back button, which on iOS 26 and
   later is a bare chevron. For "‹ Settings", put a
   `button id="back" press=back` with `text "Settings"` (no `‹`: iOS draws it) in the pushed
@@ -691,7 +696,8 @@ component App
 ```
 
 - Put `delete=` on a row in a list that runs down the page, including a grouped list's
-  `section` (warning `lower-delete-row` elsewhere). Use `listStyle` to choose their style
+  `section`, or on a card in a `column` or `scroll` (warning `lower-delete-row` in a `row`
+  or a grid). Use `listStyle` to choose their style
   (`"inset-grouped"`, `"grouped"`, or `"plain"`), as in the example; `listStyle="none"` keeps
   rows of your own drawing, which are no cells.
 - `swipeleft=action` and `swiperight=action` are not swipe actions: the node follows the
@@ -728,14 +734,18 @@ also waits for a choice. A string such as `swipeTrailing="reset delete"`
 keeps its reveal-only behavior. VoiceOver offers each enabled button as a
 custom action on the content.
 
+On Android, `toggle=` on a row with `delete=` says when Delete opens and closes:
+`toggle=swiped(item)` with `action swiped(item: string, event: ToggleEvent)`, where
+`event.newState` is `"open"` or `"closed"`. The other hosts refuse it there.
+
 More: docs/recipes/list-rows.md (search, filter, the long-press menu)
 
 ## task: a timer, once or repeating (every, after)
 names: every, after, timer, interval, setInterval, setTimeout, debounce
 
 `every(ms, action)` repeats, `after(ms, action)` fires once and `every(frame, action)`
-ticks each frame. The action takes no parameters. Use literal milliseconds except
-for a gated or keyed `after`. `mount` starts at launch, `when cond` runs while
+ticks each frame. The action takes no parameters. A computed `ms` is read when the
+task arms or its `key=` changes. `mount` starts at launch, `when cond` runs while
 `cond` holds and `key=x` restarts the task when `x` changes.
 
 ```contract
@@ -761,10 +771,11 @@ More: docs/recipes/timers.md, docs/recipes/timer-in-a-component.md
 ## mutation: send a write and observe its reply
 names: send, mutate, post, put, patch, request
 
-A reply calls the action in `then`. A failed request calls `on failed(e):` instead. Both
-rerun the reads in `refreshes`. `added` keeps its last reply (`none` at first) until the
-next one, so test `pending(added)` before you read it. A new send replaces the pending
-request. Use `queue` for one at a time or `parallel` for replies in arrival order (`then act` takes each: `act(reply)`).
+`then` calls an action, which can take the reply (`r: Reply`). A failed request calls
+`on failed(e):` instead. Both rerun the reads in `refreshes`. `added` keeps its last
+reply (`none` at first) until the next one, so test `pending(added)` before you read it.
+A new send replaces the pending request. `queue` sends one at a time. `parallel` gives
+each reply to `then`, in arrival order.
 
 ```contract
 type Reply = {
@@ -852,9 +863,10 @@ component App
 ```
 
 - For a status outside 200–299, a nonempty top-level string `reason` supplies both
-  `code` and `reason`. Add `refusal "error"` to try `error` second. An `api` sets a default
-  that a source can override or clear with `refusal none`. Without a matching string,
-  `code` is `"error"` and `reason` is `""`.
+  `code` and `reason`. Add `refusal "error"` to try `error` second, or a JSON Pointer such as
+  `refusal "/error/code"` for a nested member. An `api` sets a default that a source can
+  override or clear with `refusal none`. Without a matching string, `code` is `"error"` and
+  `reason` is `""`.
 - `live`, alone on a line, keeps a resource's answer up to date: Exact asks again about once a
   second, unseen unless the answer differs, and after each `send` over a declared source. Another
   `send` (a module's function, `app.ts`) asks only for what its mutation `refreshes`. A server that
@@ -1166,8 +1178,9 @@ names: UIStepper, NSStepper, -exact-stepper
 
 `appearance="-exact-stepper"` draws an `input type="range"` as `UIStepper` or
 `NSStepper`. Its value is a number from `min` to `max`. A press moves it by `step`,
-and holding a button repeats until the last step. VoiceOver reads the name and the
-value, and adjusts it. The control shows no number, so show it beside:
+and holding a button repeats until the last step. `input` runs for each step and
+`change` once, when the button is let go. VoiceOver reads the name and the value,
+and adjusts it. The control shows no number, so show it beside:
 
 ```contract
 component App:
@@ -1181,6 +1194,30 @@ component App:
 ```
 
 The web, Android, Linux and Windows refuse this `appearance`. Remove it there for a slider.
+
+## color-picker: the platform's own picker for a color
+names: color-well, colour-picker, UIColorWell, UIColorPickerViewController, NSColorWell, NSColorPanel
+
+`input type="color"` opens the picker of the browser, iOS or macOS. Its value is
+`#rrggbb` text without opacity. `input` runs for each color a person tries and
+`change` once, when the picker closes on another color:
+
+```contract
+component App:
+  state tint = "#336699"
+  state saved = "#336699"
+  action preview(value: string):
+    tint = value
+  action save(value: string):
+    saved = value
+  view:
+    column gap=12 padding=16 align-items="flex-start":
+      input type="color" value=tint input=preview change=save aria-label="Highlight color" testId="tint"
+      text "Highlighted text" background-color=tint
+```
+
+Android and Windows refuse it, and Linux shows a text field. Offer the colors as
+buttons or in a `select` there.
 
 ## gradients: CSS backgrounds and masks
 names: background-image, mask-image, repeating-linear-gradient
@@ -1262,7 +1299,8 @@ component App
   write it inside as `text "Your presets" id="mine"` and name it with `aria-labelledby="mine"`
   in place of `aria-label`: the native menus take that text as the title, not as a row.
 - A button that acts on a tap and shows a menu on a hold keeps its `press` and names the menu
-  in `contextPopover`, without `contextmenu`. iOS takes it in a `header` and in the page.
+  in `contextPopover`, without `contextmenu`. iOS takes it in a `header` and in the page, and
+  Android anywhere.
 - iOS puts the first row nearest the finger, so a menu opening upward from near the bottom
   of the screen shows its rows last first. `menuOrder="fixed"` on the trigger keeps them as
   written; `"priority"` always puts the first row nearest the finger.
@@ -1492,11 +1530,12 @@ When Find Next owns ⌘G, Grade with `aria-keyshortcuts="Meta+G"` has no key
 equivalent. Earlier UIKit, iPhone and web keep the ordinary button and any
 supported shortcut.
 
-On Mac, the placement also accepts `dock` beside a menu id or alone. A `status` hint
-must stand alone (`lower-menu-status`, LLP 1133.025). iPad ignores these hints.
-Windows ignores `dock`. `status` puts the button in the notification area, and any
-menu adds the button to the window's menu bar, with `app` in File and `about` in Help
-(LLP 1271.005 D7, D8). Write `Mod` in the shortcut, because Windows keeps `Meta`.
+The placement also accepts `icon` beside a menu id or alone, for the menu of the app's
+icon (`icon-menu` below). A `status` hint must stand alone (`lower-menu-status`,
+LLP 1133.025), and iPad ignores it. On Windows `status` puts the button in the
+notification area, and any menu adds it to the window's menu bar, with `app` in File
+and `about` in Help (LLP 1271.005 D7, D8). Write `Mod` in the shortcut there, because
+Windows keeps `Meta`.
 The agent taps the button. On Mac a root
 `-exact-menu-remove="show-tab-bar autofill close-all"` removes selected
 standard items and their menu equivalents. The fixed ids are `close-all`, `autofill`, `show-tab-bar`, `show-all-tabs`, `enter-full-screen`,
@@ -1532,6 +1571,53 @@ component App
       text message
 ```
 
+## icon-menu: actions in the menu of the app's icon
+names: quick action, quick actions, Home Screen quick actions, UIApplicationShortcutItem, shortcutItems, performActionFor, 3D Touch, long press on the app icon, app shortcuts, Dock menu, applicationDockMenu, jump list
+
+`-exact-menu="icon"` lists a button or a link of the page in the menu of the app's icon: a long
+press on the Home Screen on iOS and iPadOS, and the menu of the Dock on macOS. `dock` is another
+spelling of `icon`. Linux lists the row in the application menu, where an app with collections can
+have only buttons. Windows, Android and the web show only the control in the page.
+
+```contract
+routes nav
+  home "/"
+  review "/review"
+
+component App
+  state decks = 0
+  derive due = 12 - decks
+  action follow(url: string)
+    nav = go(nav, url)
+  action addDeck
+    decks = decks + 1
+  view
+    main navigationKey=`${top(nav).id}` navigate=follow
+      if top(nav).name == "home"
+        link href="/review" -exact-menu="icon"
+          image "symbol:sf/clock"
+          text "Review"
+          text `${due} due`
+        button -exact-menu="icon" press=addDeck
+          text "New Deck"
+      text `Decks: ${decks}`
+```
+
+The first text is the row's title, unless the control has an `aria-label`, and on iOS the second
+text is its subtitle and an `image "symbol:sf/…"` its icon. The rows follow the page. iOS shows the
+first four, in document order, leaves out a `disabled` control and keeps the rows when the app
+ends. The Dock dims a `disabled` one.
+
+On iOS a link opens its `href`, as a URL would. A button runs its `press`. When its page is covered
+or the app has to start, the app opens the page first and presses the button once it is there. The
+title finds the button again, so put a count that changes in the second text. The press waits for a
+button that is not there yet until the app leaves the foreground. `exact check ios` refuses `icon`
+in an app with collections. Write `dock` there to list the row on the Mac.
+
+`host.ios.infoPlist` in app.json can list `UIApplicationShortcutItems`, which are there before the
+first launch. They come first, and one opens the path in its `UIApplicationShortcutItemUserInfo`
+under `url`.
+
 ## selection-menu: an app action beside Copy
 names: selection menu, edit menu, text selection menu, UIEditMenuInteraction, editMenuForTextIn
 
@@ -1542,49 +1628,102 @@ system's commands and Markdown's Format, in document order. The button also stay
 the keyboard and assistive technology reach it.
 
 The menu offers the action while the field has one unbroken selection and no input method is
-composing. Choosing it runs `press` if the field still has the same text and selection.
-`selectionchange` gives the selected range in UTF-16 offsets.
+composing. Choosing it runs `press` if the field still has the same text and selection. The handler
+can take the selection as a `TextRange`. A press in the page gives the field's current selection,
+which can be empty.
 
-A prompt can stay open while the text or the app's own annotations change. Count both kinds of
-change, keep the counts with the prompt, and compare them before saving. Here a newer reading or an
-edit elsewhere wins over the prompt:
+A prompt can stay open while the text changes. `commitTextRange` with `replacement=none` answers
+`current` while the range still belongs to the same text, and `text-range` lists what ends one. The
+app's own annotations can change too, so count those. Here a newer reading or an edit wins over the
+prompt:
 
 ```contract
-type Prompt = { start: number, end: number, edits: number, readings: number }
 component App
   state word = "生と生"
-  state edits = 0
   state reading = ""
   state readings = 0
-  state start = 0
-  state end = 0
-  state prompt = Prompt(start=0, end=0, edits=0, readings=0)
-  state asking = false
-  action edit(value: string)
-    word = value
-    edits = edits + 1
-  action select(e: InputEvent)
-    start = e.selectionStart
-    end = e.selectionEnd
-  action ask
-    prompt = Prompt(start=start, end=end, edits=edits, readings=readings)
-    asking = true
-  action save(value: string)
-    if prompt.edits == edits && prompt.readings == readings
-      reading = `${prompt.start}–${prompt.end}: ${value}`
-      readings = readings + 1
-    asking = false
+  state asked: TextRange? = none
+  state seen = 0
+  state draft = ""
+  mutation check as shape RangeResult then save
+  action ask(range: TextRange)
+    asked = some(range)
+    seen = readings
+  action submit(value: string)
+    draft = value
+    match asked
+      some(range)
+        send check = commitTextRange(range=range, replacement=none)
+      none
+        draft = ""
+  action save
+    match check
+      some(answer)
+        if answer.status == "current" && seen == readings
+          reading = draft
+          readings = readings + 1
+      none
+        draft = ""
+    asked = none
   view
     column
-      input id="word" value=word input=edit selectionchange=select aria-label="Word"
+      input id="word" bind=word aria-label="Word"
       button "Edit Reading" aria-controls="word" -exact-menu="selection" press=ask
-      if asking
-        input submit=save aria-label="Reading"
-      text reading
+      match asked
+        some(range)
+          input submit=submit aria-label=`Reading of ${range.start}–${range.end}`
+        none
+          text reading
 ```
 
 Other hosts refuse the value with `lower-menu-placement`. A search field, a password field, a
 field with `multiple` and a field whose `type` is not a literal take no action. Put an ordinary button beside the field there.
+
+## text-range: replace the text that a late answer belongs to
+names: TextRange, commitTextRange, RangeResult, dictation, transcript, stale selection
+
+On iOS and macOS a `TextRange` is a selection that belongs to one text in one field. It has `start`
+and `end`, in UTF-16 offsets. Only the host makes one: `selectionchange=act` on a plain field, or
+the `press` of a `selection-menu` action, calls `action act(range: TextRange)`.
+
+`commitTextRange(range=saved, replacement=some(text))` replaces the range if it still belongs to the
+field's text, as one step of the system's Undo. The answer is a `RangeResult` with a `status` and
+the `range` of the inserted text. `replacement=none` changes nothing and only checks the range.
+
+```contract
+component App
+  state note = ""
+  state saved: TextRange? = none
+  state kept = ""
+  mutation result as shape RangeResult then finish
+  action remember(range: TextRange)
+    saved = some(range)
+  action insert(transcript: string)
+    kept = transcript
+    match saved
+      some(range)
+        send result = commitTextRange(range=range, replacement=some(transcript))
+      none
+        note = note + transcript
+  action finish
+    if result?.status == some("applied")
+      kept = ""
+  view
+    column
+      textarea id="note" bind=note selectionchange=remember aria-label="Note"
+      button "Insert" press=insert("Buy milk")
+      text kept
+```
+
+- `applied`: the text is in the field. `current`: a check found the range unchanged.
+- `stale`: the range has ended, and nothing changed. `composing`: an input method has marked text in
+  the field. `readonly`: the field refuses the edit. `invalid`: the offsets split a character.
+- A range ends with any edit, also one that puts the same text back, with a composition, Undo, a
+  write by the app that changes the text, and when the field is removed. Losing the focus, moving
+  the selection and changing other state leave it valid.
+- Two records with the same text look alike to the field. Give each record a field of its own, so
+  that the other record ends the range: `for card in [current] key=card.id`, with the field in it.
+- A password field gives no range. Other hosts refuse the type with `lower-text-range`.
 
 ## ::placeholder: a text field's placeholder colour
 names: placeholder, placeholder-color, -exact-placeholder-color, placeholderTextColor, ::before, ::after
@@ -1644,6 +1783,9 @@ component App
 - CSS's `backdrop-filter="blur(12px) saturate(1.8)"` blurs what is behind on the web, macOS
   and Linux; iOS draws a fixed light material for it, so a surface meant for iPhone says
   `backgroundMaterial`, which wins when both are written.
+- `filter="blur(8px)"` blurs what the element itself draws. For a photo, put it on the `image`:
+  the web, iOS and Android draw it there. Android takes `filter` nowhere else, and there it takes
+  one `blur()` of at most 64px.
 - A material's strength is the platform's: UIKit's blurs take no radius or intensity, so there
   is no "dark at 40%" ('s `intensity` holds a paused animation part way). To darken
   the blurred result, put the content in one child that fills the box and paints the colour,
@@ -1892,8 +2034,9 @@ component App
 build for iOS reads `sections.ios.contract` when it exists beside the named file, and
 `sections.contract` when it does not. The suffix is `ios`, `macos`, `tvos`, `android`, `web`,
 `linux` or `windows`; a check without a target reads the named file. Only the chosen file's own
-`use` lines load, so another target needs no stub for a `local/` package it does not use. The
-named file must exist. Both files declare each name of the line. A component keeps its props,
+`use` lines load, so another target needs no stub for a `local/` package it does not use. List a
+package that one platform's file uses in `packages` as usual: the other targets accept it and link
+nothing for it. The named file must exist. Both files declare each name of the line. A component keeps its props,
 callbacks and slot, and may add a prop that has a default. A style keeps its parameters, a `fn`
 its parameters and result, a type its fields and an enum its values; a style's rows, a `fn`'s
 body and the content of `data` can differ. Put the types and functions that both files need in a
@@ -1939,11 +2082,14 @@ More: docs/contract-grammar.md (members files)
 ## camera: the live camera, and reading a QR code or barcode
 names: qr, qr code, qr-code, qrcode, barcode, barcodes, scan, scanner, webcam, take a picture, getUserMedia, media.camera
 
-Contract has no camera tag. A camera is a native module in the app.
+Contract has no camera tag. A camera is a view of a package.
 
 - For a live picture on iOS, macOS and the web, run `exact module install camera`. It adds
   `requestCamera()` and the view `camera-preview` as `local/camera`.
-- To read a QR code or barcode from the live picture, copy `modules/camera` from
+- To read a QR code or barcode from the live picture on iOS and the web, list
+  `@exact/barcode-scanner` in `packages` and import its view `barcode-scanner`. `facing="user"`
+  scans with the front camera.
+- To read one on more hosts, copy `modules/camera` from
   `apps/stocktake`. It works on iOS, macOS, Android, the web and Linux, and also needs the
   libraries that the README there names.
 - To read codes from the bytes of a picture on iOS and macOS, run
@@ -2325,4 +2471,4 @@ component App:
 
 - The value is one or more literal ids, separated by spaces. Each belongs to a `button` with `press` in the same component and, in a `for`, in the same row.
 - Use it on a `text`, a `button`, a `link` or an element with a widget role.
-- VoiceOver on iOS and macOS offers the press under the button's name, except while the button is disabled or not shown. The web writes the attribute for browsers that support it. Android, Linux and Windows refuse it.
+- VoiceOver on iOS and macOS and TalkBack on Android offer the press under the button's name, except while the button is disabled or not shown. The web writes the attribute for browsers that support it. Linux and Windows refuse it.

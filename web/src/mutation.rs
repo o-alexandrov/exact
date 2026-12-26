@@ -12,10 +12,6 @@ use crate::{
 use exact_plan::{Opcode, TypeKind};
 type Checked<T> = Result<T, String>;
 
-// Plain HTTP on a LAN lacks randomUUID. Route and request IDs are opaque strings.
-pub(crate) const PREVIEW_ID: &str =
-    "(crypto.randomUUID?.()??crypto.getRandomValues(new Uint32Array(4)).join('-'))";
-
 const COLD_TRANSPORT_MIN_VIEW_ROWS: usize = 1200;
 pub(crate) const BIND_STYLE: &str =
     "if(name==='style'){hostBindStyle(node,row.attrs['data-site'],value);continue;}";
@@ -93,6 +89,7 @@ pub(crate) fn script(
         || events::picture_lifecycle(&kinds)
         || kinds.contains(&E::Beforeunload)
         || kinds.contains(&E::Resize)
+        || kinds.contains(&E::Intersect)
         || kinds.contains(&E::Pointerdown);
     let platform = crate::resource::sources::platforms(plan);
     let no_requests =
@@ -505,6 +502,7 @@ pub(crate) fn script(
         bare,
         direct,
         app_mutations,
+        misfit: crate::resource::sources::misfit(plan),
         account: crate::admission::auth::declared(plan),
         modules: !plan.modules.is_empty(),
         timeouts: plan.has_timeouts(),
@@ -561,9 +559,6 @@ pub(crate) fn script(
             // Reentry suspends the outer table until the nested turn accepts or refuses.
             template.after("function turn(body){", "const p=paths;try{paths={};")?;
             template.after("return verdict;/*}delivery*/", "}finally{paths=p}")?;
-        }
-        if development && !crate::admission::auth::declared(plan) {
-            template.patch("crypto.randomUUID()", PREVIEW_ID)?;
         }
         let template = crate::admission::auth::reply_fields(plan, &template)?;
         let template = reply_recovery(&template, reply_source, reply_cause)?;
@@ -625,7 +620,18 @@ pub(crate) fn script(
         && cold_writer
         && !viewport_lists
         && crate::tx_opt::cold_patch_eligible(plan, census);
-    let first = cold_patch.then(|| First::new(plan, &mut page.boot, [routed, has_kept, guards]));
+    let first = cold_patch.then(|| {
+        First::new(
+            plan,
+            &mut page.boot,
+            [
+                routed,
+                has_kept,
+                guards,
+                crate::request_answers::enabled(plan, census),
+            ],
+        )
+    });
     if plan.facts.live_rows.borrow().kept && !cold_patch {
         return Err("A static subtree has no row, and this page's patch needs every row".into());
     }
@@ -747,6 +753,7 @@ pub(crate) fn script(
     }
     // Register derives read only by stream callbacks before selecting the caches to retire.
     let callbacks = crate::live_replies::stream_callbacks(plan, census);
+    let tools = crate::webmcp::runtime(plan)?;
     if f.binding_graph.get() {
         js.push_str(&crate::bindings::cache_runtime(
             plan,
@@ -760,6 +767,7 @@ pub(crate) fn script(
         return Err("Retained viewport rows need a binding cache for rollback".into());
     }
     runtime = crate::app_data::esm::wire(plan, runtime, delivery)?;
+    runtime = crate::modules::note_refreshes(plan, runtime);
     if has_kept {
         runtime.insert_str(
             0,
@@ -809,6 +817,7 @@ pub(crate) fn script(
             .values()
             .for_each(|b| definitions.push_str(b));
     }
+    crate::webmcp::turn(plan, &mut runtime)?;
     js.push_str(&crate::control_emission::compact(&runtime));
     let omit_dead_each = !development
         && !plan
@@ -979,8 +988,6 @@ pub(crate) fn script(
         )?;
         crate::list_window::wire_recycling(&mut windows, plan, census, page.boot.rows)?;
         js.push_str(&windows);
-    } else if kinds.contains(&E::Intersect) {
-        js.push_str(include_str!("list-window-intersection.js"));
     }
     js = crate::leaf_updates::wire(plan, js)?;
     if census.mode_children {
@@ -1054,6 +1061,7 @@ pub(crate) fn script(
         first.as_ref(),
         (published, &boot_validation),
         locals,
+        &tools,
     )?;
     let tail_length = js.len();
     if plan.facts.tx_split {

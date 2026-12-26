@@ -169,6 +169,11 @@ fn self_only_style_change(
         // A fieldset reads the legend's alignment when placing it.
         || (old_s.part == Some(BoxPart::RenderedLegend)
             && old_s.grid_container.legacy_text_align != new_s.grid_container.legacy_text_align)
+        // A block with content alignment keeps its children's margins inside and stands
+        // beside floats (CSS Box Alignment 3 §5.1).
+        || (old_s.display == Display::Block
+            && (old_s.align_content == AlignContent::Normal)
+                != (new_s.align_content == AlignContent::Normal))
         || (old_s.display != Display::Block && !old_s.display.is_flex_or_grid())
         || !old_s.same_outer(new_s, false)
     {
@@ -1174,6 +1179,8 @@ impl SimpleTree {
             | (u8::from(fixed_px_inline) * SubtreeHints::NODE_FIXED_PX_INLINE)
             | (u8::from(no_own_block_basis) * SubtreeHints::NODE_NO_OWN_BLOCK_BASIS)
             | (u8::from(only_width_reads_basis) * SubtreeHints::NODE_ONLY_WIDTH_READS_BASIS)
+            | (u8::from(matches!(s.display, Display::Flex | Display::InlineFlex))
+                * SubtreeHints::NODE_NO_OWN_BLOCK_OFFER)
             | s.cold_flex_flags()
     }
 

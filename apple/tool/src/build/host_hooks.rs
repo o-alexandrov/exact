@@ -30,6 +30,18 @@ impl SwiftHooks {
                     "KeyboardHost.firstResponder(in: host.window ?? host) as? UITextInput"), "nil"),
                 " }\n"
             ];
+            self.icon_rows || self.icon_items => [include_str!("../../../quick-actions/Launch.swift")];
+            self.icon_items && !self.icon_rows => ["@MainActor private func holdIconRow(_: ScreenController, _: UIApplicationShortcutItem) {}\n@MainActor private func pressIconRow(_: ScreenController, _: UIApplicationShortcutItem) -> Bool { false }\n"];
+            self.icon_rows => [
+                include_str!("../../../quick-actions/IconMenu.swift"),
+                "@MainActor private func iconRowSymbol(_ host: SessionView, _ scene: Snapshot, _ id: UInt32) -> String? { ",
+                swift(self.images, "(scene.row(id, .imagesource) as ExactSceneImageSource?)?.kind == 2 ? host.currentImageSource(scene, id) : nil", "nil"),
+                " }\n@MainActor private func iconRowLink(_ host: SessionView, _ scene: Snapshot, _ id: UInt32) -> String? { ",
+                swift(self.hrefs, "(scene.row(id, .href) as ExactSceneHref?)?.external == 0 ? scene.hrefValue(id) : nil", "nil"),
+                " }\n@MainActor private func iconRowPage(_ host: SessionView, _ id: UInt32) -> Bool { ",
+                swift(self.window_host, "host.entryByNode[id] != nil", "false"),
+                " }\n"
+            ];
             self.uses_menu_interactions() => ["@MainActor func hasMenuInteraction(_ view: UIView) -> Bool { view.interactions.contains { $0 is UIContextMenuInteraction || $0 is UIEditMenuInteraction } }\n"]
                 else "@MainActor @inline(__always) func hasMenuInteraction(_ view: UIView) -> Bool { false }\n";
             self.colour_scopes => [
@@ -160,6 +172,7 @@ impl SwiftHooks {
             out.push_str(
                 "@MainActor @inline(__always) func applyTransformOnlyHook(_ view: SessionView, _ revision: SceneRevision, _ tables: UInt64, _ whole: Bool) -> Bool { view.tryApplyTransformOnly(revision, tables: tables, whole: whole) }\n\
                  @MainActor @inline(__always) func applyTransformDeltaHook(_ view: SessionView, _ revision: SceneRevision) { view.applyTransformDelta(revision) }\n\
+                 @MainActor @inline(__always) func cornerCurveHook(_ view: SessionView, _ id: UInt32) -> CALayerCornerCurve { view.cornerCurve(id) }\n\
                  @MainActor @inline(__always) func syncTransformHook(_ view: SessionView, _ id: UInt32) { view.syncTransform(id) }\n\
                  @MainActor @inline(__always) func retireTransformHook(_ view: SessionView, _ id: UInt32) { view.retireTransform(id) }\n\
                  @MainActor @inline(__always) func resetRecycledTransform(_ view: SessionView, _ id: UInt32, _ child: UIView) { view.resetRecycledTransformView(id, child) }\n\
@@ -177,7 +190,10 @@ func withTabHints(_ host: SessionView, _ scene: Snapshot, _ update: ((UInt32) ->
         );
         out.when(
             self.remote_tab_icons,
-            "@MainActor func tabImagesLinked(_: SessionView) -> Bool { true }\n",
+            "@MainActor func tabShowsImage(_ host: SessionView, _ id: UInt32) -> Bool {
+  (host.snapshot?.row(id, .covered) as ExactSceneCovered?)?.whole == 1
+}
+",
         );
         swift_sources! { out;
             self.typography && self.middle_ellipsis => ["@inline(__always) func cutsMiddle(_ overflow: UInt32) -> Bool { overflow == SceneKernelTextOverflow.exactmiddle.rawValue }\n"];
@@ -464,7 +480,7 @@ func withTabHints(_ host: SessionView, _ scene: Snapshot, _ update: ((UInt32) ->
         writeln!(out, "  @inline(__always) func isPoolableView(_ vt: UIView.Type) -> Bool {{ vt == {label}.self || vt == PlatformBox.self || vt == PlatformControl.self }}").unwrap();
         methods! { out, "@inline(__always) ";
             self.colour_scopes, "canPoolLayer(_ layer: CALayer) -> Bool" =>
-                "guard let s = layer as? ScopedPaintLayer else { return false }; s.traitOwner = nil; return true",
+                "guard let s = layer as? ScopedPaintLayer else { return false }; s.traitOwner = nil; s.paintedTraits = nil; return true",
                 "type(of: layer) == CALayer.self";
             self.appearance, "detachRecycledLayer(_ id: UInt32) -> CALayer?" => "layers.removeValue(forKey: id)", "nil";
             self.appearance, "adoptRecycledLayer(_ id: UInt32, _ layer: CALayer)" => "layers[id] = layer";

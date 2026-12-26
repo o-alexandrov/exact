@@ -5,6 +5,7 @@ use contract::PortCompiled::{Collection, Ordinary};
 use exact_apple_tool::admit as ios;
 use exact_core_plan::{AdmissionHost, AdmissionSite};
 use exact_diag::{ids, Applicability, Diagnostic, FileEdit, Fix, Id, Range, Replacement};
+use exact_module_schema::local::LAUNCH;
 use exact_op::{Outcome, Request};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -15,6 +16,8 @@ pub(super) mod overlays;
 
 const CANVAS_ROTATION: &str =
     "On a view, text, image or button with no children, rotate around the z axis. Supply a finite number of degrees as in rotate=(distance * 5), choose between literal angles or omit rotate.";
+const IOS_CANCEL_PRESS: &str =
+    "Omit `cancel-press`. On iOS a swipe cancels the press when it runs its handler.";
 const ANDROID_DETENT: &str =
     "Remove `navigationDetent` from this element. Android applies it only to `dialog` sheets. A modal route declares its heights as `detents=\"medium large\"`.";
 
@@ -41,7 +44,8 @@ fn check_standalone(
             || m.frame_health_core()
             || m.json.get("share_target").is_some()
             || (host == "ios"
-                && (m.json.get("watch").is_some() || (linked && m.json.get("auth").is_some())))
+                && (m.json.get("watch").is_some()
+                    || (linked && (m.json.get("auth").is_some() || m.runs_at_launch()))))
     }) else {
         return Ok(None);
     };
@@ -61,9 +65,14 @@ fn check_standalone(
         return Err("Remove controls for this host or profile. Use a standalone iOS development build from source with the direct profile and --sdk simulator or --sdk device --unsigned.".into());
     }
     if host == "ios" && !release && !source_ios {
-        // The prebuilt hosts link neither feature.
-        let mut features = ["auth", "share_target"].into_iter();
-        if let Some(name) = features.find(|name| manifest.json.get(name).is_some()) {
+        // The prebuilt hosts link none of these features.
+        let mut features = [
+            ("auth", manifest.json.get("auth").is_some()),
+            ("share_target", manifest.json.get("share_target").is_some()),
+            (LAUNCH, manifest.runs_at_launch()),
+        ]
+        .into_iter();
+        if let Some((name, _)) = features.find(|(_, used)| *used) {
             return Err(format!("{name} needs a standalone iOS development build with the direct profile. Run `exact build ios --sdk simulator` or `exact build ios --sdk device --unsigned` from source and sign device bundles separately."));
         }
     }
@@ -186,7 +195,8 @@ pub fn run(request: &Request) -> Outcome {
     if request.flag("grammar-treesitter") {
         let grammar = contract_lower::editor_grammar::generate_treesitter_grammar();
         return Outcome::new(
-            json!({ "file": null, "ok": true, "errors": 0, "holes": [], "grammar": Value::String(grammar.clone()) }),
+            json!({ "file": null, "ok": true, "errors": 0, "holes": [], "grammar": Value::String(grammar.clone()),
+                "highlights": contract_lower::editor_grammar::generate_treesitter_highlights() }),
             grammar,
         );
     }
@@ -265,6 +275,15 @@ pub(super) fn for_hosts(
         }
     }
     if out.findings.len() > common {
+        // The refusal of one host stands for the warning that the others give about the same element.
+        let own = out.findings.split_off(common);
+        let refused = |d: &Diagnostic| {
+            let error = exact_diag::Severity::Error;
+            own.iter()
+                .any(|o| o.severity == error && o.range == d.range)
+        };
+        (out.findings).retain(|d| !(undescribed(d) && refused(d)));
+        out.findings.extend(own);
         if common == 0 {
             out.text.clear();
         }
@@ -330,6 +349,30 @@ pub(super) fn build_grant_warning(request: &Request) -> Option<Diagnostic> {
         .find(|d| d.error.id == "grant-stateless-fetch")?;
     let range = Range::in_text("app.ts", &source, export.range.start, export.range.end);
     Some(compiler_diagnostic(ids::CHECK_WARNING, &warning.error).range(range))
+}
+
+/// The images and dialogs that a build for a host other than the web only warns about, unless
+/// that build runs the full target check.
+pub(super) fn build_name_warnings(request: &Request) -> Vec<Diagnostic> {
+    let checks = request.host == Some("android")
+        || (request.host == Some("ios") && request.flag("release"))
+        || request.string("store-input").is_some()
+        || request.string("expect").is_some();
+    if checks || matches!(request.host, None | Some("web")) {
+        return Vec::new();
+    }
+    let mut check = request.clone();
+    check.host = None;
+    check.flags.insert("strict", false);
+    let (mut out, _) = check_source(&check, "app.contract", false, None);
+    out.findings.retain(undescribed);
+    out.findings
+}
+
+/// Whether the compiler warns here about an image or a dialog that nothing describes.
+fn undescribed(d: &Diagnostic) -> bool {
+    let id = d.actual.as_deref().unwrap_or_default();
+    contract_lower::undescribed(id.trim_matches(['[', ']'])).is_some()
 }
 
 fn compiler_diagnostic(id: Id, err: &contract::CompileError) -> Diagnostic {
@@ -416,8 +459,11 @@ fn check_report(
     let admission_plan = host.and_then(|host| {
         // A named target checks grants again after selecting the account product.
         // Keep the original error unless admission supplies a more specific refusal.
+        // The web publisher reports an image or dialog that nothing describes with its own fix.
         let blocks_admission = |d: &contract::CheckDiagnostic| {
-            !d.error.is_warning() && d.error.id != "app-auth-source-secret"
+            !d.error.is_warning()
+                && d.error.id != "app-auth-source-secret"
+                && contract_lower::undescribed(&d.error.id).is_none()
         };
         if !report.ok && (preview || report.diagnostics.iter().any(blocks_admission)) {
             unchecked = request.host;
@@ -427,6 +473,8 @@ fn check_report(
         session.set_contract_overlay(&path, report.files[&report.file].as_str());
         if host == "web" {
             target_findings = exact_static_web::check_session(&path, session);
+            // The web refuses what the compile for no host only warns about.
+            (report.diagnostics).retain(|d| contract_lower::undescribed(&d.error.id).is_none());
             if !report.ok && target_findings.iter().any(is_error) {
                 report.diagnostics.retain(|d| d.error.is_warning());
             }
@@ -784,11 +832,21 @@ fn check_report(
                     (_, "ios", "style-binding.computed") => {
                         exact_core_link::uikit_filter_repair(&plan, count, remaining?)
                     }
+                    (_, "ios", exact_core_plan::presentation::CANCEL_PRESS) => {
+                        Some(IOS_CANCEL_PRESS.into())
+                    }
                     (_, "android", "command.openURL.reply") => {
                         android_url.as_ref().map(|(_, message)| message.clone())
                     }
                     (_, "android", "value.style.rotate" | "value.style.rotate_axis") => {
                         Some(CANVAS_ROTATION.into())
+                    }
+                    (_, "android", "value.style.filter") => {
+                        Some(exact_core_link::ANDROID_FILTER_REPAIR.into())
+                    }
+                    (_, "android", "style-binding.computed") => {
+                        exact_core_link::uikit_filter_repair(&plan, count, remaining?)
+                            .map(|_| exact_core_link::ANDROID_FILTER_REPAIR.into())
                     }
                     (_, "android", "prop.navigationDetent") => Some(ANDROID_DETENT.into()),
                     _ => exact_macos::format_refusal_guidance(k).1,
@@ -986,7 +1044,7 @@ fn check_report(
             let own = |id: &&str| id.starts_with("local/");
             let modules = host == "ios" && plan.package_extensions().values().any(own);
             let refusal = modules.then(|| super::dev::module_refusal(app_dir, false));
-            if let Some((message, setting)) = refusal.flatten() {
+            if let Some(Err((message, setting))) = refusal {
                 let entry = app_dir.join("app.contract").display().to_string();
                 let build = "cargo run --locked -p exact-apple-tool -- build simulator core --app";
                 let fix = Fix::command(

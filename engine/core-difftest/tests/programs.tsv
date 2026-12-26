@@ -36,7 +36,7 @@ generated/actions	16	0	0	0	0
 generated/state	32	0	0	0	0
 operators	51	0	0	0	0
 regions	4	0	0	0	0
-roster	59	0	6	0	1
+roster	59	0	8	0	1
 row-slots	224	0	0	0	0
 style-turns	2	0	0	0	0
 turns	2	0	0	0	0
@@ -752,7 +752,7 @@ case	controls	"number-slot"	equal
 case	controls	"bool-slot"	equal
 case	departures	"refused-text-binding"	equal
 case	departures	"long-decimal"	equal
-case	departures	"empty-arm-key"	unverified	refusal-reason: core `region 0 refused because the path parameter is empty or a dot segment at byte 3`, reference `refused: a path parameter cannot be empty, `.` or `..``
+case	departures	"empty-arm-key"	unverified	refusal-reason: core `region 0 refused because the path parameter is empty, a dot segment or reserved at byte 3`, reference `refused: a path parameter cannot be empty, `.` or `..``
 case	departures	"clock-limit-stateless"	differs	line 5: core Some("outcome refused"), reference Some("outcome ok")
 case	departures	"clock-limit-state"	differs	line 6: core Some("outcome refused"), reference Some("outcome ok")
 case	expression	"change-label"	equal
@@ -1124,6 +1124,8 @@ case	roster	"firstGraphemes"	differs	line 2: core Some("outcome ok"), reference 
 case	roster	"formatDateRange"	differs	line 2: core Some("outcome ok"), reference Some("outcome refused")
 case	roster	"formatDuration"	differs	line 2: core Some("outcome ok"), reference Some("outcome refused")
 case	roster	"timestampAt"	differs	line 2: core Some("outcome ok"), reference Some("outcome refused")
+case	roster	"relativeTime"	differs	line 2: core Some("outcome ok"), reference Some("outcome refused")
+case	roster	"canonicalLocale"	differs	line 2: core Some("outcome ok"), reference Some("outcome refused")
 case	generated/state	"state-0"	equal
 case	generated/state	"state-1"	equal
 case	generated/state	"state-2"	equal

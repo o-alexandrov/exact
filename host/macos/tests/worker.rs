@@ -79,6 +79,21 @@ fn a_neutral_value_and_a_stepper_link_only_where_used() {
 }
 
 #[test]
+fn a_color_well_links_only_with_a_color_input() {
+    let config = MacosAppConfig::defaults_for("Tint");
+    for kind in ["color", "date", "email"] {
+        let source =
+            format!("component App:\n  view:\n    input type=\"{kind}\" aria-label=\"Tint\"\n");
+        let plan = contract::compile(&source).unwrap();
+        let selected = select_for_plan(&plan, &config, true);
+        let (_, swift) = emit_links(&selected);
+        for class in ["class SceneColorWellView", "struct ColorChoice"] {
+            assert_eq!(swift.contains(class), kind == "color", "{kind} {class}");
+        }
+    }
+}
+
+#[test]
 fn worker_windows_only_buffer_opening_keys_when_the_plan_can_use_them() {
     for (binding, child, needed, ordered) in [
         ("", "text \"No keys\"", false, false),
@@ -400,7 +415,7 @@ fn element_reveal_only_links_with_a_scroll_command() {
         assert_eq!(selected.host_commands, enabled);
         assert_eq!(selected.reveal, enabled);
         let (_, swift) = emit_links(&selected);
-        assert_eq!(swift.contains("macRevealOrigin("), enabled);
+        assert_eq!(swift.contains("func revealOffset("), enabled);
         let product =
             exact_core_link::emit_appkit(&plan, false, false, true, selected.scene_admission)
                 .unwrap();
@@ -438,7 +453,7 @@ fn a_reveal_that_names_an_action_is_answered_where_nothing_scrolls() {
         let selected = select_for_plan(&plan, &MacosAppConfig::defaults_for("Reveal"), true);
         let (_, swift) = emit_links(&selected);
         assert_eq!(swift.contains("final class RevealResults"), observer);
-        assert_eq!(swift.contains("macRevealOrigin("), observer);
+        assert_eq!(swift.contains("func revealOffset("), observer);
     }
 }
 
@@ -470,6 +485,7 @@ fn window_commands_link_without_a_field_or_a_sibling() {
         ("focus()", true),
         ("hideWindow()", true),
         ("exitFullscreen()", true),
+        ("requestFullscreen()", true),
         ("setWindowOpacity(0.25)", true),
         (r#"focus("editor")"#, false),
         ("blur()", false),
@@ -1179,13 +1195,14 @@ fn worker_opens_only_a_literal_cover_root_before_the_first_frame() {
 }
 
 #[test]
-fn only_controlled_content_editors_link_mac_growth() {
+fn only_controlled_content_and_named_font_editors_link_mac_growth() {
     let config = MacosAppConfig::defaults_for("Compose");
     for (style, growing) in [
         ("", false),
         (r#"field-sizing="fixed""#, false),
         (r#"resize="none""#, false),
         (r#"markup="markdown""#, false),
+        (r#"font-family="Georgia, serif""#, true),
         (r#"field-sizing="content""#, true),
         (r#"field-sizing="content" markup="markdown""#, true),
         (r#"field-sizing="content" resize="none""#, true),

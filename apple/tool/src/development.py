@@ -16,6 +16,11 @@ from xml.parsers import expat
 APP = "application-identifier"
 TEAM = "com.apple.developer.team-identifier"
 HEALTH = "com.apple.developer.healthkit"
+SERVICES = "com.apple.developer.icloud-services"
+CONTAINERS = "com.apple.developer.icloud-container-identifiers"
+ENVIRONMENT = "com.apple.developer.icloud-container-environment"
+UBIQUITY = "com.apple.developer.ubiquity-container-identifiers"
+APP_GROUPS = "com.apple.security.application-groups"
 PREFIX = "$(AppIdentifierPrefix)"
 LIMIT = 2 * 1024 * 1024
 
@@ -84,6 +89,13 @@ def permits(pattern, value):
     return pattern == value or (pattern.endswith(".*") and value.startswith(pattern[:-1]))
 
 
+def allows(allowed, value):
+    """Whether a profile allows each value. A trailing * in the profile stands for any ending."""
+    patterns = [p for p in (allowed if isinstance(allowed, list) else [allowed]) if isinstance(p, str)]
+    return all(any(p == v or p.endswith("*") and v.startswith(p[:-1]) for p in patterns)
+               for v in (value if isinstance(value, list) else [value]))
+
+
 def grants(profile, required, device, now):
     platforms = profile.get("Platform")
     require(strings(platforms) and "iOS" in platforms, "Platform")
@@ -120,6 +132,13 @@ def grants(profile, required, device, now):
                     "Enable Sign in with Apple for the App ID. Regenerate the development "
                     f'provisioning profile with {key} = ["Default"] and build again. '
                     "Use --unsigned if this build does not need to sign in.")
+        elif key in (SERVICES, CONTAINERS, ENVIRONMENT, UBIQUITY):
+            require(strings(required.get(CONTAINERS)), "Entitlements." + CONTAINERS)
+            require((value == "Development" if key == ENVIRONMENT else strings(value))
+                    and allows(grant, value), field,
+                    "Turn on iCloud for the App ID, assign it the container "
+                    f"{' and '.join(required[CONTAINERS])} and regenerate the development profile. "
+                    f"It must allow {key} = {json.dumps(value)}.")
         elif key in (HEALTH, "get-task-allow"):
             require(value is True, field)
         elif key in ("keychain-access-groups", "com.apple.developer.associated-domains"):
@@ -133,6 +152,11 @@ def grants(profile, required, device, now):
                 require(grant == "*" or strings(grant) and all("*" in grant or v in grant for v in value),
                         field, "Enable Associated Domains for the App ID and regenerate the development "
                         "profile to cover every domain in host.ios.associatedDomains and passkeys.rpId.")
+        elif key == APP_GROUPS:
+            require(strings(value), field)
+            require(strings(grant) and all(v in grant for v in value), field,
+                    f"Enable App Groups for the App ID, assign it {', '.join(value)} "
+                    "and regenerate the development profile.")
         else:
             raise Refusal(field)
         result[key] = value

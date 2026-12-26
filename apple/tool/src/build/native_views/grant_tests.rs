@@ -116,6 +116,175 @@ fn seeded_device_grants_reach_the_bundle_of_each_apple_host() {
     ]));
 }
 
+/// App Store Connect refuses a CloudKit app without the Production environment (90046).
+#[test]
+fn seeded_cloudkit_signs_its_container_and_the_environment_of_the_signature() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let dir = root.join("modules/cloud");
+    fs::create_dir_all(dir.join("ios")).unwrap();
+    fs::write(dir.join("ios/Provider.swift"), "").unwrap();
+    fs::write(
+        dir.join("module.contract"),
+        "module:\n  requires device.cloudkit\n  async sync() -> string\n",
+    )
+    .unwrap();
+    let entry = root.join("app.contract");
+    fs::write(
+        &entry,
+        "use sync from \"local/cloud\"\ncomponent App:\n  mutation answer as shape string\n  action start:\n    send answer = sync()\n  view:\n    button \"Sync\" press=start\n",
+    )
+    .unwrap();
+    let build = |grants: &[&str]| {
+        let manifest = serde_json::json!({
+            "app": {"name": "Notes", "id": "org.example.notes"},
+            "packages": ["local/cloud"],
+            "grants": grants,
+        });
+        fs::write(root.join("app.json"), manifest.to_string()).unwrap();
+        ios(&contract::compile_path(&entry).unwrap(), root)
+    };
+    let shared = "device.cloudkit iCloud.org.example.shared";
+    for (grant, container) in [
+        ("device.cloudkit", "iCloud.org.example.notes"),
+        (shared, "iCloud.org.example.shared"),
+    ] {
+        let packages = build(&[grant]).unwrap();
+        for (sdk, development, environment) in [
+            (SdkTarget::Device, true, "Development"),
+            (SdkTarget::Device, false, "Production"),
+            (SdkTarget::Simulator, false, "Development"),
+        ] {
+            let app = packages.ios_entitlements(
+                &Default::default(),
+                "org.example.notes",
+                sdk,
+                development,
+                false,
+            );
+            assert_eq!(
+                serde_json::to_value(&app.devices).unwrap(),
+                serde_json::json!({
+                    "com.apple.developer.icloud-container-environment": environment,
+                    "com.apple.developer.icloud-container-identifiers": [container],
+                    "com.apple.developer.icloud-services": ["CloudKit"],
+                })
+            );
+            let xml = app.plist(false);
+            assert!(xml.contains(&format!(
+                "<key>com.apple.developer.icloud-container-environment</key><string>{environment}</string>"
+            )));
+            assert!(app.widget_extension(&Default::default()).devices.is_empty());
+        }
+    }
+    for (grants, says) in [
+        (vec![], "Add device.cloudkit to app.json grants"),
+        (vec!["device.cloudkit", shared], "keep one line"),
+        (vec!["device.cloudkit purpose.sync"], "iCloud.<name>"),
+    ] {
+        let error = build(&grants).err().unwrap();
+        assert!(error.contains(says), "{error}");
+    }
+}
+
+#[test]
+fn seeded_icloud_documents_sign_four_keys_and_share_two_with_cloudkit() {
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path();
+    let dir = root.join("modules/books");
+    fs::create_dir_all(dir.join("ios")).unwrap();
+    fs::write(dir.join("ios/Provider.swift"), "").unwrap();
+    let entry = root.join("app.contract");
+    fs::write(
+        &entry,
+        "use list from \"local/books\"\ncomponent App:\n  mutation answer as shape string\n  action start:\n    send answer = list()\n  view:\n    button \"List\" press=start\n",
+    )
+    .unwrap();
+    let build = |requires: &[&str], grants: &[&str]| {
+        let requires: String = (requires.iter())
+            .map(|name| format!("  requires {name}\n"))
+            .collect();
+        fs::write(
+            dir.join("module.contract"),
+            format!("module:\n{requires}  async list() -> string\n"),
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "app": {"name": "Reader", "id": "org.example.reader"},
+            "packages": ["local/books"],
+            "grants": grants,
+        });
+        fs::write(root.join("app.json"), manifest.to_string()).unwrap();
+        ios(&contract::compile_path(&entry).unwrap(), root)
+    };
+    let signed = |packages: &Packages, development| {
+        let app = packages.ios_entitlements(
+            &Default::default(),
+            "org.example.reader",
+            SdkTarget::Device,
+            development,
+            false,
+        );
+        serde_json::to_value(&app.devices).unwrap()
+    };
+    let documents = "device.icloud-documents";
+    let cloudkit = "device.cloudkit";
+    let (own, shared) = ("iCloud.org.example.reader", "iCloud.org.example.shared");
+    let line = format!("{documents} {shared}");
+    for (requires, grants, services, containers, ubiquity) in [
+        (
+            vec![documents],
+            vec![documents],
+            vec!["CloudDocuments"],
+            vec![own],
+            own,
+        ),
+        (
+            vec![documents],
+            vec![&*line],
+            vec!["CloudDocuments"],
+            vec![shared],
+            shared,
+        ),
+        // Both grants: each service, and each container once.
+        (
+            vec![documents, cloudkit],
+            vec![documents, cloudkit],
+            vec!["CloudDocuments", "CloudKit"],
+            vec![own],
+            own,
+        ),
+        (
+            vec![documents, cloudkit],
+            vec![&*line, cloudkit],
+            vec!["CloudDocuments", "CloudKit"],
+            vec![own, shared],
+            shared,
+        ),
+    ] {
+        let packages = build(&requires, &grants).unwrap();
+        for (development, environment) in [(true, "Development"), (false, "Production")] {
+            assert_eq!(
+                signed(&packages, development),
+                serde_json::json!({
+                    "com.apple.developer.icloud-container-environment": environment,
+                    "com.apple.developer.icloud-container-identifiers": containers,
+                    "com.apple.developer.icloud-services": services,
+                    "com.apple.developer.ubiquity-container-identifiers": [ubiquity],
+                })
+            );
+        }
+    }
+    let error = build(&[documents], &[]).err().unwrap();
+    assert!(
+        error.contains("Add device.icloud-documents to app.json grants"),
+        "{error}"
+    );
+    // The grant alone signs nothing.
+    let plain = build(&[], &[documents]).unwrap();
+    assert_eq!(signed(&plain, false), serde_json::json!({}));
+}
+
 #[test]
 fn permission_requires_an_app_declared_purpose_for_the_selected_grant() {
     let app = tempfile::tempdir().unwrap();
@@ -188,8 +357,11 @@ component App:
             false,
             false,
         );
-        assert_eq!(app.healthkit, grant.starts_with("device.health-"));
-        assert!(!app.share_extension(&Default::default()).healthkit);
+        assert_eq!(
+            app.devices.contains_key("com.apple.developer.healthkit"),
+            grant.starts_with("device.health-")
+        );
+        assert!(app.share_extension(&Default::default()).devices.is_empty());
     }
     fs::write(
         dir.join("module.contract"),

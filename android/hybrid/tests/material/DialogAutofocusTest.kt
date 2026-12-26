@@ -1,13 +1,17 @@
 package exact.android
 
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.InputMethodManager
 import exact.android.images.ImageStore
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -35,9 +39,12 @@ class DialogAutofocusTest {
         activity, scene, measurer, images, vectors, theme,
         { _, _, _ -> }, { _, _ -> }, { _, _, _, _, _ -> }, {},
     )
+    /** How often the host asked the app to close a dialog. */
+    private val closes = AtomicInteger()
+    private val owner = OwnerGate("DialogAutofocusTest")
     private val dialogs = ExactDialogHost(
-        activity, scene, measurer, images, vectors, theme, OwnerGate("DialogAutofocusTest"),
-        handleProvider = { 0L }, nowMsProvider = { 0L }, onDrainOwner = {}, onPress = { _, _, _ -> },
+        activity, scene, measurer, images, vectors, theme, owner,
+        handleProvider = { closes.incrementAndGet(); 0L }, nowMsProvider = { 0L }, onDrainOwner = {}, onPress = { _, _, _ -> },
         onScrollReport = { _, _, _ -> }, onGestureCommit = { _, _, _, _, _, _ -> },
         onCreateSheetFieldHost = { root, canvas, active ->
             ExactFieldHost(
@@ -74,10 +81,10 @@ class DialogAutofocusTest {
             .setSoftInputVisibilityHandler { keyboard = it }
     }
 
-    private fun show(kind: Int, open: Int, dark: Boolean = false) {
+    private fun show(kind: Int, open: Int, dark: Boolean = false, closedby: Int = 2) {
         val tail = ByteBuffer.allocate(128).order(ByteOrder.LITTLE_ENDIAN)
         tail.putInt(ExactDialogHost.DIALOG_TAIL_MAGIC).putInt(1).putInt(10).putInt(1)
-        tail.put(kind.toByte()).put(1).put(2).put(open.toByte()).put(GRABBER_AUTO.toByte()).putInt(0)
+        tail.put(kind.toByte()).put(1).put(closedby.toByte()).put(open.toByte()).put(GRABBER_AUTO.toByte()).putInt(0)
         repeat(3) { tail.putInt(0) }
         tail.putInt(0)
         if (open != 0) tail.putInt(1).putInt(10) else tail.putInt(0)
@@ -125,6 +132,37 @@ class DialogAutofocusTest {
         show(0, open = 1, dark = true)
         assertNotSame(first, dialogs.topFields())
         assertEquals(13, focused())
+    }
+
+    @Test fun accessibilityServicesReachTheFieldOfAnAlertWhileItIsInFront() {
+        show(0, open = 1)
+        val field = dialogs.topFields()!!.bindings.getValue(12).view
+        assertTrue(field.createAccessibilityNodeInfo().isEditable)
+        dialogs.onActivityActiveChanged(false)
+        assertFalse(field.createAccessibilityNodeInfo().isEditable)
+        dialogs.onActivityActiveChanged(true)
+        assertTrue(field.createAccessibilityNodeInfo().isEditable)
+    }
+
+    /** TalkBack passes a text by if a layout around it says that it takes a press. */
+    @Test fun aPressBesideASheetClosesItAndNoLayoutAroundItIsAButton() {
+        for (closedby in listOf(2, 1)) {
+            show(1, open = 1, closedby = closedby)
+            val field = dialogs.topFields()!!.bindings.getValue(12).view
+            val around = generateSequence(field.parent) { it.parent }.filterIsInstance<View>().toList()
+            for (layout in around) layout.createAccessibilityNodeInfo().let {
+                assertFalse("$layout", it.isClickable || it.isFocusable)
+            }
+            val before = closes.get()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val touch = MotionEvent.obtain(0, 0, action, 1f, 1f, 0)
+                around.last().dispatchTouchEvent(touch)
+                touch.recycle()
+            }
+            CountDownLatch(1).run { owner.post(::countDown); await() }
+            assertEquals(if (closedby == 2) 1 else 0, closes.get() - before)
+            show(1, open = 0)
+        }
     }
 
     @Test fun aFieldThatTakesNoTextIsPassedBy() {

@@ -2,7 +2,7 @@
 
 # Standard packages
 
-Exact includes 20 standard packages, named `@exact/<name>`. Their
+Exact includes 22 standard packages, named `@exact/<name>`. Their
 declarations ship with the toolchain. Check which operations your hosts can run
 before adding a package to
 [`packages` in `app.json`](../contract/reference/APP-JSON.md#packages-and-modules).
@@ -36,10 +36,14 @@ On **iOS, Android, macOS and Linux**, Contract can call
   can also record video with sound through [`@exact/media`](#exactmedia)
   and call `scheduleLocal`, `subscribePush` and `unsubscribePush`
   from [`@exact/notifications`](#exactnotifications).
-- Standalone iOS apps without collections, Canvas drawers or `worlds` can
-  scan codes with the camera through [`@exact/barcode-scanner`](#exactbarcode-scanner).
+- Standalone iOS apps without collections, Canvas drawers or `worlds`, and web
+  apps, can scan codes with the camera through
+  [`@exact/barcode-scanner`](#exactbarcode-scanner).
 - Standalone iOS, macOS and Android apps without collections, and web apps,
   can use [`@exact/passkeys`](#exactpasskeys). On iOS, the app must also omit
+  Canvas drawers and `worlds`.
+- Standalone iOS and macOS apps without collections can use
+  [`@exact/dictionary`](#exactdictionary). On iOS, the app must also omit
   Canvas drawers and `worlds`.
 - Standalone macOS and Android apps without collections can call
   `scheduleLocal`. Those Android apps can also call `cancelLocal`,
@@ -73,10 +77,11 @@ Check each package's entry for browser requirements.
 |---|---|---|
 | [`@exact/auth-session`](#exactauth-session) | Sign in through the system browser | `openAuthSession` |
 | [`@exact/background`](#exactbackground) | Recurring and one-shot background sync | Refused |
-| [`@exact/barcode-scanner`](#exactbarcode-scanner) | Show the camera and report barcodes and QR codes | Refused |
+| [`@exact/barcode-scanner`](#exactbarcode-scanner) | Show the camera and report barcodes and QR codes | `barcode-scanner`, `getSupportedFormats` |
 | [`@exact/clipboard`](#exactclipboard) | Read and write the clipboard | `readText`, `writeText`, `writeHtml` |
 | [`@exact/contacts`](#exactcontacts) | Let a person choose contacts | `selectContacts` |
 | [`@exact/device`](#exactdevice) | Device and network details | `getInfo`, `getNetwork`, `networkChanges` |
+| [`@exact/dictionary`](#exactdictionary) | Look a word up in the system dictionary | Refused |
 | [`@exact/in-app-browser`](#exactin-app-browser) | Read a link in the system browser | `openBrowser` |
 | [`@exact/keyboard`](#exactkeyboard) | Hide the software keyboard | `dismiss` |
 | [`@exact/local-auth`](#exactlocal-auth) | Biometric or passcode check | Refused |
@@ -88,13 +93,15 @@ Check each package's entry for browser requirements.
 | [`@exact/oauth`](#exactoauth) | OAuth 2.0 and OpenID Connect | Refused |
 | [`@exact/passkeys`](#exactpasskeys) | Create a passkey and sign in with it | `create`, `get`, `isSupported` |
 | [`@exact/photos`](#exactphotos) | Pick photos and videos | `pickMedia` |
+| [`@exact/shader`](#exactshader) | Draw a WGSL fragment shader in a canvas | The `shader` surface, with WebGPU |
 | [`@exact/sign-in`](#exactsign-in) | Sign in with Apple or Google | `signInWithApple` and `signInWithGoogle` with the provider's SDK, plus `getAppleCredentialState` |
 | [`@exact/translation`](#exacttranslation) | Check and prepare language pairs and translate offline | Refused |
 | [`@exact/webview`](#exactwebview) | Private browser tabs and web view storage partitions | Refused |
 
-Contract imports operations, result shapes, the `Map` view from
-`@exact/maps`, the iOS `barcode-scanner` view from
-`@exact/barcode-scanner`, the macOS `Browser` view from `@exact/webview`, the
+Contract imports operations, result shapes, sets of names such as
+`BarcodeFormat`, the `Map` view from `@exact/maps`, the iOS and web
+`barcode-scanner` view from `@exact/barcode-scanner`, the web `shader` surface
+from `@exact/shader`, the macOS `Browser` view from `@exact/webview`, the
 `audioLevel` stream from `@exact/media`, the `networkChanges` stream from
 `@exact/device` and, on the web, the `pushEvents` stream from
 `@exact/notifications`.
@@ -121,17 +128,23 @@ export async function whereAmI(): Promise<{ text: string }> {
 | Host | Operations `app.ts` can call |
 |---|---|
 | Web | Those in the table above, except the ones that need a press, plus `writePng` |
-| iOS | `canAuthenticate`, `getInfo`, `getNetwork`, `getCurrentPosition`, `geolocationPermission`, `isSupported`, `stopAudioRecording`, `stopVideoRecording`, `setVideoRecordingMuted`, `scheduleLocal`, `subscribePush`, `unsubscribePush`, `translate` and `translationStatus` |
+| iOS | `canAuthenticate`, `getInfo`, `getNetwork`, `getCurrentPosition`, `geolocationPermission`, `isSupported`, `stopAudioRecording`, `stopVideoRecording`, `setVideoRecordingMuted`, `scheduleLocal`, `subscribePush`, `unsubscribePush`, `translate`, `translationStatus` and `hasDefinition` |
 | Android | `canAuthenticate`, `getInfo`, `getNetwork`, `getCurrentPosition`, `geolocationPermission`, `isSupported`, `startAudioRecording`, `stopAudioRecording`, `scheduleLocal`, `cancelLocal`, `subscribePush` and `unsubscribePush` |
-| macOS | `canAuthenticate`, `getInfo`, `getNetwork`, `isSupported`, `stopAudioRecording`, `scheduleLocal`, `translate` and `translationStatus` |
+| macOS | `canAuthenticate`, `getInfo`, `getNetwork`, `isSupported`, `stopAudioRecording`, `scheduleLocal`, `translate`, `translationStatus` and `hasDefinition` |
 
 An operation that needs a press runs only from a Contract action. Importing
 one, such as `authenticate`, `openBrowser`, `readText` or `pickMedia`, reports
-`contract-ts-press`. Streams and views also stay in Contract. On iOS,
+`contract-ts-press`. Streams, views and `getSupportedFormats` also stay in
+Contract. On iOS,
 Android, macOS and Linux, call `writeText` in Contract. On Linux, send and
 dismiss reminders there too. On iOS and macOS, start an audio recording
 there. Ask for permission to notify in Contract too: `scheduleLocal` with
 `requestPermission: true` needs a press. `tapUrl` is a Contract option.
+
+If a platform refuses one of a package's operations in `app.ts`, import the
+others by name. `exact check` refuses `const m = media` after
+`import * as media from "@exact/media"` for iOS, because `m` could start a
+recording.
 
 You can leave out an optional field. An absent field in a reply is
 `undefined`. When a package refuses a call, its promise rejects.
@@ -178,6 +191,12 @@ of `web`, `ios`, `macos`, `android`, `linux` and `windows` listed under
 `host`, even if the host's settings are empty. Run `exact check web`, for
 example, to check only the web.
 
+A package can be for some platforms only. Import it in a platform's own
+file, such as `links.ios.contract`, and choose the file with
+[`by platform`](../docs/site/pages/styles.md#give-a-platform-its-own-styles).
+List the package in `packages` once. Each target links it, and checks its
+requirements, only if the files of that target use it.
+
 If the entry file has another name or none of those hosts is configured,
 plain `exact check` can miss a required grant. Name the target you plan
 to build. With no target, `exact check --strict` also checks the preview
@@ -186,7 +205,7 @@ used by `exact open` and `exact test`.
 | Diagnostic | Cause |
 |---|---|
 | `manifest-package-unlisted` | Contract imports a package that `packages` does not list. |
-| `manifest-package-unused` | `packages` lists a package that no Contract file imports. |
+| `manifest-package-unused` | `packages` lists a package that the app's files use on no platform. |
 | `manifest-grant-missing` | A called operation needs a grant that `grants` does not list. |
 | `manifest-config-missing` | A called operation needs a `config` value that is missing or empty. |
 | `manifest-usage-description-missing` | An Apple target needs a usage description under `apple.permissions`. |
@@ -268,11 +287,12 @@ scope a standard package grant to an origin.
 
 ### `@exact/barcode-scanner`
 
-iOS only. `barcode-scanner` shows the picture of the back camera and
-reports the codes in it. Other targets refuse the package by name.
+On iOS and the web, `barcode-scanner` shows the picture of a camera and reports
+the codes in it. Other targets refuse the package by name.
 
 In `app.json`, add the package and the grant, and say why the app uses the
-camera. iOS shows this text when it asks for permission.
+camera. iOS shows this text when it asks for permission. For the web, also run
+`npm install zxing-wasm@3.1.9` in the app.
 
 ```json
 {
@@ -293,54 +313,100 @@ use barcode-scanner, DetectedBarcode, ScannerRefusal from "@exact/barcode-scanne
 component App:
   state open = false
   state lit = false
+  state front = false
   state status = "Scan a ticket"
   action start:
     open = true
   action light:
     lit = !lit
+  action turn:
+    front = !front
   action found(code: DetectedBarcode):
     status = code.rawValue
     open = false
   action refuse(refusal: ScannerRefusal):
     status = refusal.message
+    open = false
   view:
     column gap=12:
-      barcode-scanner active=open torch=lit formats=["qr_code", "ean_13"] detect=found unavailable=refuse width="100%" height=320 border-radius=24
+      barcode-scanner active=open facing=(front ? "user" : "environment") torch=lit formats=["qr_code", "ean_13"] detect=found unavailable=refuse width="100%" height=320 border-radius=24
       text status
       button "Scan" press=start
       button "Light" press=light
+      button "Turn the camera" press=turn
 ```
 
 Give the view a width and height. The picture fills it and is cropped to fit.
 
 | Property | Value |
 |---|---|
-| `active` | `false` stops the camera. The default is `true`. The camera also stops while the view is not on screen. |
-| `formats` | The kinds of code to report. The default is all of them: `aztec`, `codabar`, `code_39`, `code_93`, `code_128`, `data_matrix`, `ean_8`, `ean_13`, `itf`, `pdf417`, `qr_code`, `upc_a` and `upc_e`. |
+| `active` | `false` stops the camera. The default is `true`. The camera also stops while the view is not on screen. It keeps running under a dialog and with `visibility="hidden"`, so set `active` to `false` there. |
+| `facing` | `"environment"` for the back camera, which is the default, or `"user"` for the front camera. A new value switches the camera while the view stays. A device without that camera uses another one, such as the webcam of a laptop. |
+| `formats` | The kinds of code to report. The default is all of them: `aztec`, `codabar`, `code_39`, `code_93`, `code_128`, `data_matrix`, `ean_8`, `ean_13`, `itf`, `pdf417`, `qr_code`, `upc_a` and `upc_e`. The scan leaves out a kind that the camera cannot read. |
 | `torch` | `true` lights the torch while the camera runs. A device without one ignores it. |
 
 `detect` receives a `DetectedBarcode` for each new code. A code that stays in
 the picture is reported once. It is reported again after it was out of the
-picture for one second, or after the camera stopped and started. The fields
-have the names of the [Barcode Detection API](https://wicg.github.io/shape-detection-api/#detectedbarcode-section):
+picture for one second, or after the camera stopped and started or changed. The
+fields have the names of the [Barcode Detection API](https://wicg.github.io/shape-detection-api/#detectedbarcode-section):
 
 | Field | Value |
 |---|---|
 | `rawValue` | The text of the code |
 | `format` | One of the names above |
 | `boundingBox` | `{ x, y, width, height }` |
-| `cornerPoints` | Points `{ x, y }`, clockwise from the top left corner of the code |
+| `cornerPoints` | Points `{ x, y }`, normally four, clockwise. The first is the corner at the top left when the code is held upright |
 
-Coordinates are CSS pixels from the top left corner of the view. An `ean_13`
-code that starts with `0` is also a UPC-A code. It arrives as `upc_a` with 12
-digits when `formats` includes `upc_a`, and otherwise as `ean_13`.
+As in the Barcode Detection API, the corners belong to the code, not to the
+picture: the first corner of a code that is upside down is at the bottom right.
+Coordinates are CSS pixels from the top left corner of the view. The picture of
+the front camera is mirrored, because people expect a mirror. The box and the
+corners follow the mirrored picture, so a frame that you draw with them lies
+over the code. On the web, only `facing="user"` mirrors the picture. A webcam
+that stands in for the back camera shows it as it is.
+
+An `ean_13` code that starts with `0` is also a UPC-A code. It arrives as
+`upc_a` with 12 digits when `formats` includes `upc_a`, and otherwise as
+`ean_13`.
 
 The view asks for the camera when it is first active on screen. `unavailable`
 receives a `ScannerRefusal` when the camera cannot run. Its `message` can be
 shown to a person, and its `reason` is `denied` (no permission), `missing` (no
-back camera, as in the iOS simulator) or `failed` (the camera did not start or
-stopped). After `denied`, iOS does not ask again. The person can allow the
-camera in Settings. Offer a text field for the code in these cases.
+camera, as in the iOS simulator) or `failed` (the camera did not start, it
+stopped, or it can read none of the `formats`). The camera is then off. Change
+`active` or `facing` to try again. After `denied`, iOS does not ask again. The
+person can allow the camera in Settings. Offer a text field for the code in
+these cases.
+
+| Operation | Options | Result | Grants |
+|---|---|---|---|
+| `getSupportedFormats` | none | `BarcodeFormat[]` | none |
+
+`getSupportedFormats` lists the formats that the device can read, with the
+names above. Read it with a resource. It needs no grant, does not start the
+camera and works without the view. iOS and the web read all 13 today.
+An iOS app with collections, Canvas drawers or `worlds` cannot call it, and
+`exact check` says so.
+
+```contract
+use getSupportedFormats, BarcodeFormat from "@exact/barcode-scanner"
+
+component App:
+  resource formats = getSupportedFormats() as shape BarcodeFormat[]
+  view:
+    scroll width="100%" height="100%":
+      for name in formats key=name:
+        text name
+```
+
+On the web, serve the page over HTTPS. The page reads codes with the browser's
+[`BarcodeDetector`](https://developer.mozilla.org/en-US/docs/Web/API/BarcodeDetector)
+if that knows the `formats`. Otherwise it loads the decoder, about 340 KB
+compressed, when the camera starts, and decodes in a worker. To use the
+browser's detector in more places, list only the `formats` you need. If you set
+a Content Security Policy, allow `worker-src 'self'`. If the server sends one
+with `exact-pkg/barcode-scanner/*/decoder.mjs`, it must allow
+`'wasm-unsafe-eval'` in `script-src`. The page itself does not need that.
 
 ### `@exact/clipboard`
 
@@ -511,6 +577,52 @@ test "The network returns within one frame":
   expect text "edit" == "Saved"
   expect fetch "https://notes.example/edits/42" times == 3
 ```
+
+### `@exact/dictionary`
+
+Look a word up in the system dictionary on iOS and macOS. Use a standalone
+app without collections. On iOS, leave out Canvas drawers and `worlds` too.
+Add `"packages": ["@exact/dictionary"]` in `app.json`.
+
+| Operation | Options | Result | Grants |
+|---|---|---|---|
+| `hasDefinition` | `term: string` | `bool` | none |
+| `lookUp` | `term: string`, `element?: string` | `bool` | none |
+
+```contract
+use hasDefinition, lookUp from "@exact/dictionary"
+
+component App:
+  state word = "tide"
+  mutation known as shape bool
+  mutation shown as shape bool
+  action turn(next: string):
+    word = next
+    send known = hasDefinition(term=next)
+  action define:
+    send shown = lookUp(term=word, element="headword")
+  view:
+    column:
+      text word id="headword"
+      button "Next word" press=turn("ephemeral")
+      if known ?? false:
+        button "Look up" press=define
+```
+
+`hasDefinition` searches the dictionaries that the person has installed.
+Send it when the word changes.
+
+Call `lookUp` from a press. On iPhone and iPad it opens the system's
+dictionary over the screen, also for a word without a definition, because the
+person can install more dictionaries there. It answers `true` when the person
+closes the dictionary. If the screen that asked goes away, the dictionary goes
+with it.
+
+On macOS the definition opens beside the word, and `lookUp` answers `true` at
+once. `element` is the `id` of the element that shows the word, which can be
+one word or a whole sentence. Without it, the definition opens at the element
+that was pressed. Nothing opens and `lookUp` answers `false` if the word is
+scrolled out of sight, or if no element or more than one has the `id`.
 
 ### `@exact/in-app-browser`
 
@@ -698,7 +810,7 @@ only when `status` is `"located"`.
 | `"located"` | `coords` holds the position. |
 | `"prompt"` | Android needs a press before it can ask. Call again from a button. |
 | `"denied"` | The person or a device setting refused. |
-| `"unavailable"` | The device cannot find its position, or the person left an Android app before it could. |
+| `"unavailable"` | The device cannot find its position, or the Android app is no longer on the screen. |
 | `"timeout"` | No position arrived within 15 seconds. |
 
 These outcomes are replies, so the mutation succeeds. iOS and the web can
@@ -1501,6 +1613,27 @@ The document picker passes the selected files to
 `action picked(files: Picked[])`. To respond when a person cancels the
 picker, add `cancel=stop` to the input and declare `action stop` without
 parameters. The Photos library needs a separate picker.
+
+### `@exact/shader`
+
+Web only. `shader` draws one WGSL fragment shader in a `canvas`. Other targets
+refuse the package by name. It needs no grant. The
+[shader recipe](../contract/reference/docs/recipes/gpu-shader.md) has a complete
+app, the uniforms and what each argument accepts.
+
+```contract
+use shader, ShaderState from "@exact/shader"
+
+component App:
+  resource fx = exactSurface("fog") as shape ShaderState
+  view:
+    column:
+      canvas id="fog" surface=shader(src="assets/fog.wgsl", renderScale=0.5) width="100%" height=240 aria-hidden=true
+      text fx.error
+```
+
+`ShaderState` is `{ ready: bool, error: string }`. `ready` is true once the canvas
+has drawn, and `error` says why it cannot.
 
 ### `@exact/sign-in`
 

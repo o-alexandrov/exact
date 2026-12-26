@@ -108,9 +108,11 @@ Put a `header` first in the route's component, after an optional `head`. Give it
 | `role="status"` text | An item on the corresponding side on iOS. The Mac toolbar skips it. |
 | The first other text after the heading | The subtitle, on macOS and on iOS 26 and later |
 | The first `input type="search"` | The search field |
-| The first `role="tablist"` | A segmented control in place of the title |
+| The first `role="tablist"` | A segmented control, one segment for each tab: in place of the title on iOS, in the middle of the toolbar on macOS. Keep the heading. It still names the page for the Back button’s history and for screen readers. |
 
-The web keeps the header at the top of the page, and Android and Linux draw it as you wrote it. None of them adds a Back button, so write one in each pushed screen, as `Message` does above. Without it, a person on Android has only the system gesture. Beside the inbox in a wide window, the same control closes the message.
+The web, Android and Linux draw the header in the page as you wrote it. Before a [`scroll document`](#going-back), the web also keeps it at the top of the window. None of them adds a Back button, so write one in each pushed screen, as `Message` does above. Without it, a person on Android has only the system gesture. Beside the inbox in a wide window, the same control closes the message.
+
+On these hosts the `header` is an ordinary box, so its title and buttons stand under each other until you lay them out. Write `display="flex" align-items="center"` on the `header` and `flex=1` on the title to put them in one row, as this app does. To keep a subtitle under the title, put both in a `column` with `flex=1`. With `viewport-fit="cover"` on the root, give the `header` `padding-top="var(--exact-safe-area-inset-top)"` to keep it clear of the status bar. On a screen that does not scroll, put this padding [on the route](pitfalls.md#a-safe-area-inset-is-zero-inside-a-route) instead, so that the content also starts below the bar on iOS.
 
 - `exact check` warns [`lower-header-unplaced`](#warnings-and-refusals) for anything else in the header, such as a second search field. iOS leaves it out.
 - To let a large title shrink as the list scrolls, set `navigationScroll` on the route's outer element to the `id` of the `scroll` or `list`.
@@ -188,6 +190,53 @@ On iOS 26 and later, an iPhone shows search as a field or a button to fit the wi
 
 The row must be the last child of the route's outer element, and the screen needs a navigation bar. Use one search field for each screen, here or in the `header`. The web, macOS and Android draw the row where you wrote it. Linux and Windows refuse `toolbarPlacement`.
 
+### Put controls beside the search field
+
+On iOS and macOS, one control can stand with the search field and choose what it searches. Write it next to the `input`, with `toolbarPlacement="search"` and the field's `id` in `aria-controls`. A `select` becomes a row of scopes. A `button` with `aria-pressed` turns one scope on and off, and shows its image if it has one.
+
+```contract
+routes nav:
+  home "/"
+
+component App:
+  state query = ""
+  state scope = "book"
+  state pad = false
+  action search(value: string):
+    query = value
+  action choose(value: string):
+    scope = value
+  action searching(event: ToggleEvent):
+    pad = event.newState == "open"
+  action done:
+    close("words")
+  view:
+    main width="100%" height="100%":
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}` flex=1:
+          header:
+            h1 "Words"
+            row:
+              input id="words" type="search" value=query input=search toggle=searching aria-label="Search words"
+              select value=scope change=choose aria-controls="words" aria-label="Search in" toolbarPlacement="search" searchScopeActivation="text-entry":
+                option "This Book" value="book"
+                option "Library" value="library"
+          text `${query} in ${scope}`
+          if pad:
+            button "Done" press=done
+```
+
+These choices are for the search of a route's `header` on iOS. `exact check` refuses them on the other hosts.
+
+| Write | Result |
+| --- | --- |
+| `searchScopeActivation="text-entry"` on the `select` | The scopes appear with the first character and stay until the search ends. Without it they appear with the search. |
+| `searchBarPlacement="stacked"` on the `input` | The field has a row of its own below the title at every width. Without it, or with `"automatic"`, the system chooses the place. A change during a search takes effect when the search closes. |
+| `toggle` on the `input` | A `ToggleEvent` when the search opens or closes. The search stays open while the keyboard is away or the query is empty. |
+| `close("words")` in an action | Ends the search as Cancel does. The field's `cancel` runs, and `preventDefault()` in it keeps the query. |
+
+An `option` with `disabled` stays visible and cannot be chosen, on macOS and in a page on iOS. The search bar of an iOS `header` cannot show that, so leave the option out with an `if` there.
+
 ### Hide the bar or make it clear
 
 `navigationBar` on the route's outer element takes one of five values:
@@ -201,6 +250,8 @@ The row must be the last child of the route's outer element, and the screen need
 | `opaque` | A background behind the title and buttons, also at the top of the content. |
 
 From iOS 26 an `opaque` bar has no background behind a large title, because UIKit would draw it over the title. It appears when the title shrinks. For a background from the start, give the heading a small title, such as `aria-level=2`.
+
+In an iOS [sheet](#sheets), an `opaque` bar takes the solid `background-color` of the route's outer element.
 
 `clear` and `opaque` change the iOS bar. Android, the web and macOS show your `header` as with `auto`, and Linux draws it without its background for `clear`.
 
@@ -303,7 +354,7 @@ On Android, Back on the first screen of any tab leaves the app.
 
 On the web, Back and Forward put the page and each `scroll`, `list` or `overflow="auto"` box where the reader left it. Write `scroll-restoration="manual"` on a box that your app places itself, such as a carousel with a bound `scrollLeft`.
 
-Within the same web document, Back and Forward also return focus to the control that had it, such as the link that opened the next page. If that control is gone, hidden or disabled, focus moves to the page's first heading.
+Within the same web document, Back and Forward also return focus to the control that had it, such as the link that opened the next page. If that control is gone, hidden or disabled, focus moves to the page's first heading. An action that goes back can focus another control instead with `focus` or `selectText`, as [Sheets](#sheets) shows.
 
 To link to a part of a page, give the part an `id`, as in `h2 "Install" id="install"`, and write `link "Install" href="/guide#install"`. On a standalone web page or an embedded app with document history, the link scrolls the window and any scroll box around the part, if the part is there when the page opens. For a part that appears later, such as with its data, read `fragment(top(nav))` in the view. The page then scrolls when the part appears, unless the reader clicks, types or scrolls first.
 
@@ -321,19 +372,26 @@ A tab bar is native on iOS and on macOS, but each asks for different content:
 
 | Host | When it draws its own control |
 | --- | --- |
-| iOS | A horizontal bar with at least two visible tabs becomes a `UITabBarController` when each tab has a symbol or bundled image and a name. For an icon alone, supply the name with `aria-label`. |
-| macOS | A row of at least two text-only tabs becomes an `NSSegmentedControl` when the row and its buttons have no background, border, key action or hover action. |
-| Web, Android, Linux | Never. The row is drawn as you wrote it. |
+| iOS | A horizontal bar with at least two visible tabs becomes a `UITabBarController` when each tab has a name and an icon: a symbol, a bundled PNG or a photo from the web. For an icon alone, supply the name with `aria-label`. |
+| macOS | A row of at least two text-only tabs, one of them selected and with no gap between them, can become an `NSSegmentedControl`. [Tabs and segmented choices](controls.md#tabs-and-segmented-choices) lists what else keeps it a drawn row. |
+| Web, Android, Linux, Windows | Never. The row is drawn as you wrote it. |
 
 So the example has a native tab bar on iOS and a drawn row on the Mac. Without the images it is the other way around.
 
+- On iOS, a tab's icon can be [a photo at an `https://` address](../../@main/contract/reference/docs/recipes/tabs.md) in a [standalone app](platforms/ios.md#build-a-standalone-simulator-app), in `exact dev ios` and in a Simulator app that `exact build ios` stamps. For the last two, the app must not link the [module SDK](platforms/ios.md#build-the-app), as an app with its own native module does.
+- A photo leaves the bar as you wrote it in a stamped device app, and in an app with a canvas, a collection or a declared game world.
 - Text inside a box in a tab, such as `row: text "3"`, is its badge on iOS.
+- `aria-label` on a tab is what VoiceOver says in place of the visible text. The bar and the sidebar keep showing the text.
+- `inert` on a tab, or on the `tablist`, keeps it in the bar and in the sidebar, but VoiceOver and the keyboard pass it. The screens in the tab stay.
 - `rel="search"` marks one tab as the search tab on iOS 18 and later.
 - `appearance="none"` on the `tablist` keeps your own drawing on iOS.
+- iOS does not show a row between the pages and its tab bar, such as "No connection" or a player. The bar covers the row, and its space stays empty. Write `navigationTabAccessory=true` on the row, and iOS 26 and later show it in a capsule above the tabs. For an earlier iOS, put the row inside each page.
 - `toolbarPlacement="sidebar-adaptable"` on the `tablist` asks for a sidebar. On iOS 18 and later a person can turn the tab bar of a wide iPad window into one and back. iPadOS picks the one that shows first. The selected tab and the screens in it stay, also if other tabs come, go or change their names. A narrow window and an iPhone keep the ordinary bar.
 - To hide a tab, set `display="none"` on it. An `if` around it changes which tabs exist.
 
-On macOS the same word moves the tabs that iOS would show in its bar out of the page and into the sidebar of the window, with their symbols, badges and order. The page gets the rest of the width. The arrow keys choose a tab, and **View > Show Sidebar** or Control-Command-S hides the sidebar and shows it again. A tab with an image from a file shows its name alone. A page that hides the `tablist` hides the sidebar with it.
+On macOS the same word moves a tab bar whose tabs each have a symbol or bundled PNG out of the page and into the sidebar of the window, with their images, badges and order. The page gets the rest of the width. The arrow keys choose a tab. The button in the toolbar, **View > Show Sidebar** and Control-Command-S hide the sidebar and show it again. The main window and each [named window](windows.md#three-ways-to-open-one) remember the width of their sidebar and whether it was hidden. A page that hides the `tablist` hides the sidebar with it, and the button too.
+
+On a Mac, if any tab has an `https://` photo, the whole bar stays in the page.
 
 The web, Android, Linux and Windows refuse the word, so an app for them too writes `toolbarPlacement=(page.platform == "ios" || page.platform == "macos" ? "sidebar-adaptable" : "")`, with `page` from `exactPage()`. For a Mac that keeps the row in the page, leave `"macos"` out.
 
@@ -382,9 +440,19 @@ Write `modal` on the route to open a sheet on the web, iOS, macOS and Android. G
 settings "/settings" modal detents="medium,large" Settings
 ```
 
+On iOS, a solid `background-color` on the route's outer element fills the whole sheet, also behind the bar and the home indicator. The bar's title turns light or dark where the system's colour would be hard to read on it. Before iOS 26 it does so only while the page is at its top. An element that is translucent, rounded, faded or inset colours only its own box, and the sheet keeps its own background around it. Without a `background-color`, the sheet has the background of the system: white in light mode and black in dark mode.
+
 In a browser narrower than 840 pixels, `medium` opens halfway up the window. `large` leaves a gap at the top. `fit-content` fits the contents up to that same limit. With two stops, press Resize or drag the handle to switch heights. From 840 pixels on, the sheet is a centered card.
 
-The browser names the dialog after its heading and moves focus inside. Escape and a press on the dimmed page use the sheet's Back control, if present. Going back returns focus to the opener. In a browser, a modal route is a sheet only over a page that was already on the screen.
+The browser names the dialog after its heading and moves focus inside. Escape and a press on the dimmed page use the sheet's Back control, if present. Going back in a browser returns focus to the opener, unless the action also calls `focus` or `selectText`:
+
+```text
+action choose:
+  nav = back(nav)
+  focus("draft")
+```
+
+The focus then goes to `draft` at once, and it stays there or where the person moves it next. This also holds for a pushed page and for an action that opens a sheet. In a browser, a modal route is a sheet only over a page that was already on the screen.
 
 Otherwise it shows as a full page, so include a way back such as Cancel. For example, this happens when:
 
@@ -402,6 +470,54 @@ Three other route options change the presentation.
 - `inspector` is a column at the trailing edge, beside the page it belongs to. macOS and iOS 26 or later show the column when that page is the second column of a `split` and the window has room. Everywhere else the route is a sheet, as with `modal`. Nest it under the route of that page.
 
 [Recipe: edit in a sheet](../../@main/contract/reference/docs/recipes/edit-sheet.md) fills a form from a row and saves it.
+
+### Return a choice from a sheet
+
+On iOS, macOS, Android, Linux and Windows, a screen can open a picker and get the person's choice back. Name the action that receives it in `push`, and pass the value to `back`:
+
+```contract
+routes nav:
+  card "/" Card:
+    decks "/decks" modal Decks
+
+component App:
+  view:
+    main width="100%" height="100%":
+      outlet
+
+component Card:
+  state deck = "Inbox"
+  action choose(name: string):
+    deck = name
+  action pick:
+    nav = push(nav, path("decks"), result=choose)
+  view:
+    button `Deck: ${deck}` press=pick testId="deck"
+
+component Decks:
+  action travel:
+    nav = back(nav, result="Travel")
+  action cancel:
+    nav = back(nav)
+  view:
+    column gap=8 padding=16:
+      h2 "Choose a deck"
+      button "Travel" press=travel testId="travel"
+      button "Cancel" press=cancel testId="cancel"
+```
+
+The screen that opened the picker gets the choice and keeps its other state. A plain `back(nav)` returns nothing. If the picker was opened by its address or an ordinary link, `back` with a `result` only goes back. The picker route can also omit `modal`.
+
+The compiler checks these rules:
+
+- Both screens are components named in `routes`, and `push` names the picker with `path(...)`.
+- The receiving action belongs to the screen that calls `push`. It takes one parameter with a type, and each of its statements assigns that screen's own state. It cannot read route parameters (path or query), injected values or route resources, even through a derive.
+- A `push` or `back` with `result` is the only statement in its action.
+- A screen can call `back` with a `result` only if some `push` to it has one. The value has the type of the receiving action's parameter, and every such `push` uses the same type (`route-result`).
+
+`exact check web` refuses `result`. For an app that also runs on the web, put the choices in a [`dialog`](interactions.md#dialogs-menus-and-sheets) on the same screen. Each button there calls the action directly, as in `button "Travel" press=choose("Travel") commandfor="decks" command="close"`.
+
+If that leaves the app with a single route, add `render=build` to it, as in `card "/" Card render=build`. Without it, `exact check web` refuses the route (`web.static-required`).
 
 ### Close, Cancel and Done with the system's words
 

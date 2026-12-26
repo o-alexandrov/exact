@@ -19,10 +19,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 pub mod app_http;
 #[cfg(any(exact_app_scheme, not(exact_core_product)))]
 mod app_scheme;
+#[cfg(all(exact_native, exact_inline_atoms))]
+mod atoms;
 #[cfg(all(exact_native, exact_audio))]
 pub mod audio;
 #[cfg(all(exact_native, exact_backdrop_blur))]
 mod backdrop_blur;
+#[cfg(all(exact_native, exact_context_events))]
+mod context;
 mod core_engine;
 #[cfg(any(not(exact_core_product), exact_clock))]
 pub mod deadlines;
@@ -146,6 +150,12 @@ pub const FLAG_KEYBOARD_ON_DRAG: u32 = exact_scene::flag::FIELDLITERAL;
 
 /// On a scroller, its drag takes the software keyboard along. Only a field sets this bit elsewhere.
 pub const FLAG_KEYBOARD_FOLLOWS: u32 = exact_scene::flag::FIELDCOMPUTED;
+
+/// On a scroller, a pull at its top sends `refresh`. Only a field sets this bit elsewhere.
+pub const FLAG_REFRESH: u32 = exact_scene::flag::FIELDINPUT;
+
+/// On a scroller, its refresh indicator stays. Only a field sets this bit elsewhere.
+pub const FLAG_REFRESHING: u32 = exact_scene::flag::FIELDCHANGE;
 
 /// Wire flag bit (`1 << 17`, repurposing `AUTHOREDINERT`, which travels in `inert: u8`)
 /// forwarding `exact_scene::flag::FIELDBARE` onto Android `SceneNode.flags`.
@@ -279,6 +289,8 @@ pub struct Session {
     pub(crate) live_transforms: BTreeSet<u32>,
     #[cfg(all(exact_native, exact_gradients))]
     pub(crate) gradient_schemes: BTreeMap<u32, bool>,
+    #[cfg(all(exact_native, exact_inline_atoms))]
+    pub(crate) atom_schemes: BTreeMap<u32, bool>,
     #[cfg(all(exact_native, exact_backdrop_blur))]
     pub(crate) sent_backdrops: Vec<(u32, f32)>,
     #[cfg(all(exact_native, exact_hrefs))]
@@ -605,6 +617,8 @@ impl Session {
             live_transforms: BTreeSet::new(),
             #[cfg(all(exact_native, exact_gradients))]
             gradient_schemes: BTreeMap::new(),
+            #[cfg(all(exact_native, exact_inline_atoms))]
+            atom_schemes: BTreeMap::new(),
             #[cfg(all(exact_native, exact_backdrop_blur))]
             sent_backdrops: Vec::new(),
             #[cfg(all(exact_native, exact_hrefs))]
@@ -1024,6 +1038,21 @@ impl Session {
             .field_edit_queued(Target::new(revision, node, generation))
     }
 
+    /// Run the actions of a key. `true` when one of them called `preventDefault()`.
+    #[cfg(all(exact_native, exact_key_routes))]
+    pub fn key(
+        &mut self,
+        revision: u64,
+        node: u32,
+        generation: u32,
+        key: String,
+        now_ms: u64,
+    ) -> bool {
+        let kind = NativeEvent::Key as u32;
+        self.native_event(revision, node, generation, kind, key, now_ms)
+            && self.engine.native_decision().allowed == 0
+    }
+
     /// Post and run a captured-shown native event (including gesture commits, `LLP 1215.003` D3).
     pub fn native_event(
         &mut self,
@@ -1035,12 +1064,26 @@ impl Session {
         now_ms: u64,
     ) -> bool {
         if wire_kind == SCROLL_ENDED {
+            // The canvas holds `f32`. Read as `f64`, 1181.3 would differ from the movement's last
+            // report and run `scroll` again.
+            let read = |text: &str| text.parse::<f32>().ok().map(f64::from);
+            let Some((offset, maximum)) = value
+                .split_once('/')
+                .and_then(|(offset, maximum)| read(offset).zip(read(maximum)))
+            else {
+                return false;
+            };
             // The movement's last report can have published a revision the canvas has not shown.
             let h = self.snapshot.header;
             let at = Target::new(h.revision, node, generation);
-            let (record, _) =
-                exact_engine_api::scroll_observation(h.session, h.generation, at, 0., 0., true);
-            let value = value.into_bytes();
+            let (record, value) = exact_engine_api::scroll_observation(
+                h.session,
+                h.generation,
+                at,
+                offset,
+                maximum,
+                true,
+            );
             return self.post_one(Event::Observed { record, value }, now_ms);
         }
         #[cfg(exact_native)]
@@ -1052,6 +1095,10 @@ impl Session {
             let Some(kind) = NativeEvent::of(wire_kind & !HIDDEN_TEXT) else {
                 return false;
             };
+            #[cfg(exact_context_events)]
+            if kind == NativeEvent::Contextmenu {
+                return self.context_press(target, value, now_ms);
+            }
             let press =
                 cfg!(exact_press_detail) && kind == NativeEvent::Activate && !value.is_empty();
             if press {

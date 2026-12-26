@@ -26,7 +26,8 @@ After the list works, open a detail screen from a row and save one edit. That ex
 | A fetch when a screen appears | A [`source` and a `resource`](contract.md#resources-and-mutations) |
 | A save, with a loading state | A [`mutation`](contract.md#send-a-mutation) sent from an action |
 | `setInterval`, `Timer` or a delayed coroutine | A [`task`](contract.md#timers) with `every` or `after` |
-| `Platform.OS` | [`exactPage()`](../../@main/modules/BUILTINS.md) reports `platform`. A build leaves out the branches of `if page.platform == "ios":` that its host never shows. In a longer condition, write the platform first, as in `page.platform == "ios" && busy`. In an attribute such as `padding=(page.platform == "ios" ? 8 : 12)`, each host gets its own value. Shared components can [inject](contract.md#provide-and-inject) what the root provides, as in `ios = page.platform == "ios"`. |
+| `Platform.OS` | [`exactPage()`](../../@main/modules/BUILTINS.md) reports `platform`. A build leaves out the branches of `if page.platform == "ios":` that its host never shows. In a condition with `&&`, write the platform first, as in `page.platform == "ios" && busy`. In an attribute such as `padding=(page.platform == "ios" ? 8 : 12)`, each host gets its own value. Shared components can [inject](contract.md#provide-and-inject) what the root provides, as in `ios = page.platform == "ios"`. |
+| A component file for one platform, such as `Card.ios.tsx` | [`use Card from "./card.contract" by platform`](contract.md#use-another-file-on-one-platform), with the iOS version in `card.ios.contract`. Platforms without a file of their own read `card.contract`, which must exist. |
 | `Dimensions` or a size class | `exactViewport()`, which reports `width`, `height` and the safe area |
 
 ### Views and controls
@@ -47,7 +48,7 @@ After the list works, open a detail screen from a row and save one edit. That ex
 | `Alert` | `dialog role="alertdialog"` |
 | A sheet | A route with `modal` |
 | A pull-down menu | `column popover="auto" role="menu"`, opened by a [button's `popovertarget`](interactions.md#dialogs-menus-and-sheets) |
-| A long-press menu | The same menu, named by [`contextPopover`](interactions.md#dialogs-menus-and-sheets) with a `contextmenu` action (on routed `link` elements on iOS, not yet on Android) |
+| A long-press menu | The same menu, named by [`contextPopover`](interactions.md#dialogs-menus-and-sheets) with a `contextmenu` action (on routed `link` elements on iOS) |
 | A button with an action on a tap and a menu on a hold | A `button` with `press` and [`contextPopover`](interactions.md#dialogs-menus-and-sheets) |
 
 ### Navigation, motion and storage

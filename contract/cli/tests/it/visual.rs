@@ -144,6 +144,22 @@ fn only_a_native_button_with_a_text_title_names_its_other_titles() {
     ] {
         compile(&format!("button \"Show\" -exact-sizing-titles={titles}")).unwrap();
     }
+    let beside = |symbol: &str| {
+        format!("button -exact-sizing-titles=[\"Hide\"]\n      {symbol}\n      if n > 1\n        text \"Show\"\n      else\n        text \"Hide\"")
+    };
+    compile(&beside("image \"symbol:forward-chevron\"")).unwrap();
+    // A symbol that comes, goes or changes with the title gives each title another width.
+    for symbol in [
+        "if n > 1\n        image \"symbol:forward-chevron\"",
+        "image (n > 1 ? \"symbol:forward-chevron\" : \"symbol:close\")",
+    ] {
+        let error = compile(&beside(symbol)).unwrap_err();
+        assert_eq!(error.id, "lower-button-style-attr", "{symbol}: {error}");
+        assert!(
+            error.message.contains("one symbol that stays the same"),
+            "{error}"
+        );
+    }
     let (kind, face) = ("lower-attr-type", "lower-button-style-attr");
     for (element, id) in [
         (r#"button "Show" -exact-sizing-titles="Hide""#, kind),
@@ -154,7 +170,7 @@ fn only_a_native_button_with_a_text_title_names_its_other_titles() {
         (r#"text "Show" -exact-sizing-titles=["Hide"]"#, face),
         (r#"button "Show" appearance="none" -exact-sizing-titles=["Hide"]"#, face),
         (
-            "button -exact-sizing-titles=[\"Hide\"]\n      image \"symbol:forward-chevron\"\n      text \"Show\"",
+            "button aria-label=\"Show\" -exact-sizing-titles=[\"Hide\"]\n      image \"symbol:forward-chevron\"",
             face,
         ),
         (
@@ -174,6 +190,57 @@ fn only_a_native_button_with_a_text_title_names_its_other_titles() {
         assert_eq!(error.id, id, "{element}: {error}");
         assert!(error.message.contains("-exact-sizing-titles"), "{error}");
     }
+}
+
+/// Beside a `buttonStyle` too, the refusal stands at `-exact-sizing-titles`, says what to write,
+/// and the button it describes compiles.
+#[test]
+fn a_styled_button_that_cannot_keep_its_width_is_told_what_to_write() {
+    let app = |face: &str| {
+        format!("enum Mode = Play | Pause\n\ncomponent App\n  state n = 1\n  state mode: Mode = Mode.Play\n  state pick: option<string> = none\n  view\n    button buttonStyle=\"filled\" -exact-sizing-titles=[\"Hide\"]\n{face}")
+    };
+    for (face, says, fixed) in [
+        (
+            "      if n > 1\n        image \"symbol:close\"\n      text \"Show\"\n",
+            "write one `image`, outside every `if` and `match`, with one literal source",
+            "      image \"symbol:close\"\n      text \"Show\"\n",
+        ),
+        (
+            "      image (n > 1 ? \"symbol:close\" : \"symbol:add\")\n      text \"Show\"\n",
+            "write one `image`, outside every `if` and `match`, with one literal source",
+            "      image \"symbol:add\"\n      text \"Show\"\n",
+        ),
+        (
+            "      match pick\n        case some(title)\n          text title\n        case none\n          text \"Show\"\n",
+            "write one `text` that takes its value, such as `text (match",
+            "      text (match pick { case some(title) => title, case none => \"Show\" })\n",
+        ),
+        (
+            "      match mode\n        case Play\n          text \"Show\"\n        case Pause\n          text \"Hide\"\n",
+            "write one `text` that takes its value, such as `text (match",
+            "      text (match mode { case Play => \"Show\", case Pause => \"Hide\" })\n",
+        ),
+        (
+            "      text \"Show\"\n      text \"more\"\n",
+            "write one `text` that is never empty",
+            "      text \"Show\"\n",
+        ),
+    ] {
+        let source = app(face);
+        let error = contract::compile(&source).unwrap_err();
+        assert_eq!(error.id, "lower-button-style-attr", "{face}: {error}");
+        let line = source.lines().nth(error.span.line as usize - 1).unwrap();
+        let at = &line[error.span.col as usize - 1..];
+        assert!(at.starts_with("-exact-sizing-titles"), "{face}: {error}");
+        assert!(error.message.contains(says), "{face}: {error}");
+        contract::compile(&app(fixed)).unwrap_or_else(|e| panic!("{fixed}: {e}"));
+    }
+    // A face no native button shows keeps its refusal at `buttonStyle`, whose custom face
+    // takes neither attribute.
+    let error = contract::compile(&app("      row\n        text \"Show\"\n")).unwrap_err();
+    assert_eq!(error.id, "lower-button-style", "{error}");
+    let custom = "remove `buttonStyle` and `-exact-sizing-titles`";
+    assert!(error.message.contains(custom), "{error}");
 }
 
 #[test]

@@ -74,6 +74,7 @@ fn run() -> Result<()> {
             let ibc = std::fs::read(file)
                 .map_err(|e| format!("read {}: {e}", Path::new(file).display()))?;
             let requests = exact_js_ibex::fetch_grants(&ibc).map_err(|e| e.to_string())?;
+            exact_js_ibex::refuse_reply_files(&ibc)?;
             println!("app_http={}", u8::from(!requests.is_empty()));
             // The TypeScript build keeps an `fs.read` line only for a bundle that sends a file.
             let sends_files = requests.iter().any(|line| line.starts_with("fs.read "));
@@ -114,11 +115,14 @@ fn run() -> Result<()> {
             flag("gestures", host::needs_gestures(&plan));
             flag(
                 "tap_positions",
-                plan.uses_tap_positions() || plan.reads_mouse_record(),
+                plan.uses_tap_positions()
+                    || plan.reads_mouse_record()
+                    || exact_core_link::plan_uses_context_menus(&plan),
             );
             flag("text_root", host::is_fixed_text(&plan));
             flag("viewport_scheme", host::reads_viewport_scheme(&plan));
             flag("offset_wake", host::reads_utc_offset(&plan));
+            flag("shared_streams", exact_core_plan::shares_streams(&plan));
         }
         [command, plan_file, app_dir, cache, out_dir] if command == "build-rust-modules" => {
             let plan = read_plan(Path::new(plan_file))?;

@@ -341,26 +341,6 @@ component Card:
   view:
     text (shown ? "Hint" : "Hidden")
 ---
-== lower-timer-literal
-component A:
-  state n = 1
-  action tick:
-    n = n + 1
-  task t mount:
-    every(n, tick)
-  view:
-    text "a"
----
-== lower-timer-computed
-component App:
-  state delay = 250
-  action retry:
-    delay = delay * 2
-  task backoff mount:
-    after(delay, retry)
-  view:
-    text delay.toString()
----
 == analyze-task-delay-clock
 component App:
   state count = 0
@@ -483,11 +463,11 @@ component A:
       text "inside an input"
 ---
 == lower-leaf-children
-# LLP 1011.002 D1: an image in text is its paragraph's own child.
+# LLP 1011.002 D1: a text with a string of its own holds no image.
 component A
   view
     text
-      text
+      text "a"
         image "app:/a.png"
 ---
 == lower-css-shorthand
@@ -1894,6 +1874,12 @@ component A:
 ---
 == type-geometry-outside-action
 component A:
+  view:
+    column lang="ja" id="quote":
+      text langOf("quote")
+---
+== type-geometry-outside-action
+component A:
   derive hits = elementsFromPoint(10, 10)
   view:
     text hits.length.toString()
@@ -2397,7 +2383,7 @@ component A
     iframe "https://example.com" partition="persist:work" sandbox="allow-scripts"
 ---
 == lower-iframe-partition-message
-# LLP 1020.002 D1: a partitioned guest has no message bridge.
+# LLP 1020.002 D4: a partitioned guest reaches the app only from an origin it trusts.
 component A
   action got(data: string)
     let x = data
@@ -5031,6 +5017,34 @@ component A:
     select bind=deck aria-label="Deck":
       option "Inbox"
 ---
+== lower-layout-pan-cancel
+component App:
+  state x = 0
+  action moved(dx: number, dy: number):
+    x = x + dx
+  action back:
+    x = 0
+  view:
+    box pan=moved:
+      box pancancel=back
+---
+== lower-layout-pan-start
+component App:
+  state x = 0
+  action moved(dx: number, dy: number):
+    x = x + dx
+  view:
+    box pan=moved:
+      box -exact-pan-start="inline-start 20px"
+---
+== lower-attr-value
+component App:
+  state x = 0
+  action moved(dx: number, dy: number):
+    x = x + dx
+  view:
+    box pan=moved -exact-pan-start="inline-start 5%"
+---
 == lower-hit-slop
 component App:
   state on = false
@@ -5064,3 +5078,29 @@ component App:
     details open=expanded:
       summary "Note"
       text "Bread"
+---
+== syntax-commit-text-range
+component App:
+  state saved: TextRange? = none
+  mutation result as shape RangeResult
+  action insert:
+    match saved:
+      some(range):
+        send result = commitTextRange(range, "Buy milk")
+      none:
+        saved = none
+  view:
+    button "Insert" press=insert
+---
+== type-text-range
+component App:
+  state saved: TextRange? = none
+  mutation result as shape RangeResult
+  action insert:
+    match saved:
+      some(range):
+        send result = commitTextRange(range=range, replacement="Buy milk")
+      none:
+        saved = none
+  view:
+    button "Insert" press=insert

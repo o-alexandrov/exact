@@ -48,11 +48,9 @@ fn sent_state(n: &Node) -> (u32, bool) {
 
 impl Session {
     fn scroll_feedback(&self, id: u32) -> (f32, f32, bool) {
-        if let Some((lo, hi)) = self.quiet_interval(id) {
-            return (lo, hi, false);
-        }
         let across = self.engine().reports_scroll_x(id);
-        (f32::INFINITY, f32::NEG_INFINITY, across)
+        let (lo, hi) = (self.quiet_interval(id)).unwrap_or((f32::INFINITY, f32::NEG_INFINITY));
+        (lo, hi, across)
     }
 
     pub(crate) fn encode_delta_with_ids(
@@ -305,6 +303,8 @@ impl Session {
                 mark_rows!(snapareas, MASK_GEOM);
             }
             mark_rows!(roles, MASK_GEOM);
+            #[cfg(all(exact_native, any(exact_pull_refresh, not(target_os = "android"))))]
+            mark_rows!(refreshes, MASK_GEOM | MASK_TEXT_STYLE);
             #[cfg(exact_native)]
             if crate::core_engine::TABS {
                 #[cfg(feature = "material-tabs")]
@@ -320,6 +320,8 @@ impl Session {
                 any(feature = "border-patterns", not(target_os = "android"))
             ))]
             mark_rows!(border_patterns, MASK_META_STR);
+            #[cfg(all(exact_native, any(feature = "image-blur", not(target_os = "android"))))]
+            mark_rows!(foreground_blurs, MASK_META_STR);
             #[cfg(all(exact_native, any(feature = "press", not(target_os = "android"))))]
             mark_rows!(press_feedback, MASK_META_STR);
             mark_rows!(paints, MASK_PAINT);
@@ -446,9 +448,13 @@ impl Session {
                     add_mask(row.node, MASK_META_STR);
                 }
             }
+            #[cfg(all(exact_native, exact_context_events))]
+            mark_rows!(context_menus, MASK_META_STR);
             mark_rows!(clips, MASK_CLIP);
             mark_rows!(texts, MASK_TEXT_STR);
             mark_rows!(labels, MASK_META_STR);
+            #[cfg(all(exact_native, any(exact_access_actions, not(target_os = "android"))))]
+            mark_rows!(access_actions, MASK_META_STR);
             #[cfg(all(exact_native, exact_android_frames))]
             mark_rows!(webview_sources, MASK_META_STR);
             #[cfg(exact_native)]
@@ -478,6 +484,8 @@ impl Session {
                         add_mask(id, MASK_GEOM);
                         MASK_SCROLL
                     }
+                    #[cfg(all(exact_native, any(exact_pull_refresh, not(target_os = "android"))))]
+                    Some(Table::Refresh) => MASK_GEOM | MASK_TEXT_STYLE,
                     #[cfg(exact_native)]
                     Some(Table::SnapPort | Table::SnapArea) if crate::core_engine::SNAP => {
                         MASK_GEOM
@@ -497,8 +505,20 @@ impl Session {
                         any(feature = "border-patterns", not(target_os = "android"))
                     ))]
                     Some(Table::BorderPattern) => MASK_META_STR,
+                    #[cfg(all(
+                        exact_native,
+                        any(feature = "image-blur", not(target_os = "android"))
+                    ))]
+                    Some(Table::ForegroundBlur) => MASK_META_STR,
                     #[cfg(all(exact_native, any(feature = "press", not(target_os = "android"))))]
                     Some(Table::PressFeedback) => MASK_META_STR,
+                    #[cfg(all(exact_native, exact_context_events))]
+                    Some(Table::ContextMenu) => MASK_META_STR,
+                    #[cfg(all(
+                        exact_native,
+                        any(exact_access_actions, not(target_os = "android"))
+                    ))]
+                    Some(Table::AccessActions) => MASK_META_STR,
                     Some(Table::Paint) => MASK_PAINT,
                     Some(Table::TextColour | Table::Font | Table::Heading | Table::TextStyle) => {
                         MASK_TEXT_STYLE
@@ -1099,16 +1119,40 @@ impl Session {
                     buf.push(0x21);
                     push_u32(&mut buf, border.styles);
                 }
+                #[cfg(all(exact_native, any(feature = "image-blur", not(target_os = "android"))))]
+                if let Some((blur, _)) = self.snapshot.row::<exact_scene::ForegroundBlur>(id) {
+                    buf.push(0x22);
+                    push_floats(&mut buf, [blur.radius]);
+                }
                 #[cfg(all(exact_native, any(feature = "hit-slop", not(target_os = "android"))))]
                 if let Some((s, _)) = self.snapshot.row::<exact_scene::Slop>(id) {
                     buf.push(0x20);
                     push_floats(&mut buf, [s.top, s.right, s.bottom, s.left]);
                 }
+                #[cfg(all(exact_native, exact_context_events))]
+                if let Some((acts, menu)) = crate::context::asks(&self.snapshot, id) {
+                    buf.push(0x24 | u8::from(acts));
+                    push_u32(&mut buf, menu);
+                }
                 #[cfg(all(exact_native, any(feature = "press", not(target_os = "android"))))]
                 if let Some((press, _)) = self.snapshot.row::<exact_scene::PressFeedback>(id) {
-                    buf.push(0x10 | press.flags as u8);
+                    use exact_scene::motion::press_flag::UP_SHIFT;
+                    let up = press.flags >> UP_SHIFT;
+                    let above = |id: &u32| self.snapshot.parent(*id);
+                    let control = std::iter::successors(Some(id), above).nth(up as usize);
+                    let kind = if up == 0 { 0x10 } else { 0x30 };
+                    buf.push(kind | press.flags as u8 & 0x0f);
+                    if up > 0 {
+                        push_u32(&mut buf, control.unwrap_or(0));
+                    }
                     push_floats(&mut buf, [press.opacity, press.scale]);
                     push_u32(&mut buf, rgba_to_argb(shade(press.bg_light, press.bg_dark)));
+                }
+                #[cfg(all(exact_native, any(exact_access_actions, not(target_os = "android"))))]
+                if let Some((_, buttons)) = self.snapshot.row::<exact_scene::AccessActions>(id) {
+                    buf.push(0x23);
+                    let buttons = buttons.split(' ').flat_map(str::parse).collect::<Vec<_>>();
+                    push_ids(&mut buf, &buttons);
                 }
                 crate::fields::encode_field_hints(
                     &mut buf,
@@ -1236,6 +1280,8 @@ impl Session {
         );
         #[cfg(all(exact_native, exact_gradients))]
         self.encode_gradient_tail(&mut buf, whole, _rev, node_entries, ignore_colour_scope);
+        #[cfg(all(exact_native, exact_inline_atoms))]
+        self.encode_atom_tail(&mut buf, whole, _rev, node_entries, ignore_colour_scope);
         #[cfg(all(exact_native, exact_backdrop_blur))]
         self.encode_backdrop_tail(&mut buf, whole);
         #[cfg(all(exact_native, exact_dialogs))]

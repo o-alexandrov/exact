@@ -294,6 +294,27 @@ fn llp1259_control_bind_and_fail_closed() {
           text id
 "#;
     contract::compile(list).unwrap();
+    // One optional key selects one row.
+    contract::compile(&list.replace("string[]?", "string?")).unwrap();
+    // An ID names a row, but not a row of another entity.
+    let ids = format!("type Deck = {{ id: Id<Deck> }}\ntype Card = {{ id: Id<Card> }}\n{list}")
+        .replace("  view:", "  state decks: Deck[] = []\n  view:")
+        .replace("id in [\"A\", \"B\"] key=id", "d in decks key=d.id")
+        .replace("text id", "text \"Deck\"");
+    for ty in ["Id<Deck>?", "Id<Deck>[]?"] {
+        contract::compile(&ids.replace("string[]?", ty)).expect(ty);
+    }
+    assert!(contract::compile(&ids.replace("string[]?", "Id<Card>?")).is_err());
+    for (ty, words) in [
+        ("string[][]?", "key type"),
+        ("number?", "key type"),
+        ("string", "an optional row key"),
+    ] {
+        let first = if ty.ends_with('?') { "none" } else { "\"A\"" };
+        let bad = list.replace("string[]? = none", &format!("{ty} = {first}"));
+        let error = contract::compile(&bad).err().expect(ty).message;
+        assert!(error.contains(words), "{ty}: {error}");
+    }
     for bad in [
         list.replace("string[]?", "number[]?"),
         list.replace("virtualized=true ", ""),
@@ -630,6 +651,14 @@ fn llp1259_builtin_host_shapes() {
 "#;
     contract::compile(src).expect("compile exactTime() and exactAccount() without as shape");
 
+    // A plan carries the direction only for an app that reads it.
+    for (view, present) in [("clock.timeZone", false), ("clock.direction", true)] {
+        let plan = contract::compile(&src.replace("clock.timeZone", view)).unwrap();
+        let clock = &plan.resources[0];
+        assert_eq!(plan.field_index(clock.ty, "direction").is_some(), present);
+        assert!(plan.field_index(clock.ty, "firstDayOfWeek").is_none());
+    }
+
     // User-shadowed ExactTime still compiles cleanly.
     let shadowed = r#"type ExactTime = { epochAtZero: number }
 component App:
@@ -709,13 +738,31 @@ component Leaf:
 }
 
 #[test]
-fn list_selection_needs_root_state() {
+fn a_list_selects_into_a_state_of_its_own_component() {
     let child = BOUND_LIST.replace("component App", "component Child");
-    let source = format!("component App:\n  state visible = true\n  view:\n    column:\n      if visible:\n        Child()\n{child}");
-    let errors = contract::compile(&source)
-        .err()
-        .expect("accepted child state");
-    assert!(errors.message.contains("root state"), "{errors:?}");
+    let parent = "component App:\n  state visible = true\n  view:\n    column:\n";
+    for uses in [
+        "      if visible:\n        Child()\n",
+        "      Child()\n      Child()\n",
+    ] {
+        contract::compile(&format!("{parent}{uses}{child}")).unwrap();
+    }
+    let list = BOUND_LIST.split_once("    column:\n").unwrap().1;
+    for (source, refusal) in [
+        (
+            format!("{BOUND_LIST}{list}"),
+            "Give each list its own state for `bind`.",
+        ),
+        (
+            format!("{parent}      Child(visible)\n{child}")
+                .replace("Child:", "Child(selected: bool):")
+                .replace("  state selected: number[] = []\n", ""),
+            "List `bind` needs a state of this component. A field of that state cannot hold the selection",
+        ),
+    ] {
+        let error = contract::compile(&source).err().expect(refusal);
+        assert_eq!(error.message, refusal);
+    }
 }
 
 #[test]

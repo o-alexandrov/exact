@@ -917,6 +917,11 @@ fn toggle_frames(style: &str) -> [wire::Node; 3] {
 /// The "box" node before and after two presses of a button that flips `on`.
 #[cfg(exact_native)]
 fn frames(main: &str, child: &str) -> [wire::Node; 3] {
+    frames_of("box", main, child)
+}
+
+#[cfg(exact_native)]
+fn frames_of(node: &str, main: &str, child: &str) -> [wire::Node; 3] {
     let plan = compile_plan(&format!(
         r#"component App:
   state on = true
@@ -938,7 +943,7 @@ fn frames(main: &str, child: &str) -> [wire::Node; 3] {
         }
         let delta = scene.apply(&session.take_and_acknowledge_delta().unwrap());
         assert_eq!(delta.whole, step == 0);
-        scene.nodes[&scene.by_test_id("box").unwrap()].clone()
+        scene.nodes[&scene.by_test_id(node).unwrap()].clone()
     })
 }
 
@@ -999,6 +1004,16 @@ fn a_solid_border_clears_its_pattern() {
     assert_eq!(frames.map(|n| n.border_patterns), [dotted, 0, dotted]);
 }
 
+#[test]
+#[cfg(all(exact_native, exact_canvas_images))]
+fn an_image_blur_arrives_after_the_shadow_and_returns_to_zero() {
+    let image = r##"      image "assets/a.png" testId="photo" box-shadow="0 1px 2px #000000" filter=(on ? "blur(6px)" : "none")
+"##;
+    let frames = frames_of("photo", "", image);
+    assert!(frames.iter().all(|n| n.shadows.len() == 1));
+    assert_eq!(frames.map(|n| n.image_blur), [Some(6.), Some(0.), Some(6.)]);
+}
+
 #[cfg(all(exact_native, exact_scene_admission))]
 const PRESSED: &str = r##"      button testId="box" press=toggle:
         :active:
@@ -1026,6 +1041,44 @@ fn press_style_carries_the_effective_scheme() {
     let (light, dark) = (held(0xc006445a), held(0xffabcdef));
     let frames = frames(r#"color-scheme=(on ? "dark" : "light")"#, PRESSED);
     assert_eq!(frames.map(|n| n.press), [dark, light, dark]);
+}
+
+/// The canvas learns which control moves a child, however many boxes lie between them.
+#[test]
+#[cfg(all(exact_native, exact_scene_admission))]
+fn a_named_childs_press_arrives_with_its_control() {
+    let plan = compile_plan(
+        r##"component App:
+  state open = true
+  action toggle:
+    open = !open
+  view:
+    button press=toggle aria-label="Pick" testId="pick":
+      :active:
+        #dot:
+          scale=1
+          background-color="light-dark(#112233, #445566)"
+      view:
+        if open:
+          view#dot testId="dot" scale=0
+        else:
+          view:
+            view#dot testId="dot" scale=0.5
+"##,
+    );
+    let viewport = exact_engine_api::DEFAULT_VIEWPORT;
+    let mut session =
+        Session::boot(&plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    let mut scene = wire::Mirror::default();
+    for step in 0..3 {
+        scene.apply(&session.take_and_acknowledge_delta().unwrap());
+        let pick = scene.by_test_id("pick").unwrap();
+        let dot = &scene.nodes[&scene.by_test_id("dot").unwrap()];
+        assert_eq!(dot.press, Some((0b1100, [1., 1.], 0xff112233)));
+        assert_eq!(dot.press_control, pick);
+        assert_eq!(scene.nodes[&pick].press, None);
+        assert!(session.press(scene.revision, pick, scene.nodes[&pick].generation, step));
+    }
 }
 
 #[test]
@@ -1092,9 +1145,112 @@ fn hit_slop_arrives_with_each_mount() {
     assert_eq!(mirror.nodes[&icon].hit_slop, edges);
 }
 
+#[cfg(exact_native)]
+#[test]
+fn element_actions_follow_their_buttons() {
+    let plan = compile_plan(
+        r#"component App:
+  state quantity = 2
+  state clearable = true
+  action reset:
+    quantity = 2
+  action toggle:
+    clearable = !clearable
+  view:
+    column:
+      text "Order" aria-actions="clear" testId="order"
+      text `${quantity} boxes` aria-actions="clear reset" testId="boxes"
+      button "Reset" id="reset" press=reset testId="reset"
+      if clearable:
+        button "Clear" id="clear" press=toggle testId="clear"
+      button "Toggle" press=toggle testId="toggle"
+"#,
+    );
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let mut session =
+        Session::boot(&plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    let mut mirror = wire::Mirror::default();
+    mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+    let [order, boxes, toggle] =
+        ["order", "boxes", "toggle"].map(|name| mirror.by_test_id(name).unwrap());
+    let generation = mirror.nodes[&toggle].generation;
+    for time in 1..=3 {
+        let reset = mirror.by_test_id("reset").unwrap();
+        let clear = mirror.by_test_id("clear");
+        assert_eq!(clear.is_some(), time != 2);
+        let clear = Vec::from_iter(clear);
+        assert_eq!(mirror.nodes[&order].actions, clear, "{time}");
+        assert_eq!(mirror.nodes[&boxes].actions, [clear, vec![reset]].concat());
+        assert!(session.press(mirror.revision, toggle, generation, time));
+        let delta = mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+        assert!(!delta.whole && [order, boxes].iter().all(|id| delta.masks[id] & 0x80 != 0));
+    }
+}
+
+/// The canvas reads the value of an own spinbutton from its text, and the range from both bounds.
+#[cfg(all(exact_native, exact_own_spinbutton))]
+#[test]
+fn a_spinbutton_hears_the_arrow_keys_and_publishes_its_value() {
+    let plan = compile_plan(
+        r#"component App:
+  state boxes = 2
+  action adjust(key: string):
+    boxes = key == "ArrowUp" ? boxes + 1 : boxes - 1
+  view:
+    column role="spinbutton" tabindex=0 keydown=adjust disabled=(boxes == 4) aria-label="Boxes" aria-valuenow=boxes aria-valuemin=0 aria-valuemax=(boxes == 4 ? "" : "9") aria-valuetext=(boxes == 2 ? "2 boxes" : "") testId="boxes":
+      text `${boxes}`
+"#,
+    );
+    let viewport = Viewport {
+        width: 390.,
+        height: 844.,
+        font: 16.,
+    };
+    let mut session =
+        Session::boot(&plan, 1, viewport, SafeAreaInsets::default(), FixedMeasure).unwrap();
+    let mut mirror = wire::Mirror::default();
+    mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+    let id = mirror.by_test_id("boxes").unwrap();
+    let mut key = |mirror: &mut wire::Mirror, key: &str, time| {
+        let generation = mirror.nodes[&id].generation;
+        let value = format!("{key}\n{key}\nfalse\nfalse");
+        let kind = exact_scene::NativeEvent::Key as u32;
+        let heard = session.native_event(mirror.revision, id, generation, kind, value, time);
+        if heard {
+            mirror.apply(&session.take_and_acknowledge_delta().unwrap());
+        }
+        heard
+    };
+    let read = |mirror: &wire::Mirror| {
+        let node = &mirror.nodes[&id];
+        let keyed = flag::FIELDKEY | flag::FOCUSABLE;
+        let ranged = node.flags & exact_android::FLAG_AX_VALUED != 0;
+        assert_eq!((node.kind, node.flags & keyed), (0, keyed));
+        (
+            node.text.clone(),
+            ranged.then_some(node.ax_value),
+            node.flags & flag::DISABLED != 0,
+        )
+    };
+    assert_eq!(read(&mirror), ("2 boxes".into(), Some(222_222), false));
+    assert!(key(&mut mirror, "ArrowUp", 1));
+    assert_eq!(read(&mirror), ("3".into(), Some(333_333), false));
+    assert!(key(&mut mirror, "ArrowUp", 2));
+    assert_eq!(read(&mirror), ("4".into(), None, true));
+    assert!(!key(&mut mirror, "ArrowDown", 3));
+}
+
 #[path = "session/scheme.rs"]
 mod scheme;
 
 #[cfg(exact_native)]
 #[path = "session/scroll_end.rs"]
 mod scroll_end;
+
+#[cfg(all(exact_native, exact_dynamic_colours))]
+#[path = "session/swipe_toggle.rs"]
+mod swipe_toggle;

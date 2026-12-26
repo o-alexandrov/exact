@@ -124,11 +124,11 @@ pub(in crate::desktop) enum Action {
     Transfer(Box<drag::Event>),
     #[cfg(feature = "world-trial")]
     Canvas(world::Event),
-    #[cfg(feature = "reader-trial")]
+    #[cfg(feature = "reader")]
     Approve(Box<reader::Grant>, futures_channel::oneshot::Sender<bool>),
-    #[cfg(feature = "reader-trial")]
+    #[cfg(feature = "reader")]
     Measured(Box<reader::Measurement>),
-    #[cfg(feature = "guest-trial")]
+    #[cfg(feature = "reader")]
     Message(Box<reader::Message>),
     #[cfg(feature = "commands")]
     Active(bool),
@@ -138,6 +138,8 @@ pub(in crate::desktop) enum Action {
     Reminder(String),
     Presented(u64),
     Appearance(appearance::System),
+    /// Whether the window fills its display.
+    Screen(bool),
     Image(String, u64, raster::Loaded),
     Wake,
     #[cfg(feature = "origin")]
@@ -289,7 +291,7 @@ pub(super) fn intercept_press(
     if meta.has_press || !api::web_link(url) {
         return false;
     }
-    #[cfg(feature = "reader-trial")]
+    #[cfg(feature = "reader")]
     if _host.provider().documents().is_some() {
         return true;
     }

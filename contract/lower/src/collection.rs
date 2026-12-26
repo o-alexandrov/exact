@@ -3,7 +3,7 @@
 //! carousel (LLP 1070 H2).
 use super::scroll_bounds::{flex_bounds, is_keyword, limits_height};
 use super::{err, tags, values::numeric_literal, LowerError, Lowerer};
-use contract_syntax::{Attr, Expr, Node, Span, TemplatePart};
+use contract_syntax::{Attr, Expr, IdCarrier, Node, Span, TemplatePart};
 use contract_types::{Scope, Ty};
 use exact_kernel_style::style::{
     calc, metrics::Column, relative, scale, theme, Dimension, StyleValue,
@@ -659,7 +659,7 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    // The list changes two root slots together. Its range anchor is a canonical
+    // The list changes two slots of one owner together. Its range anchor is a canonical
     // identity, so it can still name the same row after an insertion.
     pub(super) fn bind_selection(&mut self, a: &Attr) -> Result<exact_plan::ActionsId, LowerError> {
         let Expr::Ident(name, span) = &a.value else {
@@ -669,33 +669,27 @@ impl Lowerer<'_> {
                 a.span,
             );
         };
-        let Some(Ok(i)) = self.slot_names.get(name.as_str()) else {
+        let Some(&Ok(i)) = self.slot_names.get(name.as_str()) else {
             return err(
                 "lower-attr-type",
-                "Bind this list to state on the root component.",
+                "Bind this list to a state of its own component.",
                 *span,
             );
         };
-        let slot = self.slots[*i];
+        let slot = self.slots[i];
         let ty = self.b.plan().slot(slot).ty;
         let anchor = format!("@anchor_{name}");
-        if self.sharing.state_owners[*i] != contract_syntax::Owner::Root
-            || self
-                .b
-                .plan()
-                .slots
-                .iter()
-                .any(|s| self.b.plan().str(s.name) == anchor)
-        {
+        if self.list_anchors.iter().any(|(state, _)| *state == i) {
             return err(
                 "lower-attr-type",
-                "Give each list its own root state for `bind`.",
+                "Give each list its own state for `bind`.",
                 *span,
             );
         }
         let string = self.ty_id(&Ty::String)?;
         let empty = self.b.constant(&exact_plan::Value::str(""));
         let origin = self.b.slot(&anchor, string, empty);
+        self.list_anchors.push((i, origin));
         let mut body = exact_plan::asm::Asm::new();
         body.load_param(0)
             .store_slot(slot)
@@ -937,11 +931,17 @@ impl Lowerer<'_> {
         };
         let shapes = &self.types.shapes;
         let kind = |t: &Ty| match t {
-            Ty::String | Ty::Enum(_) => Some("string"),
-            Ty::Number => Some("number"),
+            Ty::String | Ty::Enum(_) | Ty::Id(_, IdCarrier::String) => Some("string"),
+            Ty::Number | Ty::Id(_, IdCarrier::Number) => Some("number"),
             Ty::Bool => Some("bool"),
             _ => None,
         };
+        fn items(t: &Ty) -> Option<&Ty> {
+            match t {
+                Ty::List(item) | Ty::BoundedList(item, _) => Some(item),
+                _ => None,
+            }
+        }
         let bound = contract_types::infer(&keep.value, scope, shapes);
         let kept = match &bound {
             Ok(Ty::List(item) | Ty::BoundedList(item, _)) => match item.as_ref() {
@@ -959,15 +959,16 @@ impl Lowerer<'_> {
         let key_ty = inner.probe(key, shapes).ok();
         let keyed = key_ty.as_ref().and_then(kind);
         if keep.name == "bind" {
-            let keys = match &bound {
-                Ok(Ty::Option(t)) => Some(t.as_ref()),
-                Ok(t) => Some(t),
+            let key = match &bound {
+                Ok(Ty::Option(one)) if kind(one).is_some() => Some(one.as_ref()),
+                Ok(Ty::Option(many)) => items(many),
+                Ok(many) => items(many),
                 _ => None,
             };
-            let Some(Ty::List(item) | Ty::BoundedList(item, _)) = keys else {
+            let Some(item) = key else {
                 return err(
                     "lower-attr-type",
-                    "List `bind` needs a list of row keys or an optional list of row keys.",
+                    "List `bind` needs a list of row keys, an optional list of row keys, or an optional row key to select one row at a time.",
                     keep.span,
                 );
             };
@@ -978,7 +979,7 @@ impl Lowerer<'_> {
             {
                 return err(
                     "lower-attr-type",
-                    "Use the row's key type for the items in the list bound by `bind`.",
+                    "Use the row's key type for the keys in the state bound by `bind`.",
                     keep.span,
                 );
             }

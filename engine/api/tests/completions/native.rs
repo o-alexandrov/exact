@@ -115,6 +115,7 @@ fn legacy_native_identity_matrix() {
             | NativeEvent::ControlChange
             | NativeEvent::FileCancel
             | NativeEvent::MarkedInput
+            | NativeEvent::CompositionStart
             | NativeEvent::CompositionEnd
             | NativeEvent::AtomPress
             | NativeEvent::Load
@@ -125,6 +126,7 @@ fn legacy_native_identity_matrix() {
             | NativeEvent::RangeReplacement
             | NativeEvent::IntrinsicSize
             | NativeEvent::RevealEnd
+            | NativeEvent::RangeCommit
             | NativeEvent::Submit
             | NativeEvent::Paste
             | NativeEvent::PointerDown

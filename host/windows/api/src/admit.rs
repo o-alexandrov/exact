@@ -383,6 +383,8 @@ const COMMANDS: &[(&str, u64)] = &[
     ("close", 0),
     ("close", 1),
     ("hideWindow", 0),
+    ("requestFullscreen", 0),
+    ("exitFullscreen", 0),
     ("blur", 0),
     ("copyText", 1),
     ("openURL", 1),
@@ -593,7 +595,7 @@ impl Report<'_> {
                 None => self.refuse("Windows does not know this style.".into(), Some(site)),
             },
             BindingKind::Prop => match PropId::from_wire(b.id) {
-                Some(_) if exact_core_plan::presentation::swipe_group(self.plan, b).is_some() => {
+                Some(_) if exact_core_plan::presentation::authored_swipe_group(self.plan, b) => {
                     self.refuse(
                         "Windows does not support SwipeActions. Use explicit action buttons."
                             .into(),
@@ -629,6 +631,11 @@ impl Report<'_> {
                                 "Windows does not support `{}`. Remove it for Windows.",
                                 attr.name
                             )
+                        }
+                        None if prop == PropId::WritingSuggestions => {
+                            exact_core_plan::lists::repair_for("prop.writingSuggestions")
+                                .expect("a repair")
+                                .into()
                         }
                         None => format!("Windows does not support the property {prop:?} yet."),
                     },
@@ -681,7 +688,8 @@ impl Report<'_> {
         };
         let values = exact_core_plan::literal_values(self.plan, b);
         // The compiler names a grouped list's look, and the theme draws it.
-        let drawn = |v: &str| allowed.contains(&v) || v.starts_with("-exact-grouped-card-");
+        let grouped = ["-exact-grouped-card-", "-exact-grouped-edge-"];
+        let drawn = |v: &str| allowed.contains(&v) || grouped.iter().any(|g| v.starts_with(g));
         if !values.is_some_and(|all| all.iter().all(|v| v.as_str().is_some_and(drawn))) {
             let allowed = allowed.join("`, `");
             self.refuse(
@@ -810,11 +818,19 @@ pub fn admit(plan: &Plan, app: &App) -> Result<Runner, Vec<Refusal>> {
                 .nodes
                 .iter()
                 .position(|n| n.handlers.iter().any(|id| id.0 == index as u32));
+            let swipe = handler.event == EventKind::Toggle
+                && owner.is_some_and(|n| {
+                    let node = plan.node(NodesId(n as u32));
+                    exact_core_plan::presentation::has_swipe(plan, &node)
+                });
             report.refuse(
-                format!(
-                    "Windows does not deliver the event {:?} yet.",
-                    handler.event
-                ),
+                if swipe {
+                    "Windows does not support `toggle` on a row with swipe actions. Only Android reports it. Use explicit action buttons.".into()
+                } else if handler.event == EventKind::Compositionstart {
+                    "Windows does not deliver `compositionstart` yet. Use `input`, which also runs while an input method composes.".into()
+                } else {
+                    format!("Windows does not deliver the event {:?} yet.", handler.event)
+                },
                 owner.map(|n| AdmissionSite::Node(NodesId(n as u32))),
             );
         }

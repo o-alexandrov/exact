@@ -1,11 +1,12 @@
 //! Admission and compilation share their loaded sources and import scopes.
 
+use super::platform::Entry;
 use super::{File, Loader, Origin, Refused, Sources};
 use crate::preflight::{
-    check_packages, source_diagnostic, Issues, PackageUse, PreflightDiagnostic,
+    check_packages, source_diagnostic, unused_packages, Issues, PackageUse, PreflightDiagnostic,
 };
 use crate::{CompileError, Manifest, MODULE_TARGETS};
-use contract_syntax::{BinOp, Expr, Node, Span, TemplatePart};
+use contract_syntax::{BinOp, Expr, ModuleKind, Node, Span, TemplatePart};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{read_entry_source, uses::ImportScopes, EntrySource};
@@ -324,6 +325,15 @@ fn refused_image_data_url<'a>(
     false
 }
 
+fn needs_standalone(issues: &mut Issues<'_>, call: &str, package: &str, host: &str, feature: &str) {
+    issues.named(
+        "contract-module-target-unsupported",
+        "/packages",
+        package,
+        format!("Use {call} from {package} on {host} in a standalone app without {feature}."),
+    );
+}
+
 impl Loader<'_, '_> {
     fn admit_document(
         &mut self,
@@ -389,6 +399,23 @@ impl Loader<'_, '_> {
                 );
             }
         }
+        let surfaces = manifest.json["surfaces"].as_object();
+        if surfaces.is_some_and(|rows| !rows.is_empty()) {
+            for (host, name) in [
+                ("android", "Android"),
+                ("web", "The web"),
+                ("linux", "Linux"),
+                ("windows", "Windows"),
+            ] {
+                if crate::preflight::selected_targets(&manifest.json, target).contains(&host) {
+                    issues.add(
+                        "contract-module-target-unsupported",
+                        "/surfaces",
+                        format!("{name} does not draw app surfaces yet. Build this app for iOS or macOS, or leave the canvas out."),
+                    );
+                }
+            }
+        }
         if let (Some("ios"), Some(parts)) = (target, manifest.json["launch"].as_array()) {
             for (index, part) in parts.iter().enumerate() {
                 let Some(name) = part.as_str() else { continue };
@@ -445,6 +472,8 @@ impl Loader<'_, '_> {
         let mut other_results = Vec::new();
         let mut provider_lookups = self.cx.observed_paths.as_ref().map(|_| Vec::new());
         let mut roster_complete = self.complete();
+        let mut by_platform = self.chooses_by_platform();
+        let mut other_entries = Vec::new();
         let mut entry_paths = BTreeSet::new();
         if src.is_some() && watch_key.as_deref() == Some(key) {
             entry_paths.insert(app.clone());
@@ -470,6 +499,7 @@ impl Loader<'_, '_> {
                         refused_errors,
                         decl_diags,
                         complete,
+                        platform_files,
                     ) = {
                         let mut loader =
                             Loader::new(self.cx, app_root, &entry, entry.clone(), &src, &other_key);
@@ -487,6 +517,7 @@ impl Loader<'_, '_> {
                             target,
                         );
                         let complete = loader.complete();
+                        let platform_files = loader.chooses_by_platform();
                         let borrowed_pkgs = loader.packages(&calls);
                         let providers = crate::module_targets::source_web_providers(
                             app_root,
@@ -555,10 +586,12 @@ impl Loader<'_, '_> {
                             loader.refused.errors,
                             loader.declaration_diagnostics,
                             complete,
+                            platform_files,
                         )
                     };
                     self.declaration_files = decl_files;
                     roster_complete &= complete;
+                    by_platform |= platform_files;
                     if let Some(watch_loaded) = admitted_watch {
                         self.sources.admitted_watch = Some(watch_loaded);
                     }
@@ -566,6 +599,7 @@ impl Loader<'_, '_> {
                     self.edge_errors.extend(refused_errors);
                     self.declaration_diagnostics.extend(decl_diags);
                     other_results.push((pkgs, providers));
+                    other_entries.push((entry, other_key, src));
                 }
                 Err(mut error) => {
                     roster_complete = false;
@@ -575,22 +609,58 @@ impl Loader<'_, '_> {
             }
         }
         self.check_local_tags(&manifest);
+        let mut unused = BTreeSet::new();
+        if roster_complete {
+            let own = self.packages(&calls);
+            let own = own.iter().map(|(_, package)| package.name);
+            let others = other_results.iter().flat_map(|(packages, _)| packages);
+            let used = own
+                .chain(others.map(|(_, name, ..)| name.as_str()))
+                .chain(saved.iter().map(|package| package.name))
+                .collect();
+            unused = unused_packages(&manifest, &used);
+        }
+        if by_platform && !unused.is_empty() {
+            let listed = unused.clone();
+            let (root, path) = (self.app_root, self.root_given.clone());
+            let own = src.map(|src| Entry {
+                root,
+                path: &path,
+                key,
+                src,
+                roots: roots(key),
+                data_module,
+            });
+            let module = app_root.join("app.ts");
+            let others = other_entries.iter().map(|(path, key, src)| Entry {
+                root: app_root,
+                path,
+                key,
+                src,
+                roots: roots(key),
+                data_module: Some(&module),
+            });
+            for entry in own.into_iter().chain(others) {
+                self.keep_unused_everywhere(&entry, &manifest, &mut unused);
+            }
+            self.sources.used_elsewhere = &listed - &unused;
+        }
         let own = self.packages(&calls);
-        // A collection selects its own engine before the native call providers bind.
-        use exact_module_schema::local::browser;
-        if let Some(host @ ("ios" | "macos" | "android")) = target {
-            if let Some((_, reader)) = own.iter().find(|(_, p)| p.name == browser::PACKAGE_ID) {
-                let world = host != "android"
-                    && manifest.json["worlds"]
-                        .as_object()
-                        .is_some_and(|w| !w.is_empty());
-                let collection = self.units.iter().any(|u| !u.file.collections().is_empty());
-                if (world || collection) && reader.operations.contains_key(browser::OPEN) {
-                    let feature = if collection { "collections" } else { "worlds" };
-                    issues.named(
-                        "contract-module-target-unsupported", "/packages", reader.name,
-                        format!("Use openBrowser from {} on {host} in a standalone app without {feature}.", reader.name),
-                    );
+        if let Some(host) = target.filter(|host| *host != "web") {
+            if self.units.iter().any(|u| !u.file.collections().is_empty()) {
+                self.refuse_calls_beside_collection(&own, host, &mut issues);
+            } else if matches!(host, "ios" | "macos") && manifest.draws_in_rust() {
+                use exact_module_schema::local::browser;
+                let mut own = own.iter().map(|(_, package)| package);
+                if let Some(reader) = own.find(|p| {
+                    p.name == browser::PACKAGE_ID && p.operations.contains_key(browser::OPEN)
+                }) {
+                    let worlds = manifest.json["worlds"].as_object();
+                    let feature = match worlds.is_some_and(|rows| !rows.is_empty()) {
+                        true => "worlds",
+                        false => "surfaces",
+                    };
+                    needs_standalone(&mut issues, browser::OPEN, reader.name, host, feature);
                 }
             }
         }
@@ -680,7 +750,7 @@ impl Loader<'_, '_> {
             target,
             &selected,
             saved,
-            roster_complete,
+            &unused,
         );
         issues.diagnostics.append(&mut self.declaration_diagnostics);
         issues.diagnostics.extend(
@@ -707,13 +777,13 @@ impl Loader<'_, '_> {
         diagnostics
     }
 
-    fn complete(&self) -> bool {
+    pub(super) fn complete(&self) -> bool {
         self.edge_errors.is_empty()
             && self.refused.errors.is_empty()
             && self.declaration_diagnostics.is_empty()
     }
 
-    fn load_for_admission(
+    pub(super) fn load_for_admission(
         &mut self,
         key: &Path,
         src: &str,
@@ -1013,6 +1083,23 @@ impl Loader<'_, '_> {
                 .map(move |site| source(unit, site))
             };
             calls.extend(names(unit, component));
+            // A canvas draws with a package's surface.
+            for node in Node::walk(&component.view) {
+                let Node::Element { tag, attrs, .. } = node else {
+                    continue;
+                };
+                for attr in attrs
+                    .iter()
+                    .filter(|a| tag == "canvas" && a.name == "surface")
+                {
+                    if let Expr::Call(name, _, span) = &attr.value {
+                        let name = scoped(imports, unit, super::Kind::Call, name);
+                        if name == exact_plan_analysis::surface_record::SHADER {
+                            calls.insert(name.to_owned(), *span);
+                        }
+                    }
+                }
+            }
             if roots.contains(&(unit, index)) && !events.is_empty() {
                 calls.extend(
                     crate::module_events::outer_event_names(component)
@@ -1134,7 +1221,46 @@ impl Loader<'_, '_> {
         }
     }
 
-    fn packages<'a>(&'a self, calls: &Calls) -> Vec<(usize, PackageUse<'a>)> {
+    /// A collection selects its own engine before the native call providers bind, so only Linux
+    /// answers the calls that it links.
+    fn refuse_calls_beside_collection(
+        &self,
+        own: &[(usize, PackageUse<'_>)],
+        host: &str,
+        issues: &mut Issues<'_>,
+    ) {
+        use exact_module_schema::local;
+        for (index, reader) in own {
+            for m in &self.units[*index].file.modules {
+                let name = m.declared.as_str();
+                let Some(slice) = local::request_slice(&m.request) else {
+                    continue;
+                };
+                let linked = local::links_call(reader.name, slice, name, host);
+                let refused = reader.metadata.is_some_and(|m| m.refuses(slice, host));
+                if m.kind == ModuleKind::Surface
+                    || !crate::answers_in_tests(reader.name, name, &m.request)
+                    || !reader.operations.contains_key(name)
+                    || refused
+                    || linked && host == "linux"
+                {
+                    continue;
+                }
+                if linked {
+                    needs_standalone(issues, name, reader.name, host, "collections");
+                    continue;
+                }
+                issues.named(
+                    "contract-module-target-unsupported",
+                    "/packages",
+                    reader.name,
+                    format!("Remove {name} from {} for `{host}` or choose a supported target. Contract cannot call it on {host}.", reader.name),
+                );
+            }
+        }
+    }
+
+    pub(super) fn packages<'a>(&'a self, calls: &Calls) -> Vec<(usize, PackageUse<'a>)> {
         self.package_metadata
             .iter()
             .filter_map(|(&index, metadata)| {

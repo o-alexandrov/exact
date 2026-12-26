@@ -428,6 +428,7 @@ fn callable(f: Stdlib) -> bool {
                 | IndexOf
                 | Slice
                 | FirstGraphemes
+                | CanonicalLocale
                 | Includes
         );
     (scalar || f.localized()) && matches!(expr::function(f), Disposition::Lowered(_))
@@ -439,7 +440,7 @@ fn live_call(f: Stdlib) -> bool {
     use Stdlib::*;
     matches!(
         f,
-        ToLowerCase | ToUpperCase | ReplaceAll | EncodeURIComponent | ToFixed
+        ToLowerCase | ToUpperCase | ReplaceAll | EncodeURIComponent | ToFixed | FormatDecimal
     )
 }
 
