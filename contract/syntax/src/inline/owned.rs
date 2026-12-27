@@ -470,7 +470,7 @@ pub(super) fn lift(
     value_names: &BTreeSet<String>,
     span: crate::Span,
     routed: bool,
-    _state_owner: Owner,
+    state_owner: Owner,
     ctx: &mut Ctx<'_>,
 ) -> Option<Vec<Action>> {
     let name = &c.name;

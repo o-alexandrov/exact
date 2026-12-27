@@ -234,21 +234,21 @@ fn recipe_for_plan(directory: &str, plan: &CoreArchivePlan, links: Option<&str>)
     {
         flags.extend(["--cfg", SELECTS, "--cfg", DYNAMIC]);
         flags.extend(cfgs([
-            (plan.delivery_check, "exact_delivery_check"),
+            (plan.uikit.delivery_check, "exact_delivery_check"),
             (!plan.timer_delays, "exact_literal_timers"),
-            (plan.button_metrics, "exact_button_metrics"),
+            (plan.uikit.button_metrics, "exact_button_metrics"),
             (plan.select_control, "exact_select_control"),
-            (plan.key_routes, "exact_key_routes"),
-            (plan.bar_menus, "exact_bar_menus"),
-            (plan.arrangement, "exact_arrangement"),
-            (plan.hatches, "exact_hatches"),
+            (plan.uikit.key_routes, "exact_key_routes"),
+            (plan.uikit.bar_menus, "exact_bar_menus"),
+            (plan.uikit.arrangement, "exact_arrangement"),
+            (plan.uikit.hatches, "exact_hatches"),
             (plan.file_picker, "exact_file_input"),
             (plan.bound_path, "exact_bound_path"),
             (plan.date_picker, "exact_date_input"),
-            (plan.orientationlock, "exact_orientationlock"),
+            (plan.uikit.orientationlock, "exact_orientationlock"),
             (plan.playback.audio, "exact_audio"),
             (plan.wakelock, "exact_wakelock"),
-            (plan.sheet_return, "exact_sheet_return"),
+            (plan.uikit.sheet_return, "exact_sheet_return"),
         ]));
         args.extend(strings(&[
             "--config",

@@ -317,7 +317,7 @@ fn run_once(request: &Request) -> Outcome {
             Ok(host) => host,
             Err(error) => return Outcome::refused(ios_refusals(request, error)),
         };
-        let choice = resolve_simulator(app, &host, sim_arg, false, None)
+        let choice = resolve_simulator(app, Some(&host), sim_arg, false, None)
             .and_then(|sim| sim.ok_or_else(|| "no iOS Simulator selected".into()));
         let (sim, remember) = match choice {
             Ok(choice) => choice,
@@ -403,7 +403,7 @@ fn resolve_simulator(
     term: Option<&mut Option<TerminalGuard>>,
 ) -> Result<Option<(HumanSimulator, bool)>, String> {
     let candidates = interactive::list_available().map_err(|e| e.to_string())?;
-    let installed = host.map_or_else(Vec::new, |host| installed_for_app(app, host, &candidates));
+    let installed = host.map_or_else(BTreeSet::new, |host| installed_for_app(app, host, &candidates));
     let remembered = interactive::read_remembered(app);
     let remembered = remembered.as_deref();
     let choices = if force_pick {
@@ -618,7 +618,7 @@ impl IosRunner {
         }
         interactive::boot_and_raise(&sim)?;
         let url = interactive::first_url(&self.app, &bundle)?;
-        let pid = interactive::launch_bundle(&sim, &bundle, &identifier, &url)?;
+        let pid = interactive::launch_bundle(&sim, &bundle, &identifier, url.as_str())?;
 
         // Swap the live publication only after stamp, install, and launch succeed so the
         // previous generation stays locked until replaced and no directory deadlock occurs.

@@ -42,7 +42,7 @@ struct CachedPreemitItem {
     list_windows: crate::list_window::Selection,
     root_height: bool,
     local_insets: u32,
-    paired_paint: bool,
+    sides: crate::projection::styles::Sides,
     delta: crate::census::WorkerCensusDelta,
     arm_body: Option<String>,
 }
@@ -616,7 +616,7 @@ pub(crate) fn parallel_preemit_defs(
         census.list_windows.merge_from(&item.list_windows);
         census.root_height |= item.root_height;
         census.local_insets = census.local_insets.max(item.local_insets);
-        census.paired_paint |= item.paired_paint;
+        census.sides |= item.sides;
         census.merge_worker(item.delta, 0);
         if let (Some(a), Some(body)) = (arm_id, item.arm_body) {
             census.preemitted_arms.insert(a, body);
@@ -655,6 +655,8 @@ pub(crate) fn parallel_preemit_defs(
                         let shared_ink = shared_ink.clone();
                         let shared_dead_length = shared_dead_length.clone();
                         let all_defs = &all_defs;
+                        let facts_maker = &facts_maker;
+                        let census_maker = &census_maker;
                         std::thread::Builder::new()
                             .stack_size(16 * 1024 * 1024)
                             .spawn_scoped(s, move || -> Result<_, String> {
@@ -734,7 +736,7 @@ pub(crate) fn parallel_preemit_defs(
                                         std::mem::take(&mut local_census.list_windows);
                                     let root_height = local_census.root_height;
                                     let local_insets = local_census.local_insets;
-                                    let paired_paint = local_census.paired_paint;
+                                    let sides = local_census.sides;
                                     let delta = local_census.into_worker_delta();
                                     out.push((
                                         key,
@@ -746,7 +748,7 @@ pub(crate) fn parallel_preemit_defs(
                                             list_windows,
                                             root_height,
                                             local_insets,
-                                            paired_paint,
+                                            sides,
                                             delta,
                                             arm_body,
                                         },
@@ -762,6 +764,7 @@ pub(crate) fn parallel_preemit_defs(
                     .map(|h| h.join().expect("view worker panicked"))
                     .collect()
             });
+        drop(census_maker);
         let mut cache_guard = dev_preemit_cache().lock().ok();
         if let Some(g) = cache_guard.as_mut() {
             if g.len() > 4096 {

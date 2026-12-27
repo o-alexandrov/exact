@@ -475,7 +475,9 @@ impl Host {
                     None => &bytes,
                 };
                 let v = Value::from_bytes(value).map_err(|e| Self::unavailable(e.to_string()))?;
-                to_json(&v, &shape).map_err(Self::unavailable)
+                to_json(&v, &shape)
+                    .map(|j| j.to_string())
+                    .map_err(Self::unavailable)
             }),
             None => result.and_then(|bytes| {
                 String::from_utf8(bytes).map_err(|e| Self::unavailable(e.to_string()))
