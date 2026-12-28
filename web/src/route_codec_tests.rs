@@ -1061,7 +1061,7 @@ async function check(patterns,rows,open,construct,cases){
             accepted += 1;
             // The publication index receives build samples and resolved links.
             // Visitor addresses go to the static server and browser directly.
-            for (sample, _) in documents(&plan, false, false).unwrap().0 {
+            for (sample, _) in documents(&plan, false, false, false).unwrap().0 {
                 assert!(!sample.contains('%'));
                 assert!(plan.route_pattern(&sample).is_some());
             }
