@@ -714,4 +714,179 @@ component Clock:
     assert!(timed("\n      Clock()", ""));
     let rows = "\n      for id in [1, 2] key=id:\n        column:\n          Clock()";
     assert!(!timed("", rows));
+
+/// Deterministic equivalence harness: compares serial per-item fresh worker prep against
+/// amortized per-worker reuse across cold misses, mixed cached/uncached items, and warm hits
+/// (tracking emitted JS view functions, preemitted arms, CSS sheet/mode_css, and
+/// Plan/Facts/Census side effects).
+#[test]
+fn amortized_worker_prep_matches_serial_across_mixed_cache_states() {
+    use super::{parallel_preemit_defs_impl, DevPreemitCache};
+    use crate::{census::Census, expr::Scope, plan::Plan};
+    use std::sync::Mutex;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let (raw_plan, _) =
+        contract::compile_path_mapped_with_omissions(&root.join("apps/shop/app.contract"), false)
+            .expect("compile apps/shop");
+    assert!(
+        raw_plan.component_defs.len() >= 4,
+        "expected multiple component_defs in apps/shop, got {}",
+        raw_plan.component_defs.len()
+    );
+
+    // Verify reused workers preserve admitted control_paint across multiple defs (::placeholder, :hover).
+    {
+        let mut src = String::from(
+            "component App:\n  state q = \"\"\n  action edit(v: string):\n    q = v\n  view:\n    column:\n",
+        );
+        for i in 0..8 {
+            src.push_str(&format!(
+                "      Box{i}(value=q, edit=edit)\n      Box{i}(value=q, edit=edit)\n"
+            ));
+        }
+        for i in 0..8 {
+            src.push_str(&format!(
+                "component Box{i}:\n  props:\n    value: string\n    edit: action(string)\n  view:\n    column:\n      input type=\"text\" aria-label=\"Field {i}\" value=value input=edit placeholder=\"Hint {i}\":\n        ::placeholder:\n          color=\"#6b7280\"\n      button \"Go {i}\" appearance=\"none\" press=edit(\"{i}\"):\n        :hover:\n          background-color=\"#e5e7eb\"\n"
+            ));
+        }
+        let ctrl_plan = contract::compile(&src).expect("compile multi-def control_paint app");
+        assert!(ctrl_plan.component_defs.len() >= 8);
+        let run_ctrl = |threads: usize, amortize: bool| {
+            let plan = Plan::new(&ctrl_plan);
+            let mut census = Census::default();
+            census.development = true;
+            crate::projection::styles::control_paint(&plan, &mut census)
+                .expect("populate admitted control_paint");
+            assert!(
+                census.control_paint.len() >= 16,
+                "expected >= 16 admitted control_paint entries, got {}",
+                census.control_paint.len()
+            );
+            let mut scope = Scope::at_arm(&plan, None);
+            scope.turns = true;
+            scope.flat = plan.facts.flat_view.get();
+            scope.instances = true;
+            let cache = Mutex::new(DevPreemitCache::default());
+            let stats = parallel_preemit_defs_impl(
+                &plan,
+                &scope,
+                &mut census,
+                false,
+                |plan, def_arm, census, def_scope, split| {
+                    crate::resource::nested_for_test(plan, None, Some(def_arm), census, def_scope, split)
+                },
+                threads,
+                1,
+                amortize,
+                &cache,
+            )
+            .expect("parallel_preemit_defs_impl");
+            let snap = census.test_preemit_snapshot();
+            let js = census.view_functions.take();
+            (stats, snap, js, census.control_paint.len())
+        };
+        for threads in [1usize, 4usize] {
+            let (f_stats, f_snap, f_js, n_controls) = run_ctrl(threads, false);
+            let (a_stats, a_snap, a_js, _) = run_ctrl(threads, true);
+            assert!(f_stats.0 >= 8, "expected >= 8 work items: {f_stats:?}");
+            assert_eq!(f_stats, a_stats, "[threads={threads}] control_paint stats differ");
+            assert_eq!(f_snap, a_snap, "[threads={threads}] control_paint snapshot differs");
+            assert_eq!(f_js, a_js, "[threads={threads}] control_paint emitted JS differs");
+            let count = a_js.matches("'data-exact-control':").count();
+            assert!(
+                count >= n_controls,
+                "[threads={threads}] expected >= {n_controls} data-exact-control attrs in reused-worker JS, got {count}"
+            );
+        }
+    }
+
+    let run_mode = |threads: usize, amortize: bool, css_active: bool, cache: &Mutex<DevPreemitCache>| {
+        let plan = Plan::new(&raw_plan);
+        let mut census = Census::default();
+        census.development = true;
+        crate::projection::styles::control_paint(&plan, &mut census)
+            .expect("populate admitted control_paint");
+        if css_active {
+            census.css_sheet.init_for_ssr(&plan);
+            assert!(census.css_sheet.enabled, "expected active CSS sheet consumer");
+        } else {
+            assert!(!census.css_sheet.enabled, "expected inactive CSS sheet consumer");
+        }
+        let mut scope = Scope::at_arm(&plan, None);
+        scope.turns = true;
+        scope.flat = plan.facts.flat_view.get();
+        scope.instances = true;
+        let split = false;
+        let stats = parallel_preemit_defs_impl(
+            &plan,
+            &scope,
+            &mut census,
+            split,
+            |plan, def_arm, census, def_scope, split| {
+                crate::resource::nested_for_test(plan, None, Some(def_arm), census, def_scope, split)
+            },
+            threads,
+            1,
+            amortize,
+            cache,
+        )
+        .expect("parallel_preemit_defs_impl");
+        let facts_delta = plan.facts.take_view_worker_delta();
+        let census_snap = census.test_preemit_snapshot();
+        (stats, facts_delta, census_snap)
+    };
+
+    let evict_half = |cache: &Mutex<DevPreemitCache>| {
+        let mut guard = cache.lock().unwrap();
+        let mut keys: Vec<[u8; 32]> = guard.entries.keys().copied().collect();
+        keys.sort();
+        for (i, k) in keys.into_iter().enumerate() {
+            if i % 2 == 1 {
+                guard.entries.remove(&k);
+            }
+        }
+    };
+
+    // Compare fresh-per-item vs amortized-per-worker across active & inactive CSS consumers
+    // at matching thread counts (1t single reused worker, 4t parallel reused workers).
+    for css_active in [true, false] {
+        for threads in [1usize, 4usize] {
+            let fresh_cache = Mutex::new(DevPreemitCache::default());
+            let amort_cache = Mutex::new(DevPreemitCache::default());
+
+            // 1. Cold run: all misses.
+            let (f_stats, f_facts, f_census) = run_mode(threads, false, css_active, &fresh_cache);
+            let (a_stats, a_facts, a_census) = run_mode(threads, true, css_active, &amort_cache);
+            eprintln!("[css={css_active} threads={threads}] cold: work={} hits={} misses={}", f_stats.0, f_stats.1, f_stats.2);
+            assert!(f_stats.0 >= 8 && f_stats.1 == 0 && f_stats.2 == f_stats.0, "unexpected cold stats: {f_stats:?}");
+            assert_eq!(f_stats, a_stats, "[css={css_active} threads={threads}] cold stats differ");
+            assert_eq!(f_facts, a_facts, "[css={css_active} threads={threads}] cold Plan::Facts differ");
+            assert_eq!(f_census, a_census, "[css={css_active} threads={threads}] cold Census/CSS/JS differ");
+
+            // 2. Mixed cached + uncached run: deterministically evict half of keys.
+            evict_half(&fresh_cache);
+            evict_half(&amort_cache);
+            let (mf_stats, mf_facts, mf_census) = run_mode(threads, false, css_active, &fresh_cache);
+            let (ma_stats, ma_facts, ma_census) = run_mode(threads, true, css_active, &amort_cache);
+            eprintln!("[css={css_active} threads={threads}] mixed: work={} hits={} misses={}", mf_stats.0, mf_stats.1, mf_stats.2);
+            assert!(mf_stats.1 > 0 && mf_stats.2 > 0, "expected mixed hits & misses: {mf_stats:?}");
+            assert_eq!(mf_stats, ma_stats, "[css={css_active} threads={threads}] mixed stats differ");
+            assert_eq!(f_facts, mf_facts, "[css={css_active} threads={threads}] fresh mixed Plan::Facts differ");
+            assert_eq!(f_facts, ma_facts, "[css={css_active} threads={threads}] amortized mixed Plan::Facts differ");
+            assert_eq!(f_census, mf_census, "[css={css_active} threads={threads}] fresh mixed Census/CSS/JS differ");
+            assert_eq!(f_census, ma_census, "[css={css_active} threads={threads}] amortized mixed Census/CSS/JS differ");
+
+            // 3. Warm full-hit run: all items served from cache.
+            let (wf_stats, wf_facts, wf_census) = run_mode(threads, false, css_active, &fresh_cache);
+            let (wa_stats, wa_facts, wa_census) = run_mode(threads, true, css_active, &amort_cache);
+            eprintln!("[css={css_active} threads={threads}] warm: work={} hits={} misses={}", wf_stats.0, wf_stats.1, wf_stats.2);
+            assert_eq!(wf_stats.1, wf_stats.0, "expected full warm hits: {wf_stats:?}");
+            assert_eq!(wf_stats, wa_stats, "[css={css_active} threads={threads}] warm stats differ");
+            assert_eq!(f_facts, wf_facts, "[css={css_active} threads={threads}] fresh warm Plan::Facts differ");
+            assert_eq!(f_facts, wa_facts, "[css={css_active} threads={threads}] amortized warm Plan::Facts differ");
+            assert_eq!(f_census, wf_census, "[css={css_active} threads={threads}] fresh warm Census/CSS/JS differ");
+            assert_eq!(f_census, wa_census, "[css={css_active} threads={threads}] amortized warm Census/CSS/JS differ");
+        }
+    }
 }

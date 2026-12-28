@@ -45,6 +45,7 @@ pub(crate) struct Bodies {
 pub(crate) type Printed = BTreeMap<String, Function>;
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Function {
     definition: String,
     helpers: Helpers,

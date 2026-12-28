@@ -53,6 +53,7 @@ pub(crate) trait Lower {
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Markers {
     pub(crate) outside: bool,
     pub(crate) inside: bool,

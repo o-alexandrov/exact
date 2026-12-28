@@ -21,6 +21,17 @@ mod view_arms;
 mod walk;
 pub(crate) use view_arms::repeat_keys_qualified;
 use walk::nested;
+#[cfg(test)]
+pub(crate) fn nested_for_test(
+    plan: &Plan,
+    parent: Option<NodesId>,
+    arm: Option<ArmsId>,
+    census: &mut Census,
+    scope: &Scope,
+    split: bool,
+) -> Result<String, String> {
+    nested(plan, parent, arm, census, scope, split)
+}
 pub(crate) use walk::{adopts_by_key, children, key_expr, row_key, row_suffix, view};
 #[path = "js_value.rs"]
 mod js_value;

@@ -527,6 +527,17 @@ impl Sheet {
         self.merge_ref(&other, doc_offset);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_snapshot(&self) -> (bool, bool, Vec<(String, usize, Vec<usize>)>) {
+        let mut entries: Vec<(String, usize, Vec<usize>)> = self
+            .entries
+            .iter()
+            .map(|e| (e.css.to_string(), e.uses, e.docs.iter().copied().collect()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        (self.enabled, self.inline_direction, entries)
+    }
+
     pub(crate) fn merge_ref(&mut self, other: &Self, doc_offset: usize) {
         self.inline_direction |= other.inline_direction;
         self.enabled &= other.enabled;

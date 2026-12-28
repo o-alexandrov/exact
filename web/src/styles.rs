@@ -268,6 +268,7 @@ pub(crate) fn element_spacing(tag: &str, id: StyleId, css: String, gutter: bool)
 
 /// Collected from cold elements and live templates for one publication.
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct LayoutDefaults {
     pub(crate) markdown: crate::markup::Markers,
     heading: bool,

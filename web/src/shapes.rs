@@ -91,6 +91,13 @@ impl ViewFunctions {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_snapshot(&self) -> (Vec<String>, bool, bool) {
+        let mut bodies = self.bodies.clone();
+        bodies.sort();
+        (bodies, self.retained, self.literals)
+    }
+
     pub fn merge_from(&mut self, other: &Self) {
         if other.retained && !self.retained {
             self.retained = true;

@@ -1080,6 +1080,7 @@ pub(crate) fn unwindowed_reach(plan: &Plan) -> bool {
 macro_rules! window_flags {
     ($window:ident, $($vis:vis $field:ident => $value:expr,)+) => {
         #[derive(Default, Clone, Copy)]
+        #[cfg_attr(test, derive(Debug, PartialEq))]
         pub(crate) struct Selection {
             $($vis $field: bool,)+
             pub reach: bool,

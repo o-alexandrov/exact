@@ -8,6 +8,7 @@ const MARGIN: &str = r#"parts=(n.getAttribute('data-exact-margin')||'100%').trim
 // The margin crosses the emitter boundary with the window selection.
 // A start-only window keeps the same helper when a plain list reports end.
 #[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
 pub(crate) enum EdgeMargin {
     Uniform([(f64, bool); 2]),
     StartOnly(Option<[(f64, bool); 2]>),

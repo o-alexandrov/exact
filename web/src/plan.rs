@@ -580,49 +580,61 @@ impl Facts {
         )
     }
 
-    pub(crate) fn into_view_worker_delta(self) -> ViewWorkerDelta {
-        let live = self.live_rows.into_inner();
+    /// Take and reset per-item view-emission accumulators while preserving immutable `OnceCell` and
+    /// lookup caches so a worker thread can reuse one `Plan`/`Facts` across items.
+    pub(crate) fn take_view_worker_delta(&self) -> ViewWorkerDelta {
+        let live = self.live_rows.take();
+        // Reset non-delta mutable accumulators so later items in the same worker see fresh state.
+        self.command_key.set(false);
+        self.materials.borrow_mut().clear();
+        self.scalar_decoder.set(false);
+        self.array_decoder.set(false);
+        self.each_prefix.set(false);
+        self.leaving.take();
+        self.binding_only.set(false);
+        self.keeps_records.set(false);
+        self.keeps_static.set(false);
         ViewWorkerDelta {
-            expr_helpers: self.expr_helpers.get(),
+            expr_helpers: self.expr_helpers.take(),
             flags: [
-                self.expr_finite.get(),
-                self.list_maximum.get(),
-                self.view_each.get(),
-                self.covered_regions.get(),
-                self.member_collection.get(),
-                self.member_version.get(),
-                self.visit_resource_inputs.get(),
+                self.expr_finite.replace(false),
+                self.list_maximum.replace(false),
+                self.view_each.replace(false),
+                self.covered_regions.replace(false),
+                self.member_collection.replace(false),
+                self.member_version.replace(false),
+                self.visit_resource_inputs.replace(false),
                 self.binding_graph.get(),
                 self.derive_cache.get(),
-                self.route_href.get(),
-                self.fragment_href.get(),
-                self.route_encode.get(),
+                self.route_href.replace(false),
+                self.fragment_href.replace(false),
+                self.route_encode.replace(false),
                 self.embed_non_doc.get(),
-                self.dynamic_setter.get(),
-                self.transition_css.get(),
-                self.container_units.get(),
-                self.emitted_press_haptic.get(),
-                self.scoped_dialog.get(),
-                self.unscoped_dialog.get(),
-                self.range_selection.get(),
-                self.fixed_text_range.get(),
-                self.range_prior.get(),
-                self.filtered_text.get(),
-                self.filtered_rows.get(),
-                self.route_blur.get(),
-                self.cache_journal.get(),
+                self.dynamic_setter.replace(false),
+                self.transition_css.replace(false),
+                self.container_units.replace(false),
+                self.emitted_press_haptic.replace(false),
+                self.scoped_dialog.replace(false),
+                self.unscoped_dialog.replace(false),
+                self.range_selection.replace(false),
+                self.fixed_text_range.replace(false),
+                self.range_prior.replace(false),
+                self.filtered_text.replace(false),
+                self.filtered_rows.replace(false),
+                self.route_blur.replace(false),
+                self.cache_journal.replace(false),
             ],
-            fixed_buttons: self.fixed_buttons.get(),
-            compared_rows: self.compared_rows.into_inner(),
-            display_rows: self.display_rows.into_inner(),
-            local_insets: self.local_insets.get(),
-            part_rules: self.part_rules.into_inner(),
-            dialog_row_ids: self.dialog_row_ids.into_inner(),
-            dialog_row_handlers: self.dialog_row_handlers.into_inner(),
-            outer_item_reads: self.outer_item_reads.into_inner(),
-            derive_functions: self.derive_functions.into_inner(),
-            printed_fns: self.printed_fns.into_inner(),
-            action_functions: self.action_functions.into_inner(),
+            fixed_buttons: self.fixed_buttons.take(),
+            compared_rows: self.compared_rows.take(),
+            display_rows: self.display_rows.take(),
+            local_insets: self.local_insets.replace(0),
+            part_rules: self.part_rules.take(),
+            dialog_row_ids: self.dialog_row_ids.take(),
+            dialog_row_handlers: self.dialog_row_handlers.take(),
+            outer_item_reads: self.outer_item_reads.take(),
+            derive_functions: self.derive_functions.take(),
+            printed_fns: self.printed_fns.take(),
+            action_functions: self.action_functions.take(),
             live_flags: [
                 live.image,
                 live.media,
@@ -767,6 +779,7 @@ impl Facts {
 }
 
 #[derive(Clone)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct ViewWorkerDelta {
     expr_helpers: crate::expr::Helpers,
     flags: [bool; 26],

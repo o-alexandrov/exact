@@ -28,13 +28,11 @@ use exact_core_engine::style_snapshot::SsrOccurrence;
 use exact_kernel_style::StyleId;
 use exact_plan::{BindingsRow, ComponentUsesId, DerivesId, Opcode, TypeKind};
 
-#[cfg(not(test))]
 enum ParallelWork {
     Def(usize),
     Arm(exact_plan::ArmsId),
 }
 
-#[cfg(not(test))]
 struct CachedPreemitItem {
     facts: crate::plan::ViewWorkerDelta,
     view_fns: crate::shapes::ViewFunctions,
@@ -47,17 +45,14 @@ struct CachedPreemitItem {
     arm_body: Option<String>,
 }
 
-#[cfg(not(test))]
 const DEV_PREEMIT_CACHE_MAX_ENTRIES: usize = 4096;
 
-#[cfg(not(test))]
 #[derive(Default)]
 struct DevPreemitCache {
     entries: std::collections::HashMap<[u8; 32], (u64, std::sync::Arc<CachedPreemitItem>)>,
     generation: u64,
 }
 
-#[cfg(not(test))]
 impl DevPreemitCache {
     fn bump_generation(&mut self) -> u64 {
         self.generation = self.generation.wrapping_add(1);
@@ -96,14 +91,12 @@ impl DevPreemitCache {
     }
 }
 
-#[cfg(not(test))]
 fn dev_preemit_cache() -> &'static std::sync::Mutex<DevPreemitCache> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<DevPreemitCache>> =
         std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(DevPreemitCache::default()))
 }
 
-#[cfg(not(test))]
 fn hash_code_deep(
     plan: &Plan,
     code: Code,
@@ -201,7 +194,6 @@ fn hash_code_deep(
     }
 }
 
-#[cfg(not(test))]
 fn hash_subtree(
     plan: &Plan,
     ink: &[crate::mode::Ink],
@@ -306,7 +298,6 @@ fn hash_subtree(
     }
 }
 
-#[cfg(not(test))]
 fn hash_preemit_item(
     plan: &Plan,
     ink: &[crate::mode::Ink],
@@ -375,7 +366,6 @@ fn hash_preemit_item(
     h.finalize().into()
 }
 
-#[cfg(not(test))]
 fn collect_parallel_arms(
     plan: &Plan,
     weights: &mut [u32],
@@ -416,7 +406,6 @@ fn collect_parallel_arms(
     w
 }
 
-#[cfg(not(test))]
 fn pick_disjoint_arms(
     plan: &Plan,
     weights: &[u32],
@@ -464,7 +453,6 @@ fn pick_disjoint_arms(
 }
 
 /// Pre-emit framed `component_defs` and large disjoint root view arms in parallel during `--dev` builds.
-#[cfg(not(test))]
 pub(crate) fn parallel_preemit_defs(
     plan: &Plan,
     scope: &Scope,
@@ -472,15 +460,6 @@ pub(crate) fn parallel_preemit_defs(
     split: bool,
     emit_body: fn(&Plan, exact_plan::ArmsId, &mut Census, &Scope, bool) -> Result<String, String>,
 ) -> Result<(), String> {
-    let n = plan.component_defs.len();
-    if !census.development
-        || census.paint.is_some()
-        || !census.sites.is_empty()
-        || census.row_markup.is_some()
-    {
-        return Ok(());
-    }
-    let tx_constant_derives = &plan.facts.tx_constant_derives;
     let threads = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(1)
@@ -489,6 +468,41 @@ pub(crate) fn parallel_preemit_defs(
     if threads <= 1 {
         return Ok(());
     }
+    parallel_preemit_defs_impl(
+        plan,
+        scope,
+        census,
+        split,
+        emit_body,
+        threads,
+        8,
+        true,
+        dev_preemit_cache(),
+    )
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parallel_preemit_defs_impl(
+    plan: &Plan,
+    scope: &Scope,
+    census: &mut Census,
+    split: bool,
+    emit_body: fn(&Plan, exact_plan::ArmsId, &mut Census, &Scope, bool) -> Result<String, String>,
+    threads: usize,
+    min_work_items: usize,
+    amortize_worker: bool,
+    cache: &std::sync::Mutex<DevPreemitCache>,
+) -> Result<(usize, usize, usize), String> {
+    let n = plan.component_defs.len();
+    if !census.development
+        || census.paint.is_some()
+        || !census.sites.is_empty()
+        || census.row_markup.is_some()
+    {
+        return Ok((0, 0, 0));
+    }
+    let tx_constant_derives = &plan.facts.tx_constant_derives;
 
     let mut work: Vec<(u32, ParallelWork)> = Vec::new();
     let mut def_arms = std::collections::HashSet::with_capacity(n);
@@ -515,8 +529,8 @@ pub(crate) fn parallel_preemit_defs(
             }
         }
     }
-    if work.len() < 8 {
-        return Ok(());
+    if work.len() < min_work_items {
+        return Ok((work.len(), 0, 0));
     }
     let shared_ink = plan
         .facts
@@ -647,7 +661,7 @@ pub(crate) fn parallel_preemit_defs(
         Vec::new();
     let mut misses: Vec<(u32, [u8; 32], ParallelWork)> = Vec::new();
     let cache_epoch = {
-        let mut guard = dev_preemit_cache().lock().ok();
+        let mut guard = cache.lock().ok();
         let epoch = guard.as_deref_mut().map_or(0, DevPreemitCache::bump_generation);
         for (w, key, item) in keyed_work {
             if let Some(hit) = guard.as_mut().and_then(|g| g.get_and_touch(&key, epoch)) {
@@ -715,8 +729,7 @@ pub(crate) fn parallel_preemit_defs(
                         std::thread::Builder::new()
                             .stack_size(16 * 1024 * 1024)
                             .spawn_scoped(s, move || -> Result<_, String> {
-                                let mut out = Vec::with_capacity(items.len());
-                                for (key, item) in items {
+                                let make_worker_state = || {
                                     let mut local_facts = facts_maker();
                                     local_facts.flat_view.set(flat_view);
                                     local_facts.binding_graph.set(binding_graph);
@@ -734,9 +747,22 @@ pub(crate) fn parallel_preemit_defs(
                                     local_facts.live_length = live_length;
                                     local_facts.embed_non_doc.set(embed_non_doc);
                                     let local_plan = Plan::with_facts(raw, local_facts);
-                                    let _ = t;
                                     let mut local_census = census_maker();
+                                    let initial_mixed = local_census.mixed;
+                                    let base_control_paint = local_census.control_paint.clone();
                                     local_census.emitted_component_defs = all_defs.clone();
+                                    (local_plan, local_census, initial_mixed, base_control_paint)
+                                };
+                                let _ = t;
+                                let mut reused = amortize_worker.then(make_worker_state);
+                                let mut out = Vec::with_capacity(items.len());
+                                for (key, item) in items {
+                                    let mut fresh = (!amortize_worker).then(make_worker_state);
+                                    let (local_plan, local_census, initial_mixed, base_control_paint) =
+                                        reused.as_mut().or(fresh.as_mut()).expect("worker state");
+                                    local_plan.facts.binding_graph.set(binding_graph);
+                                    local_plan.facts.derive_cache.set(derive_cache);
+                                    local_plan.facts.embed_non_doc.set(embed_non_doc);
                                     let (arm_id, arm_body) = match item {
                                         ParallelWork::Def(idx) => {
                                             local_census.view_functions =
@@ -750,10 +776,10 @@ pub(crate) fn parallel_preemit_defs(
                                             base_scope.qualified_keys = scope_qualified_keys;
                                             base_scope.guarded_resource = scope_guarded_resource;
                                             emit_def_factory(
-                                                &local_plan,
+                                                local_plan,
                                                 exact_plan::ComponentDefsId(idx as u32),
                                                 &base_scope,
-                                                &mut local_census,
+                                                local_census,
                                                 split,
                                                 emit_body,
                                             )?;
@@ -766,16 +792,16 @@ pub(crate) fn parallel_preemit_defs(
                                                     arm_id.0
                                                 ));
                                             let mut arm_scope =
-                                                Scope::at_arm(&local_plan, Some(arm_id));
+                                                Scope::at_arm(local_plan, Some(arm_id));
                                             arm_scope.turns = scope_turns;
                                             arm_scope.flat = scope_flat;
                                             arm_scope.instances = scope_instances;
                                             arm_scope.qualified_keys = scope_qualified_keys;
                                             arm_scope.guarded_resource = scope_guarded_resource;
                                             let body = emit_body(
-                                                &local_plan,
+                                                local_plan,
                                                 arm_id,
-                                                &mut local_census,
+                                                local_census,
                                                 &arm_scope,
                                                 split,
                                             )?;
@@ -786,15 +812,16 @@ pub(crate) fn parallel_preemit_defs(
                                     let mode_css = std::mem::take(&mut local_census.mode_css);
                                     let list_windows =
                                         std::mem::take(&mut local_census.list_windows);
-                                    let root_height = local_census.root_height;
-                                    let local_insets = local_census.local_insets;
-                                    let sides = local_census.sides;
-                                    let delta = local_census.into_worker_delta();
+                                    let root_height = std::mem::take(&mut local_census.root_height);
+                                    let local_insets = std::mem::take(&mut local_census.local_insets);
+                                    let sides = std::mem::take(&mut local_census.sides);
+                                    let delta = local_census.take_worker_delta(*initial_mixed, base_control_paint);
+                                    let facts = local_plan.facts.take_view_worker_delta();
                                     out.push((
                                         key,
                                         arm_id,
                                         CachedPreemitItem {
-                                            facts: local_plan.facts.into_view_worker_delta(),
+                                            facts,
                                             view_fns,
                                             mode_css,
                                             list_windows,
@@ -824,7 +851,7 @@ pub(crate) fn parallel_preemit_defs(
                 produced.push((key, arm_id, std::sync::Arc::new(item)));
             }
         }
-        if let Ok(mut g) = dev_preemit_cache().lock() {
+        if let Ok(mut g) = cache.lock() {
             g.insert_batch(
                 produced
                     .iter()
@@ -843,7 +870,7 @@ pub(crate) fn parallel_preemit_defs(
             t.elapsed().as_secs_f64() * 1000.0
         );
     }
-    Ok(())
+    Ok((work_items, hit_count, miss_count))
 }
 
 /// Format a numeric or tint binding that reads a component prop.

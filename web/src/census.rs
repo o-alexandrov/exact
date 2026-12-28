@@ -51,7 +51,6 @@ pub(crate) struct Census {
     pub(crate) shared_buttons: BTreeSet<usize>,
     pub(crate) view_functions: crate::shapes::ViewFunctions,
     pub(crate) emitted_component_defs: BTreeSet<u32>,
-    #[cfg(not(test))]
     pub(crate) preemitted_arms: std::collections::HashMap<exact_plan::ArmsId, String>,
     pub(crate) member_tables: Option<String>,
     pub(crate) literal_regions: bool,
@@ -186,6 +185,37 @@ pub(crate) struct Census {
     pub seed_release_omissions: bool,
     #[cfg(test)]
     pub route_cases: Vec<(String, String)>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) struct PreemitCensusSnapshot {
+    view_functions: (Vec<String>, bool, bool),
+    mode_css: BTreeMap<(String, usize), String>,
+    list_windows: crate::list_window::Selection,
+    root_height: bool,
+    local_insets: u32,
+    sides: crate::projection::styles::Sides,
+    css_sheet: (bool, bool, Vec<(String, usize, Vec<usize>)>),
+    preemitted_arms: BTreeMap<exact_plan::ArmsId, String>,
+    emitted_component_defs: BTreeSet<u32>,
+    mixed: bool,
+    scripted: BTreeSet<usize>,
+    emitted_live: bool,
+    local_turn: bool,
+    input: bool,
+    events_multiple: bool,
+    mode_children: bool,
+    editable_button_layout: bool,
+    emitted_handlers: usize,
+    route_selectors: BTreeMap<(String, String), usize>,
+    image_requests: BTreeSet<(String, usize)>,
+    refusals: BTreeSet<String>,
+    emitted: BTreeMap<String, BTreeSet<&'static str>>,
+    row_tables: BTreeSet<u32>,
+    covered: BTreeSet<usize>,
+    shared_buttons: BTreeSet<usize>,
+    layout_defaults: crate::projection::styles::LayoutDefaults,
 }
 
 /// `Send` accumulated output of one parallel worker's `Census`.
@@ -335,34 +365,94 @@ impl Census {
         }
     }
 
-    /// Extract the `Send` accumulated delta produced by a worker `Census`.
-    pub(crate) fn into_worker_delta(self) -> WorkerCensusDelta {
+    fn extract_worker_delta(
+        &mut self,
+        next_sheet: crate::css_sheet::Sheet,
+        next_mixed: bool,
+    ) -> WorkerCensusDelta {
         WorkerCensusDelta {
-            boots: self.boots,
-            css_sheet: self.css_sheet,
+            boots: std::mem::take(&mut self.boots),
+            css_sheet: std::mem::replace(&mut self.css_sheet, next_sheet),
+            mixed: std::mem::replace(&mut self.mixed, next_mixed),
+            scripted: std::mem::take(&mut self.scripted),
+            emitted_live: std::mem::take(&mut self.emitted_live),
+            local_turn: std::mem::take(&mut self.local_turn),
+            input: std::mem::take(&mut self.input),
+            events_multiple: std::mem::take(&mut self.events_multiple),
+            mode_children: std::mem::take(&mut self.mode_children),
+            editable_button_layout: std::mem::take(&mut self.editable_button_layout),
+            emitted_handlers: std::mem::take(&mut self.emitted_handlers),
+            route_selectors: std::mem::take(&mut self.route_selectors),
+            image_requests: std::mem::take(&mut self.image_requests),
+            refusals: std::mem::take(&mut self.refusals),
+            emitted: std::mem::take(&mut self.emitted),
+            row_tables: std::mem::take(&mut self.row_tables),
+            covered: std::mem::take(&mut self.covered),
+            shared_buttons: std::mem::take(&mut self.shared_buttons),
+            layout_defaults: std::mem::take(&mut self.layout_defaults),
+            #[cfg(test)]
+            thread: std::thread::current().id(),
+            #[cfg(test)]
+            row_label_scans: self.publication_work.row_label_scans.replace(0),
+            #[cfg(test)]
+            native_route_invariants: self.publication_work.native_route_invariants.replace(0),
+        }
+    }
+
+    /// Extract and reset the `Send` accumulated delta produced by a worker `Census` so the
+    /// worker can reuse immutable inputs across items.
+    pub(crate) fn take_worker_delta(
+        &mut self,
+        initial_mixed: bool,
+        base_control_paint: &BTreeMap<usize, String>,
+    ) -> WorkerCensusDelta {
+        let next_sheet = self.css_sheet.for_thread();
+        // Restore `control_paint` only if this item appended per-item `press_rules`; otherwise
+        // keep the admitted control lookup intact for subsequent items on this worker.
+        if !self.press_rules.is_empty() {
+            self.control_paint.clone_from(base_control_paint);
+        }
+        // Clear non-delta per-item scratch accumulators so reused workers match fresh `Census` state.
+        self.press_rules.clear();
+        self.styles.clear();
+        self.document_handlers.clear();
+        self.extract_worker_delta(next_sheet, initial_mixed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_preemit_snapshot(&self) -> PreemitCensusSnapshot {
+        PreemitCensusSnapshot {
+            view_functions: self.view_functions.test_snapshot(),
+            mode_css: self.mode_css.clone(),
+            list_windows: self.list_windows,
+            root_height: self.root_height,
+            local_insets: self.local_insets,
+            sides: self.sides,
+            css_sheet: self.css_sheet.test_snapshot(),
+            preemitted_arms: self.preemitted_arms.iter().map(|(&k, v)| (k, v.clone())).collect(),
+            emitted_component_defs: self.emitted_component_defs.clone(),
             mixed: self.mixed,
-            scripted: self.scripted,
+            scripted: self.scripted.clone(),
             emitted_live: self.emitted_live,
             local_turn: self.local_turn,
             input: self.input,
             events_multiple: self.events_multiple,
             editable_button_layout: self.editable_button_layout,
             emitted_handlers: self.emitted_handlers,
-            route_selectors: self.route_selectors,
-            image_requests: self.image_requests,
-            refusals: self.refusals,
-            emitted: self.emitted,
-            row_tables: self.row_tables,
-            covered: self.covered,
-            shared_buttons: self.shared_buttons,
+            route_selectors: self.route_selectors.clone(),
+            image_requests: self.image_requests.clone(),
+            refusals: self.refusals.keys().map(|(a, b, _)| format!("{a}:{b}")).collect(),
+            emitted: self.emitted.clone(),
+            row_tables: self.row_tables.clone(),
+            covered: self.covered.clone(),
+            shared_buttons: self.shared_buttons.clone(),
             layout_defaults: self.layout_defaults,
-            #[cfg(test)]
-            thread: std::thread::current().id(),
-            #[cfg(test)]
-            row_label_scans: self.publication_work.row_label_scans.get(),
-            #[cfg(test)]
-            native_route_invariants: self.publication_work.native_route_invariants.get(),
         }
+    }
+
+    /// Extract the `Send` accumulated delta produced by a worker `Census`.
+    pub(crate) fn into_worker_delta(mut self) -> WorkerCensusDelta {
+        self.extract_worker_delta(crate::css_sheet::Sheet::default(), false)
     }
 
     fn merge_worker_scalars(&mut self, other: &WorkerCensusDelta) {

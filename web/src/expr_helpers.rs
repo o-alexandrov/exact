@@ -393,6 +393,7 @@ pub(crate) fn call_form(
 }
 
 #[derive(Clone, Copy, Default)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Helpers {
     bits: u128,
     mapped: bool,
