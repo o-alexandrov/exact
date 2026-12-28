@@ -35,7 +35,6 @@ enum ParallelWork {
 }
 
 #[cfg(not(test))]
-#[derive(Clone)]
 struct CachedPreemitItem {
     facts: crate::plan::ViewWorkerDelta,
     view_fns: crate::shapes::ViewFunctions,
@@ -49,11 +48,59 @@ struct CachedPreemitItem {
 }
 
 #[cfg(not(test))]
-fn dev_preemit_cache() -> &'static std::sync::Mutex<std::collections::HashMap<[u8; 32], CachedPreemitItem>> {
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<[u8; 32], CachedPreemitItem>>,
-    > = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+const DEV_PREEMIT_CACHE_MAX_ENTRIES: usize = 4096;
+
+#[cfg(not(test))]
+#[derive(Default)]
+struct DevPreemitCache {
+    entries: std::collections::HashMap<[u8; 32], (u64, std::sync::Arc<CachedPreemitItem>)>,
+    generation: u64,
+}
+
+#[cfg(not(test))]
+impl DevPreemitCache {
+    fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn get_and_touch(&mut self, key: &[u8; 32], epoch: u64) -> Option<std::sync::Arc<CachedPreemitItem>> {
+        let (last_epoch, item) = self.entries.get_mut(key)?;
+        *last_epoch = epoch;
+        Some(std::sync::Arc::clone(item))
+    }
+
+    fn insert_batch(&mut self, items: impl IntoIterator<Item = ([u8; 32], std::sync::Arc<CachedPreemitItem>)>, epoch: u64) {
+        for (key, item) in items {
+            self.entries.insert(key, (epoch, item));
+        }
+        if self.entries.len() > DEV_PREEMIT_CACHE_MAX_ENTRIES {
+            let target = DEV_PREEMIT_CACHE_MAX_ENTRIES - DEV_PREEMIT_CACHE_MAX_ENTRIES / 4;
+            let mut ages: Vec<(u64, [u8; 32])> = self
+                .entries
+                .iter()
+                .filter(|(_, (g, _))| *g != epoch)
+                .map(|(&k, &(g, _))| (g, k))
+                .collect();
+            let excess = self.entries.len().saturating_sub(target);
+            if excess > 0 && !ages.is_empty() {
+                let drop_n = excess.min(ages.len());
+                if drop_n < ages.len() {
+                    ages.select_nth_unstable_by_key(drop_n, |&(g, _)| g);
+                }
+                for &(_, k) in &ages[..drop_n] {
+                    self.entries.remove(&k);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn dev_preemit_cache() -> &'static std::sync::Mutex<DevPreemitCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<DevPreemitCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(DevPreemitCache::default()))
 }
 
 #[cfg(not(test))]
@@ -433,8 +480,7 @@ pub(crate) fn parallel_preemit_defs(
     {
         return Ok(());
     }
-    let tx_const_map: std::collections::BTreeMap<u32, String> =
-        (*plan.facts.tx_constant_derives).clone();
+    let tx_constant_derives = &plan.facts.tx_constant_derives;
     let threads = std::thread::available_parallelism()
         .map(|p| p.get())
         .unwrap_or(1)
@@ -488,8 +534,8 @@ pub(crate) fn parallel_preemit_defs(
     let flat_view = plan.facts.flat_view.get();
     let binding_graph = plan.facts.binding_graph.get();
     let derive_cache = plan.facts.derive_cache.get();
-    let route_inputs = plan.facts.route_inputs.clone();
-    let route_arms = plan.facts.route_arms.clone();
+    let route_inputs = &plan.facts.route_inputs;
+    let route_arms: &Option<std::collections::BTreeMap<u32, usize>> = &*plan.facts.route_arms;
     let local_actions = plan.facts.local_actions;
     let mounted_turn = plan.facts.mounted_turn;
     let live_length = plan.facts.live_length;
@@ -590,13 +636,21 @@ pub(crate) fn parallel_preemit_defs(
         h.finalize().into()
     };
 
-    let mut cached_hits: Vec<(Option<exact_plan::ArmsId>, CachedPreemitItem)> = Vec::new();
-    let mut misses: Vec<(u32, [u8; 32], ParallelWork)> = Vec::new();
-    {
-        let guard = dev_preemit_cache().lock().ok();
-        for (w, item) in work {
+    let keyed_work: Vec<(u32, [u8; 32], ParallelWork)> = work
+        .into_iter()
+        .map(|(w, item)| {
             let key = hash_preemit_item(plan, &shared_ink, &item, env_hash);
-            if let Some(hit) = guard.as_ref().and_then(|g| g.get(&key)).cloned() {
+            (w, key, item)
+        })
+        .collect();
+    let mut cached_hits: Vec<(Option<exact_plan::ArmsId>, std::sync::Arc<CachedPreemitItem>)> =
+        Vec::new();
+    let mut misses: Vec<(u32, [u8; 32], ParallelWork)> = Vec::new();
+    let cache_epoch = {
+        let mut guard = dev_preemit_cache().lock().ok();
+        let epoch = guard.as_deref_mut().map_or(0, DevPreemitCache::bump_generation);
+        for (w, key, item) in keyed_work {
+            if let Some(hit) = guard.as_mut().and_then(|g| g.get_and_touch(&key, epoch)) {
                 let arm_id = match item {
                     ParallelWork::Arm(a) => Some(a),
                     ParallelWork::Def(_) => None,
@@ -606,25 +660,28 @@ pub(crate) fn parallel_preemit_defs(
                 misses.push((w, key, item));
             }
         }
-    }
+        epoch
+    };
     let hit_count = cached_hits.len();
     let miss_count = misses.len();
 
-    let merge_item = |census: &mut Census, arm_id: Option<exact_plan::ArmsId>, item: CachedPreemitItem| {
-        plan.facts.merge_view_worker_delta(item.facts);
-        census.view_functions.merge_from(item.view_fns);
-        census.mode_css.extend(item.mode_css);
+    let merge_item = |census: &mut Census, arm_id: Option<exact_plan::ArmsId>, item: &CachedPreemitItem| {
+        plan.facts.merge_view_worker_delta(&item.facts);
+        census.view_functions.merge_from(&item.view_fns);
+        census
+            .mode_css
+            .extend(item.mode_css.iter().map(|(k, v)| (k.clone(), v.clone())));
         census.list_windows.merge_from(&item.list_windows);
         census.root_height |= item.root_height;
         census.local_insets = census.local_insets.max(item.local_insets);
         census.sides |= item.sides;
-        census.merge_worker(item.delta, 0);
-        if let (Some(a), Some(body)) = (arm_id, item.arm_body) {
-            census.preemitted_arms.insert(a, body);
+        census.merge_worker_ref(&item.delta, 0);
+        if let (Some(a), Some(body)) = (arm_id, item.arm_body.as_ref()) {
+            census.preemitted_arms.insert(a, body.clone());
         }
     };
-    for (arm_id, hit) in cached_hits {
-        merge_item(census, arm_id, hit);
+    for (arm_id, hit) in &cached_hits {
+        merge_item(census, *arm_id, hit);
     }
 
     if !misses.is_empty() {
@@ -650,9 +707,6 @@ pub(crate) fn parallel_preemit_defs(
                     .into_iter()
                     .enumerate()
                     .map(|(t, items)| {
-                        let route_inputs = route_inputs.clone();
-                        let route_arms = route_arms.clone();
-                        let tx_const_map = tx_const_map.clone();
                         let shared_ink = shared_ink.clone();
                         let shared_dead_length = shared_dead_length.clone();
                         let all_defs = &all_defs;
@@ -674,10 +728,7 @@ pub(crate) fn parallel_preemit_defs(
                                     let _ = local_facts.outlet_key.set(shared_outlet);
                                     local_facts.route_inputs = route_inputs.clone();
                                     local_facts.route_arms = route_arms.clone().into();
-                                    if !tx_const_map.is_empty() {
-                                        local_facts.tx_constant_derives =
-                                            crate::plan::ConstantDerives::new(tx_const_map.clone());
-                                    }
+                                    local_facts.tx_constant_derives = tx_constant_derives.clone();
                                     local_facts.local_actions = local_actions;
                                     local_facts.mounted_turn = mounted_turn;
                                     local_facts.live_length = live_length;
@@ -766,19 +817,23 @@ pub(crate) fn parallel_preemit_defs(
                     .collect()
             });
         drop(census_maker);
-        let mut cache_guard = dev_preemit_cache().lock().ok();
-        if let Some(g) = cache_guard.as_mut() {
-            if g.len() > 4096 {
-                g.clear();
-            }
-        }
+        let mut produced: Vec<([u8; 32], Option<exact_plan::ArmsId>, std::sync::Arc<CachedPreemitItem>)> =
+            Vec::with_capacity(miss_count);
         for res in results {
             for (key, arm_id, item) in res? {
-                if let Some(g) = cache_guard.as_mut() {
-                    g.insert(key, item.clone());
-                }
-                merge_item(census, arm_id, item);
+                produced.push((key, arm_id, std::sync::Arc::new(item)));
             }
+        }
+        if let Ok(mut g) = dev_preemit_cache().lock() {
+            g.insert_batch(
+                produced
+                    .iter()
+                    .map(|(key, _, item)| (*key, std::sync::Arc::clone(item))),
+                cache_epoch,
+            );
+        }
+        for (_, arm_id, item) in &produced {
+            merge_item(census, *arm_id, item);
         }
     }
     census.emitted_component_defs.extend(0..n as u32);

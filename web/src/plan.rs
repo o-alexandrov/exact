@@ -516,7 +516,7 @@ pub(crate) struct Facts {
 /// Content-hashed, reference-counted map of folded constant root derives (`O(1)` clone and key).
 #[derive(Clone, Default)]
 pub(crate) struct ConstantDerives {
-    map: Rc<BTreeMap<u32, String>>,
+    map: Arc<BTreeMap<u32, String>>,
     hash: [u8; 32],
 }
 
@@ -533,7 +533,7 @@ impl ConstantDerives {
             h.update(lit.as_bytes());
         }
         Self {
-            map: Rc::new(map),
+            map: Arc::new(map),
             hash: h.finalize().into(),
         }
     }
@@ -635,7 +635,7 @@ impl Facts {
         }
     }
 
-    pub(crate) fn merge_view_worker_delta(&self, d: ViewWorkerDelta) {
+    pub(crate) fn merge_view_worker_delta(&self, d: &ViewWorkerDelta) {
         self.expr_helpers.set(self.expr_helpers.get().union(d.expr_helpers));
         let cells = [
             &self.expr_finite,
@@ -673,16 +673,30 @@ impl Facts {
         if let Some(fb) = d.fixed_buttons {
             self.fixed_buttons.set(Some(self.fixed_buttons.get().unwrap_or(false) || fb));
         }
-        self.compared_rows.borrow_mut().extend(d.compared_rows);
-        self.display_rows.borrow_mut().extend(d.display_rows);
+        self.compared_rows
+            .borrow_mut()
+            .extend(d.compared_rows.iter().map(|(&k, v)| (k, v.clone())));
+        self.display_rows.borrow_mut().extend(d.display_rows.iter().copied());
         self.local_insets.set(self.local_insets.get().max(d.local_insets));
-        self.part_rules.borrow_mut().extend(d.part_rules);
-        self.dialog_row_ids.borrow_mut().extend(d.dialog_row_ids);
-        self.dialog_row_handlers.borrow_mut().extend(d.dialog_row_handlers);
-        self.outer_item_reads.borrow_mut().extend(d.outer_item_reads);
-        self.derive_functions.borrow_mut().extend(d.derive_functions);
-        self.printed_fns.borrow_mut().extend(d.printed_fns);
-        self.action_functions.borrow_mut().extend(d.action_functions);
+        self.part_rules.borrow_mut().extend(d.part_rules.iter().cloned());
+        self.dialog_row_ids
+            .borrow_mut()
+            .extend(d.dialog_row_ids.iter().map(|(&k, v)| (k, v.clone())));
+        self.dialog_row_handlers
+            .borrow_mut()
+            .extend(d.dialog_row_handlers.iter().copied());
+        self.outer_item_reads
+            .borrow_mut()
+            .extend(d.outer_item_reads.iter().copied());
+        self.derive_functions
+            .borrow_mut()
+            .extend(d.derive_functions.iter().map(|(&k, v)| (k, v.clone())));
+        self.printed_fns
+            .borrow_mut()
+            .extend(d.printed_fns.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.action_functions
+            .borrow_mut()
+            .extend(d.action_functions.iter().map(|(&k, v)| (k, v.clone())));
         let mut live = self.live_rows.borrow_mut();
         live.image |= d.live_flags[0];
         live.media |= d.live_flags[1];

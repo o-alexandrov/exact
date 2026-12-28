@@ -365,29 +365,18 @@ impl Census {
         }
     }
 
-    /// Merge a completed worker delta back into the publication `Census` in route order.
-    pub(crate) fn merge_worker(&mut self, other: WorkerCensusDelta, offset: usize) {
-        self.boots.extend(other.boots);
-        self.css_sheet.merge(other.css_sheet, offset);
+    fn merge_worker_scalars(&mut self, other: &WorkerCensusDelta) {
         self.mixed |= other.mixed;
-        self.scripted.extend(other.scripted);
+        self.scripted.extend(other.scripted.iter().copied());
         self.emitted_live |= other.emitted_live;
         self.local_turn |= other.local_turn;
         self.input |= other.input;
         self.events_multiple |= other.events_multiple;
         self.editable_button_layout |= other.editable_button_layout;
         self.emitted_handlers += other.emitted_handlers;
-        self.route_selectors.extend(other.route_selectors);
-        self.image_requests.extend(other.image_requests);
-        for (k, d) in other.refusals {
-            self.refusals.entry(k).or_insert(d);
-        }
-        for (k, classes) in other.emitted {
-            self.emitted.entry(k).or_default().extend(classes);
-        }
-        self.row_tables.extend(other.row_tables);
-        self.covered.extend(other.covered);
-        self.shared_buttons.extend(other.shared_buttons);
+        self.row_tables.extend(other.row_tables.iter().copied());
+        self.covered.extend(other.covered.iter().copied());
+        self.shared_buttons.extend(other.shared_buttons.iter().copied());
         self.layout_defaults.merge_from(other.layout_defaults);
         #[cfg(test)]
         {
@@ -396,6 +385,45 @@ impl Census {
             work.native_route_invariants
                 .update(|n| n + other.native_route_invariants);
             work.row_label_scans.update(|n| n + other.row_label_scans);
+        }
+    }
+
+    /// Merge a completed worker delta back into the publication `Census` in route order.
+    pub(crate) fn merge_worker(&mut self, other: WorkerCensusDelta, offset: usize) {
+        self.merge_worker_scalars(&other);
+        self.boots.extend(other.boots);
+        self.css_sheet.merge(other.css_sheet, offset);
+        self.route_selectors.extend(other.route_selectors);
+        self.image_requests.extend(other.image_requests);
+        for (k, d) in other.refusals {
+            self.refusals.entry(k).or_insert(d);
+        }
+        for (k, classes) in other.emitted {
+            self.emitted.entry(k).or_default().extend(classes);
+        }
+    }
+
+    /// Borrowed variant of `merge_worker` for shared `Arc` cache hits.
+    pub(crate) fn merge_worker_ref(&mut self, other: &WorkerCensusDelta, offset: usize) {
+        self.merge_worker_scalars(other);
+        self.boots
+            .extend(other.boots.iter().map(|(k, v)| (k.clone(), *v)));
+        self.css_sheet.merge_ref(&other.css_sheet, offset);
+        self.route_selectors
+            .extend(other.route_selectors.iter().map(|(k, &v)| (k.clone(), v)));
+        self.image_requests
+            .extend(other.image_requests.iter().cloned());
+        for (k, d) in &other.refusals {
+            if !self.refusals.contains_key(k) {
+                self.refusals.insert(k.clone(), d.clone());
+            }
+        }
+        for (k, classes) in &other.emitted {
+            if let Some(existing) = self.emitted.get_mut(k) {
+                existing.extend(classes.iter().copied());
+            } else {
+                self.emitted.insert(k.clone(), classes.clone());
+            }
         }
     }
 

@@ -524,14 +524,18 @@ impl Sheet {
     /// Adds the entries of a sheet projected on another thread, whose documents
     /// follow `doc_offset` documents, so its tokens resolve without rewriting.
     pub(crate) fn merge(&mut self, other: Self, doc_offset: usize) {
+        self.merge_ref(&other, doc_offset);
+    }
+
+    pub(crate) fn merge_ref(&mut self, other: &Self, doc_offset: usize) {
         self.inline_direction |= other.inline_direction;
         self.enabled &= other.enabled;
-        for (local, entry) in other.entries.into_iter().enumerate() {
-            let docs = entry.docs.into_iter().map(|doc| doc_offset + doc);
+        for (local, entry) in other.entries.iter().enumerate() {
+            let docs = entry.docs.iter().map(|&doc| doc_offset + doc);
             let id = self.record(&entry.css, entry.uses, docs);
             self.aliases.insert(other.base + local as u128, id);
         }
-        for (token, local_id) in other.aliases {
+        for (&token, &local_id) in &other.aliases {
             let id = self.aliases[&(other.base + local_id as u128)];
             self.aliases.insert(token, id);
         }

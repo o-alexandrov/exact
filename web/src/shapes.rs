@@ -91,19 +91,19 @@ impl ViewFunctions {
         }
     }
 
-    pub fn merge_from(&mut self, other: Self) {
+    pub fn merge_from(&mut self, other: &Self) {
         if other.retained && !self.retained {
             self.retained = true;
-            self.bodies.extend(other.bodies);
+            self.bodies.extend(other.bodies.iter().cloned());
         } else if other.retained && self.retained {
             let retained_decl = crate::tokens::retained(true);
-            for b in other.bodies {
-                if b != retained_decl {
-                    self.bodies.push(b);
+            for b in &other.bodies {
+                if b != &retained_decl {
+                    self.bodies.push(b.clone());
                 }
             }
         } else {
-            self.bodies.extend(other.bodies);
+            self.bodies.extend(other.bodies.iter().cloned());
         }
         self.literals |= other.literals;
     }
