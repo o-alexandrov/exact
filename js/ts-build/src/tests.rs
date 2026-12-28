@@ -244,6 +244,12 @@ fn seeded_bun_checker_confines_inputs_and_maps_diagnostics() {
     let err = check(1, "", "error: Script not found \"check\"\n").unwrap_err();
     assert_eq!(err.code, "toolchain.execute");
     assert!(err.message.contains("Bun 1.4.5 or later"), "{err}");
+
+#[test]
+fn web_tools_resolve_without_esbuild_directory() {
+    let tools = Tools::resolve_web().unwrap();
+    assert_eq!(tools.checker(), check::find(Path::new("bun")).unwrap());
+    assert!(tools.bundler().as_os_str().is_empty());
 }
 
 #[test]

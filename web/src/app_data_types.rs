@@ -28,7 +28,7 @@ fn pinned(_app: &Path) -> Result<Option<Tools>, BuildError> {
 }
 
 pub(crate) fn required(app: &Path) -> Result<Tools, BuildError> {
-    pinned(app)?.map_or_else(Tools::resolve, Ok)
+    pinned(app)?.map_or_else(Tools::resolve_web, Ok)
 }
 
 pub(crate) const SKIPPED: Id = Id {
@@ -77,7 +77,7 @@ pub(crate) fn check(
     expected_sources: Option<&[String]>,
 ) -> Result<Option<Diagnostic>, Box<Diagnostic>> {
     let installed = pinned(app).map_err(tools_unavailable)?;
-    let tools = match installed.map(Ok).unwrap_or_else(Tools::resolve) {
+    let tools = match installed.map(Ok).unwrap_or_else(Tools::resolve_web) {
         Ok(tools) => tools,
         Err(error) => {
             return Ok(Some(Diagnostic::new(SKIPPED, format!(

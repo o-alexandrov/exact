@@ -57,6 +57,19 @@ impl Tools {
         &self.bundler
     }
 
+    fn resolve_bun() -> Result<PathBuf, BuildError> {
+        check::find(Path::new("bun"))
+    }
+
+    /// Pure web builds type-check with Bun on PATH and bundle with Rolldown (`EXACT_ROLLDOWN_DIR`);
+    /// they do not require `bin/esbuild`.
+    pub fn resolve_web() -> Result<Self, BuildError> {
+        Ok(Self {
+            bundler: PathBuf::new(),
+            checker: Self::resolve_bun()?,
+        })
+    }
+
     pub fn resolve() -> Result<Self, BuildError> {
         let var = |k| env::var(k).ok().filter(|v| !v.is_empty());
         let tools = if let Some(dir) = var(TOOLS_DIR_ENV) {
