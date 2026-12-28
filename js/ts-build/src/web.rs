@@ -6,8 +6,17 @@ use crate::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+const RESIDENT_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
+const RESIDENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const RESIDENT_BUILD_TIMEOUT: Duration = Duration::from_secs(30);
+const RESIDENT_SHUTDOWN_GRACE: Duration = Duration::from_millis(150);
+const RESIDENT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 pub(super) fn check_snapshot(
     tools: &Tools,
@@ -32,11 +41,280 @@ pub(super) fn check_snapshot(
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+enum SendError {
+    /// A build-level diagnostic from a healthy worker (do not restart or retry).
+    Build(BuildError),
+    /// Transport failure, timeout, protocol mismatch, or worker exit (drop worker; retry once on transport/exit).
+    Transport { err: BuildError, retryable: bool },
+}
+
+struct ResidentWorker {
+    program: PathBuf,
+    child: Child,
+    /// Dedicated writer channel so a stalled child stdin pipe can never block the caller thread.
+    stdin_tx: Option<mpsc::SyncSender<(String, mpsc::SyncSender<std::io::Result<()>>)>>,
+    lines: mpsc::Receiver<Result<String, String>>,
+    next_id: u64,
+}
+
+impl ResidentWorker {
+    fn spawn(tools: &Tools) -> Result<Self, BuildError> {
+        let mut cmd = tools.web_bundler("rolldown.ts")?;
+        let program = PathBuf::from(cmd.get_program());
+        let mut child = cmd
+            .arg("--resident")
+            .env_remove("NODE_PATH")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| crate::cannot_start(&program, error))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| bundle_error("resident Rolldown worker missing stdin"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| bundle_error("resident Rolldown worker missing stdout"))?;
+
+        let (stdin_tx, stdin_rx) =
+            mpsc::sync_channel::<(String, mpsc::SyncSender<std::io::Result<()>>)>(1);
+        std::thread::spawn(move || {
+            while let Ok((line, ack)) = stdin_rx.recv() {
+                let res = stdin.write_all(line.as_bytes()).and_then(|()| stdin.flush());
+                let ok = res.is_ok();
+                let _ = ack.send(res);
+                if !ok {
+                    break;
+                }
+            }
+        });
+
+        let (line_tx, line_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            let mut buf = String::new();
+            loop {
+                buf.clear();
+                match reader.read_line(&mut buf) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if line_tx.send(Ok(buf.clone())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = line_tx.send(Err(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+
+        let mut worker = Self {
+            program,
+            child,
+            stdin_tx: Some(stdin_tx),
+            lines: line_rx,
+            next_id: 1,
+        };
+        let line = worker.recv_line(RESIDENT_STARTUP_TIMEOUT).map_err(|e| {
+            worker.kill_and_reap();
+            e
+        })?;
+        let ready: serde_json::Value = serde_json::from_str(&line).map_err(|e| {
+            worker.kill_and_reap();
+            bundle_error(format!("invalid Rolldown worker handshake: {e}"))
+        })?;
+        if !ready.get("ready").and_then(|v| v.as_bool()).unwrap_or(false) {
+            worker.kill_and_reap();
+            return Err(bundle_error("unexpected Rolldown worker handshake"));
+        }
+        Ok(worker)
+    }
+
+    fn write_line_bounded(&mut self, line: String, timeout: Duration) -> Result<(), BuildError> {
+        let tx = self
+            .stdin_tx
+            .as_ref()
+            .ok_or_else(|| bundle_error("resident Rolldown stdin closed"))?;
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.try_send((line, ack_tx)).map_err(|_| {
+            self.kill_and_reap();
+            bundle_error("resident Rolldown stdin writer busy or disconnected")
+        })?;
+        match ack_rx.recv_timeout(timeout) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => {
+                self.kill_and_reap();
+                Err(crate::cannot_start(&self.program, err))
+            }
+            Err(_) => {
+                self.kill_and_reap();
+                Err(bundle_error(format!(
+                    "resident Rolldown stdin write timed out after {}ms",
+                    timeout.as_millis()
+                )))
+            }
+        }
+    }
+
+    fn recv_line(&mut self, timeout: Duration) -> Result<String, BuildError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.kill_and_reap();
+                return Err(bundle_error(format!(
+                    "resident Rolldown worker timed out after {}ms",
+                    timeout.as_millis()
+                )));
+            }
+            let slice = remaining.min(RESIDENT_POLL_INTERVAL);
+            match self.lines.recv_timeout(slice) {
+                Ok(Ok(line)) => return Ok(line),
+                Ok(Err(err)) => {
+                    self.kill_and_reap();
+                    return Err(bundle_error(format!("resident Rolldown read error: {err}")));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let status = self.kill_and_reap();
+                    return Err(bundle_error(format!(
+                        "resident Rolldown worker exited unexpectedly ({status:?})"
+                    )));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // Detect child death even if a grandchild inherited stdout and delays EOF.
+                    if let Ok(Some(status)) = self.child.try_wait() {
+                        self.stdin_tx = None;
+                        return Err(bundle_error(format!(
+                            "resident Rolldown worker exited unexpectedly ({status})"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    fn kill_and_reap(&mut self) -> Option<std::process::ExitStatus> {
+        self.stdin_tx = None;
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return Some(status);
+        }
+        let _ = self.child.kill();
+        let deadline = Instant::now() + RESIDENT_SHUTDOWN_GRACE;
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                return Some(status);
+            }
+            if Instant::now() >= deadline {
+                return self.child.wait().ok();
+            }
+            std::thread::sleep(RESIDENT_POLL_INTERVAL);
+        }
+    }
+
+    fn send_build(&mut self, stage: &Path, args: &[String]) -> Result<(), SendError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut payload = serde_json::to_string(&serde_json::json!({
+            "id": id,
+            "cmd": "build",
+            "cwd": stage,
+            "args": args,
+        }))
+        .map_err(|e| SendError::Build(bundle_error(e.to_string())))?;
+        payload.push('\n');
+        self.write_line_bounded(payload, RESIDENT_WRITE_TIMEOUT)
+            .map_err(|err| SendError::Transport { err, retryable: true })?;
+        let line = self.recv_line(RESIDENT_BUILD_TIMEOUT).map_err(|err| {
+            let retryable = !err.to_string().contains("timed out");
+            SendError::Transport { err, retryable }
+        })?;
+        let resp: serde_json::Value = serde_json::from_str(&line).map_err(|e| {
+            self.kill_and_reap();
+            SendError::Transport {
+                err: bundle_error(format!("invalid Rolldown worker response: {e}")),
+                retryable: false,
+            }
+        })?;
+        if resp.get("id").and_then(|v| v.as_u64()) != Some(id) {
+            self.kill_and_reap();
+            return Err(SendError::Transport {
+                err: bundle_error("mismatched Rolldown worker response id"),
+                retryable: false,
+            });
+        }
+        if resp.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+            Ok(())
+        } else {
+            let message = resp
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Rolldown build failed");
+            Err(SendError::Build(bundle_error(message)))
+        }
+    }
+}
+
+impl Drop for ResidentWorker {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stdin_tx.take() {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.try_send(("{\"id\":0,\"cmd\":\"shutdown\"}\n".to_owned(), ack_tx)).is_ok() {
+                let _ = ack_rx.recv_timeout(RESIDENT_SHUTDOWN_GRACE);
+            }
+            drop(tx);
+        }
+        let deadline = Instant::now() + RESIDENT_SHUTDOWN_GRACE;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                return;
+            }
+            std::thread::sleep(RESIDENT_POLL_INTERVAL);
+        }
+        let _ = self.kill_and_reap();
+    }
+}
+
+#[derive(Default)]
+struct ResidentSlot {
+    worker: Option<ResidentWorker>,
+}
+
+impl ResidentSlot {
+    /// Runs one browser bundle on the resident Rolldown worker.
+    /// Drops the worker on any transport/timeout/exit error (never racing `try_wait`)
+    /// and retries once on crash/EOF.
+    fn run(&mut self, tools: &Tools, stage: &Path, args: &[String]) -> Result<(), BuildError> {
+        for attempt in 0..2 {
+            if self.worker.is_none() {
+                self.worker = Some(ResidentWorker::spawn(tools)?);
+            }
+            match self.worker.as_mut().unwrap().send_build(stage, args) {
+                Ok(()) => return Ok(()),
+                Err(SendError::Build(err)) => return Err(err),
+                Err(SendError::Transport { err, retryable }) => {
+                    // Unconditionally drop & reap the unhealthy worker; no try_wait race.
+                    self.worker = None;
+                    if retryable && attempt == 0 {
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        unreachable!()
+    }
+}
+
 /// One checked bundle per development session. One-off builds pass no cache.
 #[derive(Default)]
 pub struct AppBundleCache {
     last: Option<Box<(BundleKey, Files)>>,
     stage: snapshot::StageCache,
+    resident: ResidentSlot,
     builds: usize,
 }
 
@@ -85,6 +363,9 @@ pub enum Factory {
 
 /// Wrap a checked graph in the same factory as named app.ts sources.
 pub fn factory_esm<'a>(
+
+/// Wrap a checked graph in the same per-login factory as named app.ts sources.
+pub fn account_esm<'a>(
     tools: &Tools,
     factory: Factory,
     entry: &str,
@@ -112,7 +393,9 @@ pub fn factory_esm<'a>(
         }
     }
     let mut files = emit(
-        tools.web_bundler("rolldown.ts")?,
+        tools,
+        None,
+        Vec::new(),
         stage.path(),
         entry,
         Some(factory),
@@ -241,7 +524,7 @@ pub fn bundle_app_sources(
     };
     let sources = own.iter().map(String::as_str);
     let exports: Vec<_> = sources.chain(handlers.iter().copied()).collect();
-    let pending = if let Some(cache) = cache {
+    let mut pending = if let Some(cache) = cache {
         let key = BundleKey {
             app: app.to_owned(),
             app_id: app_id.to_owned(),
@@ -289,7 +572,7 @@ pub fn bundle_app_sources(
         }
     }
     fs::write(stage.join("__exact_entry.mjs"), entry)?;
-    let mut bundler = tools.web_bundler("rolldown.ts")?;
+    let mut extra_args = Vec::new();
     let http = snapshot.work.runtime_http || module.is_some();
     if snapshot.work.storage || http {
         if app_id.is_empty() {
@@ -316,7 +599,7 @@ pub fn bundle_app_sources(
             .replace("__EXACT_DATABASE_NAME__", &database);
         fs::write(stage.join("__exact_storage.mjs"), source)?;
         if snapshot.work.storage {
-            bundler.arg("--inject:./__exact_storage.mjs");
+            extra_args.push("--inject:./__exact_storage.mjs".to_owned());
         }
         if http {
             let source = ends(include_str!("web-http.mjs"));
@@ -325,7 +608,7 @@ pub fn bundle_app_sources(
                 &upload_grants(&stage)?.to_string(),
             );
             fs::write(stage.join("__exact_http.mjs"), source)?;
-            bundler.arg("--alias:exact:http=./__exact_http.mjs");
+            extra_args.push("--alias:exact:http=./__exact_http.mjs".to_owned());
         }
         if let Some((module, _)) = &module {
             let source = for_login(include_str!("web-rust.mjs"))
@@ -341,8 +624,16 @@ pub fn bundle_app_sources(
             fs::write(stage.join("__exact_rust.mjs"), source)?;
         }
     }
-    bundler.args(crate::define::setting_args(settings));
-    let mut files = emit(bundler, &stage, "__exact_entry.mjs", factory, false)?;
+    extra_args.extend(crate::define::setting_args(settings));
+    let mut files = emit(
+        tools,
+        pending.as_mut().map(|(c, _)| &mut c.resident),
+        extra_args,
+        &stage,
+        "__exact_entry.mjs",
+        factory,
+        false,
+    )?;
     if let Some((module, _)) = module {
         files.insert("exact-rust.wasm".into(), module.wasm);
     }
@@ -354,14 +645,19 @@ pub fn bundle_app_sources(
 }
 
 fn emit(
-    mut bundler: Command,
+    tools: &Tools,
+    resident: Option<&mut ResidentSlot>,
+    mut args: Vec<String>,
     stage: &Path,
     entry: &str,
     factory: Option<Factory>,
     source_map: bool,
 ) -> Result<Files, BuildError> {
     if source_map {
-        bundler.args(["--sourcemap=external", "--sources-content=false"]);
+        args.extend([
+            "--sourcemap=external".to_owned(),
+            "--sources-content=false".to_owned(),
+        ]);
     }
     if let Some(factory) = factory {
         // A fresh entry URL would still share its dependencies through the browser's
@@ -372,42 +668,50 @@ fn emit(
         let banner = "--banner:js=export async function create(__exactLogin){";
         if factory == Factory::Client {
             fs::write(stage.join(ACTOR_GLOBALS), include_str!("exact-actor.mjs"))?;
-            bundler.arg(format!("--inject:./{ACTOR_GLOBALS}"));
-            bundler.arg(format!(
+            args.push(format!("--inject:./{ACTOR_GLOBALS}"));
+            args.push(format!(
                 "{banner}const __exact_turn_host=__exactLogin.host;"
             ));
         } else {
-            bundler.arg(banner);
+            args.push(banner.to_owned());
         }
-        bundler.args([
-            "./__exact_login.mjs",
-            "--supported:top-level-await=true",
-            "--footer:js=return __exactLogin.sources;}",
+        args.extend([
+            "./__exact_login.mjs".to_owned(),
+            "--supported:top-level-await=true".to_owned(),
+            "--footer:js=return __exactLogin.sources;}".to_owned(),
         ]);
     } else {
-        bundler.arg(format!("./{entry}")).arg("--splitting");
+        args.push(format!("./{entry}"));
+        args.push("--splitting".to_owned());
     }
-    let out = bundler
-        .current_dir(stage)
-        .args([
-            "--bundle",
-            "--format=esm",
-            "--minify",
-            "--platform=browser",
-            "--tsconfig-raw={}",
-            "--entry-names=index",
-            "--chunk-names=chunk-[hash]",
-            "--out-extension:.js=.mjs",
-            "--log-level=error",
-            "--metafile=meta.json",
-            "--outdir=__exact_web",
-        ])
-        .arg(format!("--target={TARGET_ECMASCRIPT_EDITION}"))
-        .env_remove("NODE_PATH")
-        .output()
-        .map_err(|error| crate::cannot_start(Path::new(bundler.get_program()), error))?;
-    if !out.status.success() {
-        return Err(bundle_error(String::from_utf8_lossy(&out.stderr).trim()));
+    args.extend([
+        "--bundle".to_owned(),
+        "--format=esm".to_owned(),
+        "--minify".to_owned(),
+        "--platform=browser".to_owned(),
+        "--tsconfig-raw={}".to_owned(),
+        "--entry-names=index".to_owned(),
+        "--chunk-names=chunk-[hash]".to_owned(),
+        "--out-extension:.js=.mjs".to_owned(),
+        "--log-level=error".to_owned(),
+        "--metafile=meta.json".to_owned(),
+        "--outdir=__exact_web".to_owned(),
+        format!("--target={TARGET_ECMASCRIPT_EDITION}"),
+    ]);
+    if let Some(slot) = resident {
+        slot.run(tools, stage, &args)?;
+    } else {
+        let mut bundler = tools.web_bundler("rolldown.ts")?;
+        let program = PathBuf::from(bundler.get_program());
+        let out = bundler
+            .current_dir(stage)
+            .args(&args)
+            .env_remove("NODE_PATH")
+            .output()
+            .map_err(|error| crate::cannot_start(&program, error))?;
+        if !out.status.success() {
+            return Err(bundle_error(String::from_utf8_lossy(&out.stderr).trim()));
+        }
     }
     let meta = crate::checked_metafile(stage)?;
     let mut files = BTreeMap::new();
@@ -470,4 +774,65 @@ fn web_uploads_exclude_the_native_reader() {
     let snapshot = snapshot::stage(app.path(), "app.ts", None, None, None).unwrap();
     assert!(snapshot.work.reader);
     assert!(!snapshot.work.runtime_http);
+
+#[cfg(test)]
+mod resident_tests {
+    use super::*;
+
+    fn stage_app(dir: &Path, body: &str) {
+        fs::write(dir.join("app.ts"), body).unwrap();
+        fs::write(dir.join("__exact_entry.mjs"), r#"export { "greet" } from "./app.ts""#).unwrap();
+    }
+
+    #[test]
+    fn resident_worker_reuses_child_across_edits_and_matches_oneshot() {
+        let tools = Tools::resolve_web().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let stage_path = stage.path().canonicalize().unwrap();
+        stage_app(&stage_path, "export const greet = (n: string): string => `hi ${n}`;\n");
+
+        let oneshot = emit(&tools, None, Vec::new(), &stage_path, "__exact_entry.mjs", false, false).unwrap();
+        let mut cache = AppBundleCache::default();
+        let first = emit(&tools, Some(&mut cache.resident), Vec::new(), &stage_path, "__exact_entry.mjs", false, false).unwrap();
+        assert_eq!(first, oneshot);
+        let pid1 = cache.resident.worker.as_ref().expect("resident spawned").child.id();
+
+        // Second edit reuses the exact same resident child PID
+        stage_app(&stage_path, "export const greet = (n: string): string => `hello ${n}`;\n");
+        let second = emit(&tools, Some(&mut cache.resident), Vec::new(), &stage_path, "__exact_entry.mjs", false, false).unwrap();
+        let pid2 = cache.resident.worker.as_ref().expect("resident kept").child.id();
+        assert_eq!(pid1, pid2);
+        assert!(std::str::from_utf8(second.get("index.mjs").unwrap()).unwrap().contains("hello "));
+
+        // Build diagnostic fails without killing the resident worker, then recovers on next edit
+        stage_app(&stage_path, "export const greet = ;\n");
+        let err = emit(&tools, Some(&mut cache.resident), Vec::new(), &stage_path, "__exact_entry.mjs", false, false).unwrap_err();
+        assert!(err.to_string().contains("PARSE_ERROR"), "unexpected err: {err}");
+        assert_eq!(cache.resident.worker.as_ref().expect("still alive after build error").child.id(), pid1);
+
+        stage_app(&stage_path, "export const greet = (n: string): string => `ok ${n}`;\n");
+        let recovered = emit(&tools, Some(&mut cache.resident), Vec::new(), &stage_path, "__exact_entry.mjs", false, false).unwrap();
+        assert!(std::str::from_utf8(recovered.get("index.mjs").unwrap()).unwrap().contains("ok "));
+    }
+
+    #[test]
+    fn resident_worker_auto_recovers_after_child_crash() {
+        let tools = Tools::resolve_web().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let stage_path = stage.path().canonicalize().unwrap();
+        stage_app(&stage_path, "export const greet = (): number => 1;\n");
+
+        let mut cache = AppBundleCache::default();
+        let _ = emit(&tools, Some(&mut cache.resident), Vec::new(), &stage_path, "__exact_entry.mjs", false, false).unwrap();
+        let pid1 = cache.resident.worker.as_ref().unwrap().child.id();
+
+        // Simulate unexpected child crash before next build (without calling try_wait first)
+        let _ = cache.resident.worker.as_mut().unwrap().child.kill();
+
+        stage_app(&stage_path, "export const greet = (): number => 2;\n");
+        let rebuilt = emit(&tools, Some(&mut cache.resident), Vec::new(), &stage_path, "__exact_entry.mjs", false, false).unwrap();
+        let pid2 = cache.resident.worker.as_ref().unwrap().child.id();
+        assert_ne!(pid1, pid2, "must respawn after crash");
+        assert!(rebuilt.contains_key("index.mjs"));
+    }
 }
