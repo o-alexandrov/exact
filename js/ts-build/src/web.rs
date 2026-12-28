@@ -1,4 +1,4 @@
-//! Trusted browser sources use the same staged inputs for TypeScript and esbuild.
+//! Trusted browser sources use the same staged inputs for TypeScript and Rolldown.
 use crate::{
     bundle_error, check, snapshot, BuildError, BuildMode, BuildRequest, Tools, ACTOR_GLOBALS,
     TARGET_ECMASCRIPT_EDITION,
@@ -112,7 +112,7 @@ pub fn factory_esm<'a>(
         }
     }
     let mut files = emit(
-        Command::new(tools.bundler()),
+        tools.web_bundler("rolldown.ts")?,
         stage.path(),
         entry,
         Some(factory),
@@ -289,7 +289,7 @@ pub fn bundle_app_sources(
         }
     }
     fs::write(stage.join("__exact_entry.mjs"), entry)?;
-    let mut bundler = Command::new(tools.bundler());
+    let mut bundler = tools.web_bundler("rolldown.ts")?;
     let http = snapshot.work.runtime_http || module.is_some();
     if snapshot.work.storage || http {
         if app_id.is_empty() {

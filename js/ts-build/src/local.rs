@@ -545,7 +545,7 @@ pub fn bundle_local_esm(
             fs::write(file, module(&schema, true, false))?;
         }
     }
-    let mut command = std::process::Command::new(tools.bundler());
+    let mut command = tools.web_bundler("rolldown-local.ts")?;
     if maps.is_some() {
         command.args([
             "--sourcemap=external",
@@ -567,7 +567,7 @@ pub fn bundle_local_esm(
         ])
         .env_remove("NODE_PATH")
         .output()
-        .map_err(|error| crate::cannot_start(tools.bundler(), error))?;
+        .map_err(|error| crate::cannot_start(tools.checker(), error))?;
     if !out.status.success() {
         return Err(bundle_error(String::from_utf8_lossy(&out.stderr).trim()));
     }

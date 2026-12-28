@@ -166,8 +166,8 @@ pub(super) struct Bundle {
 }
 
 /// The bundler, for scripts of a browser.
-fn scripts(tools: &exact_js_ts_build::Tools, dir: &Path) -> Command {
-    let mut command = Command::new(tools.bundler());
+fn scripts(tools: &exact_js_ts_build::Tools, dir: &Path) -> Result<Command, String> {
+    let mut command = tools.web_bundler("rolldown-local.ts").map_err(|e| e.to_string())?;
     command.current_dir(dir).env_remove("NODE_PATH").args([
         "--format=esm",
         "--platform=browser",
@@ -176,13 +176,13 @@ fn scripts(tools: &exact_js_ts_build::Tools, dir: &Path) -> Command {
         "--log-level=error",
         "--tsconfig-raw={}",
     ]);
-    command
+    Ok(command)
 }
 
 /// A bundler that runs in the app, whose `node_modules` hold its SDKs. A release takes the
 /// production code of a library, as `app.ts` does.
-fn bundler(tools: &exact_js_ts_build::Tools, app: &Path, release: bool) -> Command {
-    let mut command = scripts(tools, app);
+fn bundler(tools: &exact_js_ts_build::Tools, app: &Path, release: bool) -> Result<Command, String> {
+    let mut command = scripts(tools, app)?;
     command.arg("--bundle");
     if release {
         command.args([
@@ -190,7 +190,7 @@ fn bundler(tools: &exact_js_ts_build::Tools, app: &Path, release: bool) -> Comma
             "--define:process.env.NODE_ENV=\"production\"",
         ]);
     }
-    command
+    Ok(command)
 }
 
 /// Minifies the files of a provider, each on its own. The publisher first reads the names and
@@ -200,7 +200,7 @@ fn minify(
     files: &mut BTreeMap<String, String>,
 ) -> Result<(), String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
-    let mut command = scripts(tools, dir.path());
+    let mut command = scripts(tools, dir.path())?;
     command.args(["--minify", "--outdir=out", "--out-extension:.js=.mjs"]);
     for (name, text) in &*files {
         fs::write(dir.path().join(name), text).map_err(|e| e.to_string())?;
@@ -208,7 +208,7 @@ fn minify(
     }
     let result = command
         .output()
-        .map_err(|e| exact_js_ts_build::cannot_start(tools.bundler(), e).to_string())?;
+        .map_err(|e| exact_js_ts_build::cannot_start(tools.checker(), e).to_string())?;
     if !result.status.success() {
         return Err(String::from_utf8_lossy(&result.stderr).into_owned());
     }
@@ -245,7 +245,7 @@ fn decoder(
     fs::write(&input, local::scanner::DECODER).map_err(|e| e.to_string())?;
     let out = dir.join("decoder");
     let graph = dir.join("decoder.json");
-    let mut command = bundler(tools, app, release);
+    let mut command = bundler(tools, app, release)?;
     if release {
         command.arg("--minify");
     }
@@ -260,7 +260,7 @@ fn decoder(
         .arg(format!("--outdir={}", out.display()))
         .arg(format!("--metafile={}", graph.display()))
         .output()
-        .map_err(|e| exact_js_ts_build::cannot_start(tools.bundler(), e))?;
+        .map_err(|e| exact_js_ts_build::cannot_start(tools.checker(), e))?;
     let file = format!(
         "{} (run npm install zxing-wasm@3 in the app)",
         local::scanner::PACKAGE_ID
@@ -325,7 +325,7 @@ pub(super) fn bundle(
     let modules = dir.path().join("modules.mjs");
     // This directory's random name occurs in no source of the app.
     let mark = dir.path().file_name().unwrap().to_string_lossy();
-    let mut command = bundler(&tools, &app, release);
+    let mut command = bundler(&tools, &app, release)?;
     let rust = dir.path().join("rust.mjs");
     let mut module_in_rust = None;
     let mut in_rust = None;
@@ -373,7 +373,7 @@ pub(super) fn bundle(
         .args(["--entry-names=index", "--out-extension:.js=.mjs"])
         .arg(format!("--outdir={}", output.display()))
         .output()
-        .map_err(|e| exact_js_ts_build::cannot_start(tools.bundler(), e))?;
+        .map_err(|e| exact_js_ts_build::cannot_start(tools.checker(), e))?;
     if !result.status.success() {
         let why = String::from_utf8_lossy(&result.stderr);
         return Err(format!("{file}: {}", name_helper(&why, &mark)).into());

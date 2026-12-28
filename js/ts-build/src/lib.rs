@@ -85,6 +85,18 @@ impl Tools {
         &self.checker
     }
 
+    pub fn web_bundler(&self, entry: &str) -> Result<Command, BuildError> {
+        let adapter = env::var_os("EXACT_ROLLDOWN_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(entry))
+            .filter(|file| file.is_file())
+            .ok_or_else(|| bundle_error(format!("Set EXACT_ROLLDOWN_DIR to the absolute directory containing {entry}")))?;
+        let mut cmd = Command::new(self.checker());
+        cmd.arg("--no-env-file").arg(adapter);
+        Ok(cmd)
+    }
+
     /// The tools in `dir`, or in the versioned folder that the installer makes in it.
     pub fn resolve_in(dir: &Path) -> Result<Self, BuildError> {
         let versioned = dir.join(TOOLS_CACHE_SUBDIR);
