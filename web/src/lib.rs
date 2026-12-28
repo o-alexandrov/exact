@@ -733,6 +733,7 @@ fn prepare_inner(
     }
     let encoded_plan = plan.encode();
     digest.update(&encoded_plan);
+    drop(encoded_plan);
     let router_key = digest.clone().finalize().into();
     digest.update([u8::from(options.development)]);
     if census.session_selection {
@@ -815,6 +816,7 @@ fn prepare_inner(
             )
         })
         .transpose()?;
+    drop(editable_inputs);
     let exact_paths = static_pages::parse_exact_paths(manifest)?;
     let routed = routes::enabled(&plan) && snapshot.is_none();
     if routed {
