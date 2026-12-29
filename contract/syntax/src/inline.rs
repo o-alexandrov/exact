@@ -135,6 +135,10 @@ pub struct Expanded {
     pub instances: Vec<Instance>,
     /// Instance indices in a separately expanded shared body are local to that body.
     pub body_instances: BTreeMap<String, Vec<Instance>>,
+    /// Enclosing instance index in `instances` for each retained `Node::Use` in `root.view`, in walk order.
+    pub use_parents: Vec<u32>,
+    /// Same for retained `Node::Use`s inside each separately expanded shared body (indexes `body_instances[name]`).
+    pub body_use_parents: BTreeMap<String, Vec<u32>>,
     /// For each of `root.states`, the instance whose component declared it
     /// (0 for the root's own; a lifted `name#N` names its child's).
     pub state_instances: Vec<u32>,
@@ -258,6 +262,130 @@ impl Expanded {
     }
 }
 
+/// Exact interned table of enclosing inlined call-span chains (`(parent_id, call_span)`).
+/// ID `0` is the empty root chain. Every non-empty chain is uniquely represented by one
+/// `(parent, span)` node, so equality and ordering on chains are exact without cloning
+/// a `Vec<Span>` per call site.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallChainInterner {
+    nodes: Vec<(u32, crate::Span)>,
+    index: HashMap<(u32, crate::Span), u32>,
+}
+
+impl Default for CallChainInterner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CallChainInterner {
+    /// Empty chain id (at the root or an unexpanded shared body).
+    pub const ROOT: u32 = 0;
+
+    /// Create an interner containing only the empty root chain (`id = 0`).
+    pub fn new() -> Self {
+        Self {
+            nodes: vec![(0, crate::Span::default())],
+            index: HashMap::new(),
+        }
+    }
+
+    /// Intern `(parent, span)` and return its exact chain id.
+    pub fn intern(&mut self, parent: u32, span: crate::Span) -> u32 {
+        if let Some(&id) = self.index.get(&(parent, span)) {
+            return id;
+        }
+        let id = self.nodes.len() as u32;
+        self.nodes.push((parent, span));
+        self.index.insert((parent, span), id);
+        id
+    }
+
+    /// Look up `(parent, span)` without mutating the interner.
+    pub fn lookup(&self, parent: u32, span: crate::Span) -> Option<u32> {
+        self.index.get(&(parent, span)).copied()
+    }
+
+    /// Intern the full call-span chain of `instance` in `instances`.
+    pub fn intern_instance(&mut self, instances: &[Instance], instance: u32) -> u32 {
+        let Some(inst) = instances.get(instance as usize) else {
+            return Self::ROOT;
+        };
+        let Some(parent) = inst.parent else {
+            return Self::ROOT;
+        };
+        let parent_id = self.intern_instance(instances, parent);
+        self.intern(parent_id, inst.call)
+    }
+
+    /// Look up the exact chain id matching `instances[instance]`'s ancestry, if interned.
+    pub fn lookup_instance(&self, instances: &[Instance], instance: u32) -> Option<u32> {
+        let Some(inst) = instances.get(instance as usize) else {
+            return (instance == 0).then_some(Self::ROOT);
+        };
+        let Some(parent) = inst.parent else {
+            return Some(Self::ROOT);
+        };
+        let parent_id = self.lookup_instance(instances, parent)?;
+        self.lookup(parent_id, inst.call)
+    }
+
+    /// Check whether `id` in `self` represents the exact same `(parent, span)` chain as
+    /// `other_id` in `other` (even when two interners assigned different numeric IDs).
+    pub fn same_chain(&self, mut id: u32, other: &Self, mut other_id: u32) -> bool {
+        loop {
+            if id == Self::ROOT || other_id == Self::ROOT {
+                return id == other_id;
+            }
+            let (Some(&(p1, s1)), Some(&(p2, s2))) =
+                (self.nodes.get(id as usize), other.nodes.get(other_id as usize))
+            else {
+                return false;
+            };
+            if s1 != s2 {
+                return false;
+            }
+            id = p1;
+            other_id = p2;
+        }
+    }
+
+    /// Check whether `id` in `self` represents the exact same ancestry as `instances[instance]`.
+    pub fn matches_instance(&self, mut id: u32, instances: &[Instance], mut instance: u32) -> bool {
+        loop {
+            let Some(inst) = instances.get(instance as usize) else {
+                return id == Self::ROOT;
+            };
+            match inst.parent {
+                None => return id == Self::ROOT,
+                Some(parent) => {
+                    if id == Self::ROOT {
+                        return false;
+                    }
+                    let Some(&(p_id, span)) = self.nodes.get(id as usize) else {
+                        return false;
+                    };
+                    if span != inst.call {
+                        return false;
+                    }
+                    id = p_id;
+                    instance = parent;
+                }
+            }
+        }
+    }
+
+    /// Number of interned chains (including root `0`).
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Whether only the root chain is present.
+    pub fn is_empty(&self) -> bool {
+        self.nodes.len() <= 1
+    }
+}
+
 /// Expand the file's root: inline every use and lift every child's own
 /// declarations into it, every action call expanded (LLP 1089).
 pub fn expand(file: &File) -> Result<Expanded, SyntaxError> {
@@ -354,9 +482,10 @@ pub fn expand_pruned(
     (expanded, errors)
 }
 
-/// Filter calls by name, span and whether the nearest element is a popover.
-/// An inlined helper can put one call in both contexts.
-pub type KeepSite<'a> = dyn Fn(&str, crate::Span, bool) -> bool + 'a;
+/// Filter calls by name, span, whether the nearest element is a popover, and the enclosing
+/// instance ancestry (`(instances, parent_instance)`). An inlined helper can put one call
+/// in both clean and tainted contexts.
+pub type KeepSite<'a> = dyn Fn(&str, crate::Span, bool, &[Instance], u32) -> bool + 'a;
 
 /// Retain calls to `compiled` components that pass the site filter and inline
 /// the rest (LLP 1243.002 D4). As in the `checked` expansion, keep the arms
@@ -368,6 +497,26 @@ pub fn expand_selective_sites(
     sites: Option<&KeepSite<'_>>,
     capture_callers: bool,
     checked: &Expanded,
+) -> (Expanded, Vec<Component>, Vec<SyntaxError>) {
+    expand_selective_sites_with_guards(
+        file,
+        compiled,
+        sites,
+        capture_callers,
+        checked,
+        &BTreeMap::new(),
+    )
+}
+
+/// Same as [`expand_selective_sites`], pruning `if prop != "":` arms inside shared bodies
+/// whose retained callers are all proved to pass `prop == ""`.
+pub fn expand_selective_sites_with_guards(
+    file: &File,
+    compiled: &BTreeSet<String>,
+    sites: Option<&KeepSite<'_>>,
+    capture_callers: bool,
+    checked: &Expanded,
+    dead_empty_guards: &BTreeMap<String, BTreeSet<String>>,
 ) -> (Expanded, Vec<Component>, Vec<SyntaxError>) {
     let (called, mut errors) = calls::expand_file(file);
     let mut called = called.into_owned();
@@ -382,7 +531,19 @@ pub fn expand_selective_sites(
     // Inlining a prepared body would substitute caller actions into nested defaults.
     let (mut expanded, root_errors) =
         owned::expand_prepared(&called, flags, Some(compiled), sites, Root::App);
-    let (body_instances, body_errors) =
+    // For shared bodies whose retained callers are all proved to pass `prop == ""`, prune
+    // the unreachable `if prop != "":` arm before body expansion (root inlining above kept
+    // the full arm for any caller that passed a non-empty or dynamic value).
+    if !dead_empty_guards.is_empty() {
+        for c in called.components.iter_mut().skip(1) {
+            if compiled.contains(&c.name) {
+                if let Some(props) = dead_empty_guards.get(&c.name) {
+                    vnext::prune_empty_string_guard_arms(&mut c.view, props);
+                }
+            }
+        }
+    }
+    let (body_instances, body_use_parents, body_errors) =
         vnext::inline_non_compiled_body_uses(&mut called, compiled, sites, flags);
     let records = record_constructors(&called);
     let declarations: BTreeMap<_, _> = file
@@ -407,6 +568,7 @@ pub fn expand_selective_sites(
         }
     }
     expanded.body_instances = body_instances;
+    expanded.body_use_parents = body_use_parents;
     ascribe_use_args(&mut expanded.root.view, file, &declarations);
     calls::hygiene(&mut expanded.root.actions, &records);
     errors.extend(body_errors);
@@ -680,6 +842,7 @@ fn expand_once<'a>(
         visit_visible,
         page_task: None,
         instance: 0,
+        use_parents: Vec::new(),
         capture_callers,
         mode,
         decided_arms: false,
@@ -787,6 +950,8 @@ fn expand_once<'a>(
         owners,
         instances: ctx.instances,
         body_instances: BTreeMap::new(),
+        use_parents: ctx.use_parents,
+        body_use_parents: BTreeMap::new(),
         region_instances: ctx.region_instances,
         state_instances,
         action_instances,
@@ -894,6 +1059,8 @@ struct Ctx<'a> {
     page_task: Option<crate::Span>,
     /// The instantiation whose view is being inlined: 0 at the root.
     instance: u32,
+    /// Enclosing `ctx.instance` recorded in walk order for each retained `Node::Use`.
+    use_parents: Vec<u32>,
     capture_callers: bool,
     mode: Expansion,
     decided_arms: bool,
@@ -963,7 +1130,7 @@ impl Ctx<'_> {
             && !self.unshared.contains(&span)
             && self
                 .compiled_sites
-                .is_none_or(|keep| keep(name, span, popover))
+                .is_none_or(|keep| keep(name, span, popover, &self.instances, self.instance))
     }
 
     /// Whether this call to a component with or without a `slot` shows its body.
@@ -1019,9 +1186,14 @@ fn inline_match(
     out: &mut Vec<Node>,
 ) -> Result<(), SyntaxError> {
     let tag = ctx.tag();
+    let binder_depth = ctx.binders.len();
+    if some.0 != "_" {
+        ctx.binders.push(some.0.clone());
+    }
     let body = ctx.in_arm(tag, 0, Gate::Option, |ctx| {
         inline_nodes(&some.1, subst, ctx)
     });
+    ctx.binders.truncate(binder_depth);
     let none = ctx.in_arm(tag, 1, Gate::Option, |ctx| inline_nodes(none, subst, ctx));
     out.push(Node::Match {
         tag,

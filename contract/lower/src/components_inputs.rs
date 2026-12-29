@@ -25,6 +25,13 @@ pub(crate) struct SharedInputs<'a> {
     pub(crate) styles: StyleRows<'a>,
     pub(crate) images: BTreeMap<Span, (&'a str, bool)>,
     pub(crate) tint_props: BTreeSet<&'a str>,
+    /// String props read by dimension style expressions (such as `max-height=maxHeight`
+    /// or `unstretchedWidth(w, h, maxHeight)`): admitted only when every call site passes
+    /// a static non-`var(` string literal or branch over static literals.
+    pub(crate) dimension_props: BTreeSet<&'a str>,
+    /// Optional SVG paint props (`option<string>`) mapped to the exact `StyleId`s that
+    /// consume them (`Fill`, `Stroke`), validated strictly per consumer style.
+    pub(crate) optional_paint_props: BTreeMap<&'a str, BTreeSet<exact_kernel_style::StyleId>>,
     pub(crate) hidden_prop: bool,
     /// A size reads its number through another prop, such as a field of a record.
     pub(crate) number_within: bool,
@@ -222,7 +229,7 @@ pub(crate) fn shared_inputs<'a>(
     c: &'a Component,
     types: &contract_types::ComponentTypes,
     all: &contract_types::Types,
-    file: &contract_syntax::File,
+    file: &'a contract_syntax::File,
     family_tokens: &FamilyTokens<'_>,
     (keep_ids, strict): (bool, bool),
     styles: &BTreeMap<&str, &[Attr]>,
@@ -240,10 +247,27 @@ pub(crate) fn shared_inputs<'a>(
         .zip(&types.props)
         .map(|(p, ty)| (p.name.as_str(), ty))
         .collect();
+    let states: BTreeMap<_, _> = c
+        .states
+        .iter()
+        .zip(&types.slots)
+        .map(|(s, ty)| (s.name.as_str(), ty))
+        .collect();
+    let derive_tys: BTreeMap<_, _> = c
+        .derives
+        .iter()
+        .zip(&types.derives)
+        .map(|(d, ty)| (d.name.as_str(), ty))
+        .collect();
     let derives: BTreeMap<_, _> = c
         .derives
         .iter()
         .map(|d| (d.name.as_str(), &d.expr))
+        .collect();
+    let fns: BTreeMap<_, _> = file
+        .fns
+        .iter()
+        .map(|f| (f.name.as_str(), f))
         .collect();
     // A colour shows a state's start value, so it reads what that value reads.
     let mut sources = derives.clone();
@@ -251,7 +275,18 @@ pub(crate) fn shared_inputs<'a>(
     let scope = std::cell::OnceCell::new();
     let numbers = std::cell::OnceCell::new();
 
-    for node in Node::walk(&c.view) {
+    let mut pending_nodes: Vec<(&Node, Vec<&str>)> = c.view.iter().rev().map(|n| (n, Vec::new())).collect();
+    while let Some((node, shadowed)) = pending_nodes.pop() {
+        for (kids, binds) in node.scoped_child_lists().into_iter().rev() {
+            let next_shadowed = if binds.is_empty() {
+                shadowed.clone()
+            } else {
+                let mut s = shadowed.clone();
+                s.extend(binds.iter());
+                s
+            };
+            pending_nodes.extend(kids.iter().rev().map(|k| (k, next_shadowed.clone())));
+        }
         // The rows of `with style` land on elements, so they pass the same check.
         let (tag, positional, attrs): (&str, &[Expr], &[Attr]) = match node {
             Node::Element {
@@ -306,7 +341,7 @@ pub(crate) fn shared_inputs<'a>(
                 &a.name
             };
             let literal = tags::requires_authored_value(name)
-                || matches!(name, "a11y-merge" | "-exact-safe-area-extend" | "accept")
+                || matches!(name, "a11y-merge" | "-exact-safe-area-extend" | "accept" | "outline-style")
                 || (name == "type" && !contract_syntax::text_input_type(&a.value));
             if literal && reads_input(&a.value) && !matches!(tags::attr_valued(name, &a.value), Some(AttrTarget::Handler(_))) {
                 return None;
@@ -326,19 +361,127 @@ pub(crate) fn shared_inputs<'a>(
                     {
                         continue;
                     }
-                    let allow_prop = matches!(
-                        syntax,
-                        PropSyntax::AriaBool
-                            | PropSyntax::AriaWords(_, _)
-                            | PropSyntax::Material
-                            | PropSyntax::Integer
-                            | PropSyntax::ImageHint(_)
-                            | PropSyntax::Role
-                            | PropSyntax::Target
-                            | PropSyntax::Media(_)
-                            | PropSyntax::Words(_, _)
-                    );
-                    if !allow_prop {
+                    // Validate prop-syntax attributes whose literal values change lowering
+                    // or emit `lower-attr-value` / `lower-attr-type` refusals:
+                    // - Free string props / unvalidated string derives must stay inline so
+                    //   substitution checks the caller's literal (e.g. `aria-hidden="false"`,
+                    //   `aria-pressed="mixd"`, `loading=value`, `backgroundMaterial="nope"`,
+                    //   `markup="nope"`).
+                    // - Ternaries whose every result arm is a valid literal keyword (e.g.
+                    //   ButtonCore's `aria-pressed`, `aria-haspopup`, `backgroundMaterial`),
+                    //   or boolean expressions for bool-accepting ARIA props, remain shareable.
+                    let empty_set: BTreeSet<&str> = BTreeSet::new();
+                    let is_shadowed = |id: &str, expr_bound: &[(&str, Option<&str>)]| {
+                        shadowed.contains(&id) || expr_bound.iter().any(|&(b, _)| b == id)
+                    };
+                    let all_arms_valid = |pred: &dyn Fn(&str) -> bool| {
+                        crate::components_frames::scoped_style_results(&a.value, &empty_set).all(|(arm, bound)| match arm {
+                            Expr::Str(s, _) => pred(s.as_str()),
+                            Expr::Ident(id, _) if !is_shadowed(id.as_str(), &bound) => {
+                                derives.get(id.as_str()).is_some_and(|d| {
+                                    matches!(d, Expr::Str(s, _) if pred(s.as_str()))
+                                })
+                            }
+                            _ => false,
+                        })
+                    };
+                    let is_bool_binding = |id: &str| {
+                        matches!(props.get(id), Some(Ty::Bool))
+                            || matches!(states.get(id), Some(Ty::Bool))
+                            || matches!(derive_tys.get(id), Some(Ty::Bool))
+                    };
+                    let is_bool_expr = |expr: &Expr| -> bool {
+                        let base = scope.get_or_init(|| all.component_scope(c, types).for_probe());
+                        if shadowed.is_empty() {
+                            contract_types::infer(expr, base, &all.shapes) == Ok(Ty::Bool)
+                        } else {
+                            let mut sc = base.clone();
+                            for &s in &shadowed {
+                                sc.push_let(s, 0, Ty::Unknown);
+                            }
+                            contract_types::infer(expr, &sc, &all.shapes) == Ok(Ty::Bool)
+                        }
+                    };
+                    let expr_reads_only_bool_props = |expr: &Expr, expr_bound: &[(&str, Option<&str>)]| {
+                        style_prop_reads(expr, &derives, &fns, &props).is_some_and(|r| {
+                            !r.is_empty()
+                                && r.iter().all(|id| {
+                                    !is_shadowed(id, expr_bound)
+                                        && is_bool_binding(id)
+                                })
+                        })
+                    };
+                    let prop_ok = match syntax {
+                        PropSyntax::AriaBool => {
+                            // Admit checked `Ty::Bool` expressions (including `Option<bool>`
+                            // match unwraps with a boolean fallback like ButtonCore's
+                            // `aria-expanded`, and boolean/comparison expressions like
+                            // Rating's `aria-checked=(!readOnly && value == i + 1)`), while
+                            // rejecting string/Option<string>/missing/shadowed arms.
+                            let bool_opt_props: BTreeSet<&str> = props
+                                .iter()
+                                .filter_map(|(&id, ty)| {
+                                    (!shadowed.contains(&id)
+                                        && matches!(ty, Ty::Option(inner) if **inner == Ty::Bool))
+                                        .then_some(id)
+                                })
+                                .collect();
+                            let mut arms = crate::components_frames::scoped_style_results(
+                                &a.value,
+                                &bool_opt_props,
+                            )
+                            .peekable();
+                            arms.peek().is_some()
+                                && arms.all(|(arm, bound)| match arm {
+                                    Expr::Bool(..) => true,
+                                    Expr::Ident(id, _) => {
+                                        if let Some(&(_, opt_src)) =
+                                            bound.iter().rev().find(|&&(b, _)| b == id.as_str())
+                                        {
+                                            opt_src.is_some()
+                                        } else if shadowed.contains(&id.as_str()) {
+                                            false
+                                        } else {
+                                            is_bool_binding(id.as_str())
+                                        }
+                                    }
+                                    _ => is_bool_expr(arm) || expr_reads_only_bool_props(arm, &bound),
+                                })
+                        }
+                        PropSyntax::AriaWords(_, words) => {
+                            let valid_word = |s: &str| s.is_empty() || words.contains(&s);
+                            crate::components_frames::scoped_style_results(&a.value, &empty_set).all(|(arm, bound)| match arm {
+                                Expr::Str(s, _) => valid_word(s.as_str()),
+                                Expr::Bool(..) => values::aria_takes_bool(words),
+                                Expr::Ident(id, _) if !is_shadowed(id.as_str(), &bound) => {
+                                    if let Some(d) = derives.get(id.as_str()) {
+                                        matches!(d, Expr::Str(s, _) if valid_word(s.as_str()))
+                                            || (values::aria_takes_bool(words)
+                                                && (matches!(d, Expr::Bool(..))
+                                                    || matches!(derive_tys.get(id.as_str()), Some(Ty::Bool))))
+                                    } else {
+                                        values::aria_takes_bool(words)
+                                            && is_bool_binding(id.as_str())
+                                    }
+                                }
+                                _ => values::aria_takes_bool(words)
+                                    && (is_bool_expr(arm) || expr_reads_only_bool_props(arm, &bound)),
+                            })
+                        }
+                        PropSyntax::ImageHint(allowed) => all_arms_valid(&|s| {
+                            allowed.iter().any(|v| s.eq_ignore_ascii_case(v))
+                        }),
+                        PropSyntax::Words(allowed, _) => all_arms_valid(&|s| allowed.contains(&s)),
+                        PropSyntax::Material => all_arms_valid(&|s| {
+                            s == "none" || exact_kernel_style::generated::material(s).is_some()
+                        }),
+                        PropSyntax::Integer
+                        | PropSyntax::Role
+                        | PropSyntax::Target
+                        | PropSyntax::Media(_) => true,
+                        _ => false,
+                    };
+                    if !prop_ok {
                         return None;
                     }
                     // Label extraction skips a literal aria-hidden=true after substitution.
@@ -358,28 +501,112 @@ pub(crate) fn shared_inputs<'a>(
             {
                 let colour =
                     matches!(&target, AttrTarget::Styles(rows) if values::scheme_colours(rows));
-                let read = style_prop_reads(&a.value, if colour { &sources } else { &derives });
-                if syntax != values::StyleSyntax::Value
-                    && !(syntax == values::StyleSyntax::Sides
-                        && read.as_ref().is_some_and(|read| {
+                let read = style_prop_reads(
+                    &a.value,
+                    if colour { &sources } else { &derives },
+                    &fns,
+                    &props,
+                );
+                // Restore dynamic style eligibility for non-shorthand runtime-evaluated rows
+                // (`EnumKeywords`, `Grid`, `Motion`, numeric `Sides`). `Shorthand`, `FontFamily`,
+                // `IntrinsicHeight`, `ContentVisibility`, `ModePins`, and `PortableKeywords` stay
+                // rejected because they require compile-time expansion or literal validation.
+                let dynamic_ok = match syntax {
+                    values::StyleSyntax::Value
+                    | values::StyleSyntax::EnumKeywords
+                    | values::StyleSyntax::Grid
+                    | values::StyleSyntax::Motion => true,
+                    values::StyleSyntax::Sides => {
+                        read.as_ref().is_some_and(|read| {
                             crate::components_frames::is_numeric_only_sides_expr(
                                 &a.value, &props, read,
                             )
-                        }))
-                {
+                        }) || crate::components_frames::is_provable_single_value_sides_expr(
+                            &a.name, &a.value, file, &props, &derives,
+                        ) || (colour
+                            && read.as_ref().is_some_and(|read| {
+                                !read.is_empty()
+                                    && read
+                                        .iter()
+                                        .all(|name| matches!(props.get(name), Some(Ty::String)))
+                            }))
+                            // A multi-word template (e.g. `border-radius=`${r}px 0px 0px ${r}px``)
+                            // splits statically in `shorthands::sides` into one expression per side.
+                            // Admit it only when `shorthands::sides` splits it cleanly AND every
+                            // non-literal side is a provably valid numeric-template/number expr.
+                            || provably_valid_split_sides(
+                                cx.get_or_init(crate::cx::LowerCx::default),
+                                a,
+                                name,
+                                match &target {
+                                    AttrTarget::Styles(rows) => rows,
+                                    _ => &[],
+                                },
+                                &props,
+                                &c.states
+                                    .iter()
+                                    .zip(&types.slots)
+                                    .map(|(s, ty)| (s.name.as_str(), ty))
+                                    .collect(),
+                                resolved_derives.get_or_init(|| {
+                                    contract_syntax::inline::resolved_derives(c)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|(d, value)| (d.name.clone(), value))
+                                        .collect()
+                                }),
+                                file,
+                                &all.shapes,
+                            )
+                    }
+                    // A `flex` choice whose every result leaf is a valid literal CSS `flex`
+                    // shorthand (e.g. `flex=(deleteTrailing ? "1" : "0 1 auto")`) splits
+                    // deterministically in `values::flex_component` into 3 longhand rows.
+                    values::StyleSyntax::Shorthand if matches!(target, AttrTarget::Flex) => {
+                        provably_valid_literal_flex(a, &derives, &shadowed)
+                    }
+                    values::StyleSyntax::Shorthand
+                    | values::StyleSyntax::FontFamily
+                    | values::StyleSyntax::IntrinsicHeight
+                    | values::StyleSyntax::ContentVisibility
+                    | values::StyleSyntax::ModePins
+                    | values::StyleSyntax::PortableKeywords => false,
+                };
+                if !dynamic_ok {
                     return None;
                 }
                 let is_number = || {
                     let scope = scope.get_or_init(|| all.component_scope(c, types).for_probe());
                     contract_types::infer(&a.value, scope, &all.shapes) == Ok(Ty::Number)
                 };
+                // An `Option<number>` prop (e.g. `ButtonCore.pressedRadius`) can carry a
+                // negative payload at runtime. Inline lowering ignores negative layout lengths
+                // (`width`, `height`, including on `<svg>` and `<rect>`) at boot while a framed
+                // body rejects them with `MalformedStyle`, breaking parity. Only the explicit
+                // radius rows (`border-*-radius`, `rx`, `ry`) have identical runtime behavior.
+                let opt_number_ok = matches!(&target, AttrTarget::Styles(rows) if !rows.is_empty() && rows.iter().all(|row| {
+                    matches!(
+                        row,
+                        exact_kernel_style::StyleId::BorderRadiusTopLeft
+                            | exact_kernel_style::StyleId::BorderRadiusTopRight
+                            | exact_kernel_style::StyleId::BorderRadiusBottomLeft
+                            | exact_kernel_style::StyleId::BorderRadiusBottomRight
+                            | exact_kernel_style::StyleId::Rx
+                            | exact_kernel_style::StyleId::Ry
+                            | exact_kernel_style::StyleId::StrokeWidth
+                    )
+                }));
                 let number_props = read.as_ref().is_some_and(|read| {
                     // A number that reads no input is constant, and can be one its row refuses.
                     (!read.is_empty() || !is_number())
                         && read
                             .iter()
                             .filter_map(|name| props.get(name))
-                            .all(|ty| **ty == Ty::Number)
+                            .all(|ty| {
+                                **ty == Ty::Number
+                                    || (opt_number_ok
+                                        && matches!(ty, Ty::Option(inner) if **inner == Ty::Number))
+                            })
                 });
                 if !number_props {
                     if is_number() {
@@ -388,14 +615,101 @@ pub(crate) fn shared_inputs<'a>(
                                 .get_or_init(|| BoundedNumbers::of(c, types, &props))
                                 .are_valid(a, name, rows, file, &all.shapes));
                         inputs.number_within |= !valid;
-                    } else if !strict && read.is_some() && !drawing(tag) {
-                        // Each call checks the strings that it supplies.
+                    } else if !strict && read.is_some() && (!drawing(tag) || syntax == values::StyleSyntax::Motion) {
+                        // Each call checks the strings that it supplies (including SVG transition templates).
                         continue;
-                    } else if let (AttrTarget::Styles(rows), Some(_)) = (&target, read) {
-                        let prop = crate::components_svg_tint::direct_svg_tint_prop(
+                    } else if matches!(target, AttrTarget::Flex)
+                        && provably_valid_literal_flex(a, &derives, &shadowed)
+                    {
+                        // Every leaf of `flex` is a valid literal shorthand; `attrs.rs` splits it
+                        // into `flex-grow`/`flex-shrink`/`flex-basis` with identical values.
+                        continue;
+                    } else if let (AttrTarget::Styles(rows), Some(read)) = (&target, read) {
+                        if let Some(prop) = crate::components_svg_tint::direct_svg_tint_prop(
                             tag, a, rows, &props, &derives,
-                        )?;
-                        inputs.tint_props.insert(prop);
+                        ) {
+                            inputs.tint_props.insert(prop);
+                        } else if !drawing(tag)
+                            && rows
+                                .iter()
+                                .all(|row| row.codec() == exact_kernel_style::StyleCodec::Dimension)
+                            && !read.is_empty()
+                            && read.iter().all(|name| {
+                                matches!(props.get(name), Some(Ty::Number | Ty::String))
+                            })
+                        {
+                            for name in read {
+                                if matches!(props.get(name), Some(Ty::String)) {
+                                    inputs.dimension_props.insert(name);
+                                }
+                            }
+                        } else if !drawing(tag)
+                            && rows
+                                .iter()
+                                .all(|row| row.codec() == exact_kernel_style::StyleCodec::Dimension)
+                            && provably_valid_dimension_template(
+                                cx.get_or_init(crate::cx::LowerCx::default),
+                                a,
+                                name,
+                                rows,
+                                &props,
+                                &c.states
+                                    .iter()
+                                    .zip(&types.slots)
+                                    .map(|(s, ty)| (s.name.as_str(), ty))
+                                    .collect(),
+                                resolved_derives.get_or_init(|| {
+                                    contract_syntax::inline::resolved_derives(c)
+                                        .unwrap_or_default()
+                                        .into_iter()
+                                        .map(|(d, value)| (d.name.clone(), value))
+                                        .collect()
+                                }),
+                                file,
+                                &all.shapes,
+                            )
+                        {
+                            // Closed finite-domain dimension template (e.g. `height=`${h}px`` or
+                            // `border-radius=`${r}px 0px 0px ${r}px``): every interpolated number
+                            // is proved valid by `provably_valid_numeric_style`.
+                        } else if colour
+                    && !read.is_empty()
+                    && read.iter().all(|name| {
+                        matches!(props.get(name), Some(Ty::String))
+                            || (drawing(tag)
+                                && rows.iter().all(|r| r.codec() == exact_kernel_style::StyleCodec::Paint)
+                                && matches!(props.get(name), Some(Ty::Option(inner)) if **inner == Ty::String))
+                    })
+                    // A colour binding reading a local `state` (directly or through a `derive`
+                    // alias) can later be mutated to an unbounded runtime colour. Re-trace
+                    // through `derives` only (excluding `c.states`) so any state read remains
+                    // unresolved and is rejected.
+                    && style_prop_reads(&a.value, &derives, &fns, &props).is_some_and(|direct| {
+                        !direct.is_empty()
+                            && direct
+                                .iter()
+                                .all(|name| {
+                                    matches!(props.get(name), Some(Ty::String))
+                                        || (drawing(tag)
+                                            && rows.iter().all(|r| r.codec() == exact_kernel_style::StyleCodec::Paint)
+                                            && matches!(props.get(name), Some(Ty::Option(inner)) if **inner == Ty::String))
+                                })
+                    })
+                {
+                    for name in read {
+                        if matches!(props.get(name), Some(Ty::Option(inner)) if **inner == Ty::String) {
+                            inputs
+                                .optional_paint_props
+                                .entry(name)
+                                .or_default()
+                                .extend(rows.iter().copied());
+                        } else {
+                            inputs.dimension_props.insert(name);
+                        }
+                    }
+                } else {
+                            return None;
+                        }
                     } else {
                         return None;
                     }
@@ -538,6 +852,199 @@ impl<'a> BoundedNumbers<'a> {
                 valid(&subst_values(&value, &inputs.collect()))
             })
     }
+
+fn provably_valid_literal_flex(
+    a: &Attr,
+    derives: &BTreeMap<&str, &Expr>,
+    shadowed: &[&str],
+) -> bool {
+    let rows = [
+        exact_kernel_style::StyleId::FlexGrow,
+        exact_kernel_style::StyleId::FlexShrink,
+        exact_kernel_style::StyleId::FlexBasis,
+    ];
+    let cx = crate::cx::LowerCx::default();
+    let empty_scope = contract_types::Scope::default();
+    let empty_shapes = contract_types::Shapes::default();
+    let empty_set: BTreeSet<&str> = shadowed.iter().copied().collect();
+    let mut leaves = crate::components_frames::scoped_style_results(&a.value, &empty_set).peekable();
+    leaves.peek().is_some()
+        && leaves.all(|(leaf, bound)| {
+            let resolved = match leaf {
+                Expr::Ident(id, _) if !bound.iter().any(|(b, _)| *b == id.as_str()) => {
+                    derives.get(id.as_str()).copied().unwrap_or(leaf)
+                }
+                _ => leaf,
+            };
+            matches!(resolved, Expr::Str(..) | Expr::Number(..))
+                && rows.iter().enumerate().all(|(idx, row)| {
+                    let Ok(comp) = crate::values::flex_component(resolved, idx) else {
+                        return false;
+                    };
+                    let ty = match comp {
+                        Expr::Number(..) => contract_types::Ty::Number,
+                        Expr::Str(..) => contract_types::Ty::String,
+                        _ => return false,
+                    };
+                    if idx < 2 && ty.is_string() {
+                        return false;
+                    }
+                    let probe = Attr {
+                        name: a.name.clone(),
+                        value: comp,
+                        span: a.span,
+                        written: a.written,
+                    };
+                    crate::values::check_style_value(
+                        &cx,
+                        &probe,
+                        std::slice::from_ref(row),
+                        &ty,
+                        &[],
+                        &empty_scope,
+                        &empty_shapes,
+                    )
+                    .is_ok()
+                })
+        })
+}
+
+/// Whether `expr` is a single-length px template (`${num_expr}px`) whose interpolated number
+/// passes the canonical bounded [`provably_valid_numeric_style`] proof for `rows`.
+#[allow(clippy::too_many_arguments)]
+fn provably_valid_px_template(
+    cx: &crate::cx::LowerCx,
+    a: &Attr,
+    attr_name: &str,
+    expr: &Expr,
+    rows: &[exact_kernel_style::StyleId],
+    props: &BTreeMap<&str, &contract_types::Ty>,
+    state_map: &BTreeMap<&str, &contract_types::Ty>,
+    resolved_derives: &BTreeMap<String, Expr>,
+    file: &contract_syntax::File,
+    shapes: &contract_types::Shapes,
+) -> bool {
+    use contract_syntax::TemplatePart;
+    let Expr::Template(parts, _) = crate::values::style_input(expr) else {
+        return false;
+    };
+    let [TemplatePart::Expr(inner), TemplatePart::Text(suffix)] = parts.as_slice() else {
+        return false;
+    };
+    if suffix != "px" {
+        return false;
+    }
+    let probe = Attr {
+        name: attr_name.to_owned(),
+        value: inner.clone(),
+        span: a.span,
+        written: a.written,
+    };
+    provably_valid_numeric_style(
+        cx,
+        &probe,
+        attr_name,
+        rows,
+        props,
+        state_map,
+        resolved_derives,
+        file,
+        shapes,
+    )
+}
+
+/// Whether a multi-side template (e.g. `border-radius=`${r}px 0px 0px ${r}px``) splits cleanly
+/// via [`crate::shorthands::sides`] and every side is either a valid literal length or a
+/// proved `${num}px` template.
+#[allow(clippy::too_many_arguments)]
+fn provably_valid_split_sides(
+    cx: &crate::cx::LowerCx,
+    a: &Attr,
+    attr_name: &str,
+    rows: &[exact_kernel_style::StyleId],
+    props: &BTreeMap<&str, &contract_types::Ty>,
+    state_map: &BTreeMap<&str, &contract_types::Ty>,
+    resolved_derives: &BTreeMap<String, Expr>,
+    file: &contract_syntax::File,
+    shapes: &contract_types::Shapes,
+) -> bool {
+    if rows.is_empty() {
+        return false;
+    }
+    let Ok(Some(sides)) = crate::shorthands::sides(attr_name, &a.value) else {
+        return false;
+    };
+    let empty_scope = contract_types::Scope::default();
+    rows.iter().zip(&sides).all(|(row, side)| {
+        let row_slice = std::slice::from_ref(row);
+        match side {
+            Expr::Number(..) | Expr::Str(..) => {
+                let ty = if matches!(side, Expr::Number(..)) {
+                    contract_types::Ty::Number
+                } else {
+                    contract_types::Ty::String
+                };
+                let probe = Attr {
+                    name: attr_name.to_owned(),
+                    value: side.clone(),
+                    span: a.span,
+                    written: a.written,
+                };
+                crate::values::check_style_value(cx, &probe, row_slice, &ty, &[], &empty_scope, shapes)
+                    .is_ok()
+            }
+            _ => provably_valid_px_template(
+                cx,
+                a,
+                attr_name,
+                side,
+                row_slice,
+                props,
+                state_map,
+                resolved_derives,
+                file,
+                shapes,
+            ),
+        }
+    })
+}
+
+/// Whether a dimension string attribute is either a proved `${num}px` template (e.g.
+/// `height=`${h}px``) or a proved split-sides template (e.g. `border-radius=`${r}px 0px 0px ${r}px``).
+#[allow(clippy::too_many_arguments)]
+fn provably_valid_dimension_template(
+    cx: &crate::cx::LowerCx,
+    a: &Attr,
+    attr_name: &str,
+    rows: &[exact_kernel_style::StyleId],
+    props: &BTreeMap<&str, &contract_types::Ty>,
+    state_map: &BTreeMap<&str, &contract_types::Ty>,
+    resolved_derives: &BTreeMap<String, Expr>,
+    file: &contract_syntax::File,
+    shapes: &contract_types::Shapes,
+) -> bool {
+    provably_valid_px_template(
+        cx,
+        a,
+        attr_name,
+        &a.value,
+        rows,
+        props,
+        state_map,
+        resolved_derives,
+        file,
+        shapes,
+    ) || provably_valid_split_sides(
+        cx,
+        a,
+        attr_name,
+        rows,
+        props,
+        state_map,
+        resolved_derives,
+        file,
+        shapes,
+    )
 }
 
 /// Keep literals and bare names out of the expression cache.

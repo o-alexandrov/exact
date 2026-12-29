@@ -106,7 +106,13 @@ pub(super) fn inline_each(
     } else {
         Gate::Row
     };
+    let binder_depth = ctx.binders.len();
+    ctx.binders.push(var.clone());
+    if let Some(idx) = index.as_ref() {
+        ctx.binders.push(idx.clone());
+    }
     let body = ctx.in_arm(tag, 0, gate, |ctx| inline_nodes(body, subst, ctx));
+    ctx.binders.truncate(binder_depth);
     if receiver {
         ctx.slot_keys.pop();
     }
@@ -493,6 +499,14 @@ pub(super) fn lift(
     let name = &c.name;
     let row = ctx.request_row(c).cloned();
     let reads = c.resources.iter().any(|r| owned.contains_key(&r.name));
+    if reads && !routed && row.is_none() && keyed_mount(ctx) {
+        ctx.refuse(
+            "syntax-child-request-place",
+            format!("`{name}` owns a resource that cannot follow a component `key=`. Move the request to the parent and pass its value as a prop."),
+            span,
+        );
+        return None;
+    }
     let shown = if routed || row.is_some() || !reads {
         None
     } else if let Some(shown) = placement(ctx, span) {
@@ -698,11 +712,12 @@ pub(super) fn lift_tasks(
     n: u32,
     child: &mut Subst<'_, Expr>,
     span: crate::Span,
-    _routed: bool,
+    routed: bool,
     _screen: bool,
     ctx: &mut Ctx<'_>,
 ) -> Option<Vec<Action>> {
     let shown = placement(ctx, span)?;
+    let check_binders = !routed && !ctx.binders.is_empty();
     let mut wrappers = Vec::new();
     for t in &c.tasks {
         let (delay, action, at) = &t.timer;
@@ -719,6 +734,24 @@ pub(super) fn lift_tasks(
         let mut task_reads = BTreeSet::new();
         for e in exprs {
             super::routes::collect_expr_idents(e, &mut BTreeSet::new(), &mut task_reads);
+        }
+        // Refuse only when a lifted task actually reads an enclosing row/local binder
+        // that has no root value (preserving 60d22402ab lifting for binder-free tasks).
+        if check_binders && task_reads.iter().any(|id| ctx.binders.contains(id)) {
+            let name = c.declared_name();
+            let task = &t.name;
+            let frame = match c.states.is_empty() {
+                true => format!(" Or declare a `state` in `{name}`, even one that nothing reads: each row then keeps its own tasks."),
+                false => String::new(),
+            };
+            ctx.refuse(
+                "syntax-child-request-place",
+                format!(
+                    "`{name}` owns task `{task}`. A root timer cannot reach state in a `for` row, an optional `match` arm, a repeated or conditional tab panel or a route screen. Declare the task and the state that it uses in the root, and pass them to `{name}` as props. A route screen takes them with `inject` (`contract vocab task`).{frame}"
+                ),
+                span,
+            );
+            return None;
         }
         for (b, owner, _) in &mut ctx.extra_states {
             if matches!(owner, Owner::Arm { .. }) && task_reads.contains(&b.name) {

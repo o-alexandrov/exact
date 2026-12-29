@@ -173,7 +173,9 @@ impl Lowerer<'_> {
         parent_tag: Option<&str>,
         svg_limit: Option<keyframes::Limit>,
     ) -> Result<(), LowerError> {
-        let const_cond = crate::const_eval::eval_bool(self, cond, scope);
+        let const_cond = (!self.cx.keep_decided_arms)
+            .then(|| crate::const_eval::eval_bool(self, cond, scope))
+            .flatten();
         let (arm0, arm1, inner, prev_arm) = self.prepare_when(
             tag, cond, span, parent, arm, order, scope, locals, svg_limit,
         )?;

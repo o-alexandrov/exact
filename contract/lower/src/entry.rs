@@ -542,6 +542,7 @@ fn lower_expanded<'a>(
         })
         .map(|_| options.clone());
     let mut cx = LowerCx::from_options(options);
+    cx.keep_decided_arms = excluded;
     if let Some(previous) = reuse {
         cx.style_cache.replace(previous.styles);
     }
@@ -683,6 +684,11 @@ fn lower_expanded<'a>(
             .as_ref()
             .map_or(&checked.expanded, |p| &p.expanded);
         crate::action_bodies::prune(&mut plan, sites.as_mut(), &ex.action_instances);
+        plan.share_all_code();
+        plan.compact_immutable_subruns();
+        plan.compact_strings();
+    } else {
+        plan.compact_immutable_subruns();
     }
     if let Some(sites) = &mut sites {
         crate::action_bodies::event_readers(&mut plan, sites);

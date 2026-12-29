@@ -661,7 +661,7 @@ fn lower_with_sites(
                 sites.expansions = std::mem::take(&mut l.b.expansions);
             }
             l.anchors.check()?;
-            let mut plan = std::mem::take(&mut l.b).finish().map_err(|e| LowerError {
+            let mut plan = std::mem::take(&mut l.b).finish_uncompacted().map_err(|e| LowerError {
                 id: "lower-invalid-plan",
                 message: format!("{e:?}"),
                 span: root.span,
@@ -1060,6 +1060,7 @@ fn lower_body<'a>(
             &prep.site_contexts,
             &ex.body_instances,
             &ex.owners,
+            &prep.keyed,
         )?;
     }
     let view = l.scene_view(view);

@@ -79,9 +79,10 @@ pub(super) fn inline_non_compiled_body_uses(
     compiled: &BTreeSet<String>,
     sites: Option<&super::KeepSite<'_>>,
     flags: (bool, super::Expansion),
-) -> (BTreeMap<String, Vec<Instance>>, Vec<SyntaxError>) {
+) -> (BTreeMap<String, Vec<Instance>>, BTreeMap<String, Vec<u32>>, Vec<SyntaxError>) {
     let mut errors = Vec::new();
     let mut instances = BTreeMap::new();
+    let mut use_parents = BTreeMap::new();
     // Expand each body as the root without injecting the app's router slot.
     let routes = called.routes.take();
     let folds = !flags.1.owning();
@@ -95,7 +96,7 @@ pub(super) fn inline_non_compiled_body_uses(
                     Node::Element { attrs, .. } => is_popover(attrs),
                     Node::Use { name, span, .. } => {
                         expand |= !compiled.contains(name)
-                            || sites.is_some_and(|keep| !keep(name, *span, popover));
+                            || sites.is_some_and(|keep| !keep(name, *span, popover, &[], 0));
                         popover
                     }
                     Node::When { cond, .. } => {
@@ -131,17 +132,103 @@ pub(super) fn inline_non_compiled_body_uses(
         {
             c.view = sub_ex.root.view;
             instances.insert(c.name.clone(), sub_ex.instances);
+            use_parents.insert(c.name.clone(), sub_ex.use_parents);
         } else {
             errors.append(&mut sub_err);
         }
     }
     called.routes = routes;
-    (instances, errors)
+    (instances, use_parents, errors)
 }
 
 /// The nearest element determines whether a retained call needs a popover variant.
 pub fn is_popover(attrs: &[Attr]) -> bool {
     attrs.iter().any(|a| a.name == "popover")
+}
+
+/// Replace `if prop != "": then else: otherwise` with `otherwise` inside a shared body
+/// when every retained caller is proved to pass `prop == ""`, respecting lexical shadowing.
+pub(super) fn prune_empty_string_guard_arms(nodes: &mut Vec<Node>, props: &BTreeSet<String>) {
+    fn go(nodes: &mut Vec<Node>, props: &BTreeSet<String>, shadowed: &mut Vec<String>) {
+        let mut i = 0;
+        while i < nodes.len() {
+            let replace = match &nodes[i] {
+                Node::When { cond, .. } => {
+                    let mut cur = cond;
+                    while let Expr::Typed(inner, ..) = cur {
+                        cur = inner;
+                    }
+                    matches!(
+                        cur,
+                        Expr::Binary(crate::BinOp::Ne, l, r, _)
+                            if matches!(
+                                (l.as_ref(), r.as_ref()),
+                                (Expr::Ident(n, _), Expr::Str(s, _))
+                                    | (Expr::Str(s, _), Expr::Ident(n, _))
+                                    if s.is_empty()
+                                        && props.contains(n.as_str())
+                                        && !shadowed.iter().any(|b| b == n)
+                            )
+                    )
+                }
+                _ => false,
+            };
+            if replace {
+                let Node::When { mut otherwise, .. } = nodes.remove(i) else {
+                    unreachable!()
+                };
+                go(&mut otherwise, props, shadowed);
+                let len = otherwise.len();
+                nodes.splice(i..i, otherwise);
+                i += len;
+                continue;
+            }
+            match &mut nodes[i] {
+                Node::Element { children, .. }
+                | Node::Use { children, .. }
+                | Node::WithStyle { body: children, .. }
+                | Node::Section { body: children, .. } => go(children, props, shadowed),
+                Node::Each { var, index, body, .. } => {
+                    let mark = shadowed.len();
+                    shadowed.push(var.clone());
+                    if let Some(idx) = index {
+                        shadowed.push(idx.clone());
+                    }
+                    go(body, props, shadowed);
+                    shadowed.truncate(mark);
+                }
+                Node::Let { name, body, .. } => {
+                    let mark = shadowed.len();
+                    shadowed.push(name.clone());
+                    go(body, props, shadowed);
+                    shadowed.truncate(mark);
+                }
+                Node::When { then, otherwise, .. } => {
+                    go(then, props, shadowed);
+                    go(otherwise, props, shadowed);
+                }
+                Node::Match { some, none, .. } => {
+                    let mark = shadowed.len();
+                    shadowed.push(some.0.clone());
+                    go(&mut some.1, props, shadowed);
+                    shadowed.truncate(mark);
+                    go(none, props, shadowed);
+                }
+                Node::MatchArms { arms, .. } => {
+                    for arm in arms {
+                        let mark = shadowed.len();
+                        shadowed.extend(arm.pattern.bindings().iter().cloned());
+                        go(&mut arm.body, props, shadowed);
+                        shadowed.truncate(mark);
+                    }
+                }
+                Node::Children { .. } | Node::Empty(_) | Node::Hole(_) | Node::Slot { .. } => {}
+            }
+            i += 1;
+        }
+    }
+    let mut shadowed = Vec::new();
+    go(nodes, props, &mut shadowed);
 }
 
 /// The attributes of an element at one use, and what they say about it.
@@ -397,6 +484,7 @@ pub(super) fn inline_compiled_use(
     out: &mut Vec<Node>,
 ) -> Result<(), SyntaxError> {
     ctx.first_root = false;
+    ctx.use_parents.push(ctx.instance);
     ctx.instances.push(Instance {
         component: name.to_owned(),
         parent: Some(ctx.instance),

@@ -291,7 +291,7 @@ impl Lowerer<'_> {
         } = n
         {
             let owns_slot = self.declaration_arms.iter().any(|&(t, _)| t == *tag);
-            if !owns_slot {
+            if !owns_slot && !self.cx.keep_decided_arms {
                 if let Some(const_cond) = crate::const_eval::eval_bool(self, cond, scope) {
                     let live = if const_cond { then } else { otherwise };
                     self.nodes_ordered(
@@ -590,6 +590,11 @@ impl Lowerer<'_> {
         let Some((i, owner, own_scope)) = found else {
             return Ok(None);
         };
+        if self.sharing.thunks[i].name.starts_with("@argument:")
+            && is_compact_scalar_literal(self, &self.sharing.thunks[i].expr, &own_scope)
+        {
+            return Ok(None);
+        }
         if let Some((row, ty, depth)) = &self.sharing.rows[i] {
             // Previously emitted dependencies can be deeper than the budget
             // left at this call site. Inline their source in that case too.
@@ -615,6 +620,23 @@ impl Lowerer<'_> {
         self.sharing.instance = instance;
         let ty = result?;
         let type_id = self.ty_id(&ty)?;
+        // Collapse direct immutable `@argument:*` pass-through thunks (`LoadDerive(target); Return`)
+        // when `target` has the exact same type and lives in `owner` or an ancestor region frame.
+        if thunk.name.starts_with("@argument:") {
+            if let Some(target) = asm.single_load_derive() {
+                let target_row = self.b.plan().derive(target);
+                if target_row.ty == type_id
+                    && self.b.plan().frame_cut(owner, target_row.owner).is_some()
+                {
+                    let collapsed_depth = depth.saturating_sub(1);
+                    self.sharing.rows[i] = Some((target, ty.clone(), collapsed_depth));
+                    if let Some(parent) = self.sharing.body_depths.last_mut() {
+                        *parent = (*parent).max(collapsed_depth);
+                    }
+                    return Ok(Some((target, ty)));
+                }
+            }
+        }
         let body = self.b.code(asm);
         let row = self.b.derive(&thunk.name, type_id, body);
         self.b.set_derive_unsettled(row, owner);
@@ -634,6 +656,24 @@ impl Lowerer<'_> {
     }
 }
 
+/// Pure immutable scalar literal whose bytecode opcode is <= 5 B (`LoadDerive` size),
+/// guaranteeing direct inline emission is strictly net-positive at any read fan-out.
+/// Excludes `Expr::Number` (9 B opcode) and `Expr::List` (preserves list identity).
+fn is_compact_scalar_literal(l: &Lowerer<'_>, e: &Expr, scope: &Scope) -> bool {
+    match e {
+        Expr::Str(_, _) | Expr::Bool(_, _) | Expr::None(_) => true,
+        Expr::Typed(inner, _, _) => is_compact_scalar_literal(l, inner, scope),
+        Expr::Ternary(cond, yes, no, _) => match crate::const_eval::eval_bool(l, cond, scope) {
+            Some(true) => is_compact_scalar_literal(l, yes, scope),
+            Some(false) => is_compact_scalar_literal(l, no, scope),
+            None => false,
+        },
+        _ => matches!(
+            crate::const_eval::eval(l, e, scope),
+            Some(crate::const_eval::ConstVal::Str(_) | crate::const_eval::ConstVal::Bool(_))
+        ),
+    }
+}
 fn same_reads<'a>(
     e: &'a Expr,
     reader: &Scope,

@@ -320,4 +320,32 @@ fn a_markdown_link_that_cannot_be_pressed_is_named_on_ios_and_macos() {
     }
     assert_eq!(warnings(written, markdown, "android"), 0);
     std::fs::remove_dir_all(dir).unwrap();
+
+#[test]
+fn android_unheeded_keys_distinguishes_nodes_sharing_an_identical_handler_row() {
+    let source = r#"component App:
+  state n = 0
+  action onKey(key: string):
+    n = n + 1
+  view:
+    column:
+      column keycapture=onKey:
+        input value="" aria-label="Search"
+      column keycapture=onKey:
+        text "static"
+"#;
+    let path = std::path::Path::new("app.contract");
+    let (plan, map) = contract::compile_path_source_mapped(path, source).unwrap();
+    // Both columns share the same immutable HandlersRow.
+    assert_eq!(plan.handlers.len(), 1, "both columns share one immutable keycapture row");
+    let uses = contract::unheeded_uses(&plan, "android");
+    assert_eq!(
+        uses.len(),
+        1,
+        "only the second column without a text field is unheeded on Android: {uses:?}"
+    );
+    let (site, msg) = &uses[0];
+    assert!(msg.contains("Android sends `keycapture`"), "{msg}");
+    let (_, span) = map.admission_source(&plan, *site).expect("source span");
+    assert_eq!(span.line, 9, "diagnostic must point to the second column, not the first");
 }

@@ -182,12 +182,27 @@ fn framed_element(
 /// Whether a shared body can hold a copy of `c`: each element could be in a shared body of
 /// its own, apart from a literal role other than `tabpanel`, whose element waits for its tab.
 /// A `strong` or `em` run reads only its parent's tag, which the body holds.
-pub(crate) fn copyable(c: &Component, classes: Option<&BTreeSet<&str>>) -> bool {
+pub(crate) fn copyable(
+    c: &Component,
+    classes: Option<&BTreeSet<&str>>,
+    styles: &BTreeMap<&str, &[Attr]>,
+) -> bool {
     let in_svg = root_element_tag(&c.view) == Some("svg");
-    Node::walk(&c.view).all(|n| match n {
+    let mut scrolls = false;
+    let ok = Node::walk(&c.view).all(|n| match n {
         Node::Element { tag, attrs, .. } => {
+            // `role="tabpanel"` links to an enclosing navigation/tab root and waits for its
+            // tab (`routes/place.rs`), so it must never be copied into a shared body.
+            if attrs.iter().any(|a| {
+                a.name == "role" && matches!(&a.value, Expr::Str(r, _) if r == "tabpanel")
+            }) {
+                return false;
+            }
+            if is_scroller(tag) && !in_svg {
+                scrolls = true;
+            }
             let role = |a: &&Attr| {
-                a.name == "role" && matches!(&a.value, Expr::Str(r, _) if r != "tabpanel")
+                a.name == "role" && matches!(&a.value, Expr::Str(..))
             };
             let attrs: Vec<Attr> = attrs.iter().filter(|a| !role(a)).cloned().collect();
             let tag = match tag.as_str() {
@@ -202,7 +217,8 @@ pub(crate) fn copyable(c: &Component, classes: Option<&BTreeSet<&str>>) -> bool 
         | Node::Slot { .. }
         | Node::Hole(_) => false,
         _ => true,
-    })
+    });
+    ok && (!scrolls || crate::scroll_bounds::bounded_anywhere(c, styles))
 }
 
 /// The parameters that a body supplies to each of its bare `action` props.
@@ -250,7 +266,7 @@ pub(crate) fn framed_candidate<'a>(
             a.effects()
                 .iter()
                 .all(|e| c.states.iter().any(|s| s.name == e.target))
-                && framed_statements(&a.body, c, &action_props)
+                && framed_statements(&a.body, c, &action_props, tied.contains(c.name.as_str()))
         });
     if !(props_ok && states_ok && derives_ok && actions_ok) {
         return Err("incomplete-types-or-impure-action");
@@ -292,15 +308,13 @@ pub(crate) fn framed_candidate<'a>(
                 if tag == "text" && holds() {
                     return Err("paragraph-children");
                 }
-                if strict && crate::attrs::sizing::sets_size(tag, attrs, styles) && holds() {
-                    return Err("styled-children");
-                }
-                // A `scroll` among the children needs the values that the caller gives the box.
-                if strict && crate::scroll_bounds::sized_by_call(c, attrs) && holds() {
-                    return Err("sized-children");
-                }
-                saw_framed_feature |= matches!(tag.as_str(), "button" | "link" | "input");
-                if is_scroller(tag) && !svg_root {
+                // Call-sized boxes around `children` only affect `scroll` bounds; per-call-site
+                // admission (`Around::sized_children` in `components_admit.rs`) keeps any call
+                // whose `children` hold a `scroll` inline while allowing scroll-free callers
+                // (e.g. ButtonCore, CardSurface, FieldLabel) to share a frame.
+                *saw_framed_feature |=
+                    matches!(tag.as_str(), "button" | "link" | "input" | "textarea");
+                if is_scroller(tag) && !in_svg {
                     framed_scroller(attrs)?;
                     // The rows of a list lower by the list around them, and the caller lowers
                     // `children`.
@@ -409,7 +423,7 @@ fn framed_root_ok(view: &[Node]) -> bool {
     !view.is_empty()
         && view.iter().all(|n| match n {
             Node::Element { tag, .. } => {
-                FRAMED_BODY_TAGS.contains(&tag.as_str())
+                (FRAMED_BODY_TAGS.contains(&tag.as_str()) || is_scroller(tag.as_str()))
                     && !SVG_INNER_TAGS.contains(&tag.as_str())
             }
             Node::Use { .. } => true,
@@ -786,20 +800,32 @@ fn supplied(
     contract_analyze::handler_accepts(event, args.len(), &params).then_some(params)
 }
 
-fn framed_statements(stmts: &[Stmt], c: &Component, action_props: &BTreeMap<&str, usize>) -> bool {
-    let allowed = |s: &[Stmt]| framed_statements(s, c, action_props);
+fn framed_statements(
+    stmts: &[Stmt],
+    c: &Component,
+    action_props: &BTreeMap<&str, usize>,
+    is_tied: bool,
+) -> bool {
+    let allowed = |s: &[Stmt]| framed_statements(s, c, action_props, is_tied);
+    let authored_bare = |name: &str| {
+        component_inputs(c)
+            .find(|p| p.name == name)
+            .is_some_and(|p| matches!(p.ty, Some(contract_syntax::TypeExpr::Action(None, _))))
+    };
     stmts.iter().all(|s| match s {
         Stmt::Assign { .. } | Stmt::Let { .. } => true,
         Stmt::Command { name, args, .. } => match name.as_str() {
-            // Bare focus() brings a window forward and blur() acts on the active field.
-            "blur" | "focus" | "selectText" => args.len() == 1,
+            // Bare focus() brings a window forward; blur() and blur(id) both act on the active field.
+            "blur" => args.len() <= 1,
+            "focus" | "selectText" => args.len() == 1,
             "setSelectionRange" => {
                 matches!(args.len(), 3 | 4) && crate::expr::command_then(args).is_none()
             }
             name if FRAMED_EXTRA_COMMANDS.contains(&name) => true,
             name => {
                 !contract_syntax::HOST_COMMANDS.contains(&name)
-                    && (action_props.get(name) == Some(&args.len())
+                    && ((action_props.get(name) == Some(&args.len())
+                        && !(is_tied && !args.is_empty() && authored_bare(name)))
                         || c.actions.iter().any(|a| a.name == name))
             }
         },
@@ -933,6 +959,7 @@ pub(crate) fn prune_nested_dag(
     file: &contract_syntax::File,
     keep: &mut BTreeSet<String>,
     copied: &BTreeSet<&str>,
+    guarded_dead_props: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     let by_name: BTreeMap<&str, &Component> = file
         .components
@@ -965,33 +992,33 @@ pub(crate) fn prune_nested_dag(
     //    nor a self-contained stateless helper safe to inline into the def body.
     loop {
         let mut drop_list = Vec::new();
+        let mut next_guarded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for name in keep.iter() {
             let Some(&c) = by_name.get(name.as_str()) else {
                 drop_list.push(name.clone());
                 continue;
             };
-            let bad_use = Node::walk(&c.view).any(|n| match n {
-                Node::Use {
-                    name: target, args, ..
-                } => {
-                    if keep.contains(target) {
-                        return false;
-                    }
-                    has_children_slot(c)
-                        || !inlineable_pure_child(target)
-                        || by_name.get(target.as_str()).is_some_and(|child| {
-                            crate::components_svg_tint::has_inline_unproved_svg_tint(
-                                file, child, args,
-                            )
-                        })
-                }
-                _ => false,
-            });
+            let mut c_guards: BTreeSet<String> = BTreeSet::new();
+            let mut shadowed: Vec<&str> = Vec::new();
+            let bad_use = has_unkept_use(
+                &c.view,
+                None,
+                &mut shadowed,
+                c,
+                file,
+                keep,
+                &by_name,
+                &inlineable_pure_child,
+                &mut c_guards,
+            );
             if bad_use {
                 drop_list.push(name.clone());
+            } else if !c_guards.is_empty() {
+                next_guarded.insert(name.clone(), c_guards);
             }
         }
         if drop_list.is_empty() {
+            *guarded_dead_props = next_guarded;
             break;
         }
         for name in drop_list {
@@ -1055,8 +1082,172 @@ pub(crate) fn prune_nested_dag(
             keep.remove(&name);
         }
         // Re-prune dependents of dropped nodes.
-        prune_nested_dag(file, keep, copied);
+        prune_nested_dag(file, keep, copied, guarded_dead_props);
     }
+}
+
+/// Match `prop != ""` where `prop` is an unshadowed `string` prop of `c` (not shadowed by
+/// a local `for`/`let`/`match` binding or a same-named `state`/`derive`).
+fn empty_string_guard_prop<'a>(
+    cond: &'a Expr,
+    c: &'a Component,
+    shadowed: &[&str],
+) -> Option<&'a str> {
+    let mut cur = cond;
+    while let Expr::Typed(inner, ..) = cur {
+        cur = inner;
+    }
+    let Expr::Binary(contract_syntax::BinOp::Ne, l, r, _) = cur else {
+        return None;
+    };
+    let prop_name = match (l.as_ref(), r.as_ref()) {
+        (Expr::Ident(n, _), Expr::Str(s, _)) | (Expr::Str(s, _), Expr::Ident(n, _))
+            if s.is_empty() =>
+        {
+            n.as_str()
+        }
+        _ => return None,
+    };
+    if shadowed.contains(&prop_name)
+        || c.states.iter().any(|s| s.name == prop_name)
+        || c.derives.iter().any(|d| d.name == prop_name)
+    {
+        return None;
+    }
+    c.props
+        .iter()
+        .find(|p| p.name == prop_name)
+        .filter(|p| matches!(p.ty.as_ref(), Some(contract_syntax::TypeExpr::Named(t, _)) if t == "string"))
+        .map(|p| p.name.as_str())
+}
+
+/// Walk `nodes` checking for unkept `Node::Use`s. If an unkept `Node::Use` appears strictly
+/// inside `if prop != "":` (where `prop` is an empty-default string prop of `c`), record
+/// `prop` in `c_guards` so callers passing `prop == ""` share a frame with that dead arm pruned
+/// while callers passing a non-empty or dynamic `prop` stay selectively inline.
+#[allow(clippy::too_many_arguments)]
+fn has_unkept_use<'a>(
+    nodes: &'a [Node],
+    guard_prop: Option<&'a str>,
+    shadowed: &mut Vec<&'a str>,
+    c: &'a Component,
+    file: &contract_syntax::File,
+    keep: &BTreeSet<String>,
+    by_name: &BTreeMap<&str, &Component>,
+    inlineable_pure_child: &dyn Fn(&str) -> bool,
+    c_guards: &mut BTreeSet<String>,
+) -> bool {
+    for n in nodes {
+        match n {
+            Node::When {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                let then_guard = guard_prop.or_else(|| empty_string_guard_prop(cond, c, shadowed));
+                if has_unkept_use(
+                    then,
+                    then_guard,
+                    shadowed,
+                    c,
+                    file,
+                    keep,
+                    by_name,
+                    inlineable_pure_child,
+                    c_guards,
+                ) || has_unkept_use(
+                    otherwise,
+                    guard_prop,
+                    shadowed,
+                    c,
+                    file,
+                    keep,
+                    by_name,
+                    inlineable_pure_child,
+                    c_guards,
+                ) {
+                    return true;
+                }
+            }
+            Node::Use {
+                name: target,
+                args,
+                children,
+                ..
+            } => {
+                let unkept = if keep.contains(target) {
+                    let Some(&child) = by_name.get(target.as_str()) else {
+                        return false;
+                    };
+                    if child.injects.is_empty() {
+                        false
+                    } else {
+                        let root = file.components.first();
+                        !child.injects.iter().all(|inj| {
+                            args.iter().any(|a| a.name == inj.name)
+                                || c.injects.iter().any(|ci| ci.name == inj.name)
+                                || c.props.iter().any(|p| p.name == inj.name)
+                                || c.states.iter().any(|s| s.name == inj.name)
+                                || c.actions.iter().any(|a| a.name == inj.name)
+                                || root.is_some_and(|r| {
+                                    r.provides.iter().any(|p| p.name == inj.name)
+                                        && r.states.iter().any(|s| s.name == inj.name)
+                                })
+                        })
+                    }
+                } else {
+                    has_children_slot(c)
+                        || !inlineable_pure_child(target)
+                        || by_name.get(target.as_str()).is_some_and(|child| {
+                            crate::components_svg_tint::has_inline_unproved_svg_tint(child, args)
+                        })
+                };
+                if unkept {
+                    if let Some(prop) = guard_prop {
+                        c_guards.insert(prop.to_owned());
+                    } else {
+                        return true;
+                    }
+                }
+                if has_unkept_use(
+                    children,
+                    guard_prop,
+                    shadowed,
+                    c,
+                    file,
+                    keep,
+                    by_name,
+                    inlineable_pure_child,
+                    c_guards,
+                ) {
+                    return true;
+                }
+            }
+            _ => {
+                for (list, binds) in n.scoped_child_lists() {
+                    let mark = shadowed.len();
+                    shadowed.extend(binds.iter());
+                    if has_unkept_use(
+                        list,
+                        guard_prop,
+                        shadowed,
+                        c,
+                        file,
+                        keep,
+                        by_name,
+                        inlineable_pure_child,
+                        c_guards,
+                    ) {
+                        shadowed.truncate(mark);
+                        return true;
+                    }
+                    shadowed.truncate(mark);
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Resolve an action-prop argument expression (`actionName` or `actionName(arg0, arg1, ...)`)
@@ -1442,7 +1633,8 @@ pub(crate) fn is_non_literal_symbol_expr(
 }
 
 /// Whether `value` on a `PropSyntax::Symbol` prop references a prop of `comp_name` that
-/// no `Node::Use` in `file` passes a `"symbol:..."` literal for.
+/// no direct or transitive `Node::Use` in `file` passes a `"symbol:..."` literal for,
+/// respecting lexical shadowing (`for`/`let`/`match`), `state`/`derive` names, and cycles.
 pub(crate) fn no_symbol_literal_in_uses(
     file: &contract_syntax::File,
     comp_name: &str,
@@ -1451,19 +1643,49 @@ pub(crate) fn no_symbol_literal_in_uses(
     let Expr::Ident(prop_name, _) = value else {
         return false;
     };
+    let mut seen: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let mut queue: Vec<(&str, &str)> = vec![(comp_name, prop_name.as_str())];
     let mut saw_use = false;
-    for comp in &file.components {
-        for node in Node::walk(&comp.view) {
-            if let Node::Use { name, args, .. } = node {
-                if name != comp_name {
-                    continue;
+    while let Some((target_comp, target_prop)) = queue.pop() {
+        if !seen.insert((target_comp, target_prop)) {
+            continue;
+        }
+        for comp in &file.components {
+            let mut work: Vec<(&Node, Vec<&str>)> = comp.view.iter().map(|n| (n, Vec::new())).collect();
+            while let Some((node, shadowed)) = work.pop() {
+                if let Node::Use { name, args, .. } = node {
+                    if name == target_comp {
+                        saw_use = true;
+                        if let Some(arg) = args.iter().find(|a| a.name == target_prop) {
+                            if arg.value.walk().any(|e| {
+                                matches!(e, Expr::Str(s, _) if s.starts_with("symbol:"))
+                            }) {
+                                return false;
+                            }
+                            for e in arg.value.walk() {
+                                if let Expr::Ident(caller_prop, _) = e {
+                                    if !shadowed.contains(&caller_prop.as_str())
+                                        && !comp.states.iter().any(|s| s.name == *caller_prop)
+                                        && !comp.derives.iter().any(|d| d.name == *caller_prop)
+                                        && comp.props.iter().any(|p| p.name == *caller_prop)
+                                    {
+                                        queue.push((comp.name.as_str(), caller_prop.as_str()));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                saw_use = true;
-                if let Some(arg) = args.iter().find(|a| a.name == *prop_name) {
-                    if arg.value.walk().any(|e| {
-                        matches!(e, Expr::Str(s, _) if s.starts_with("symbol:"))
-                    }) {
-                        return false;
+                for (kids, binds) in node.scoped_child_lists() {
+                    let next = if binds.is_empty() {
+                        shadowed.clone()
+                    } else {
+                        let mut s = shadowed.clone();
+                        s.extend(binds.iter());
+                        s
+                    };
+                    for kid in kids {
+                        work.push((kid, next.clone()));
                     }
                 }
             }
@@ -1575,14 +1797,141 @@ pub(crate) fn is_numeric_only_sides_expr(
             .all(|name| props.get(name).is_some_and(|ty| **ty == Ty::Number))
 }
 
+/// Whether a `StyleSyntax::Sides` attribute expression is provably a single non-elliptical
+/// value on every reachable branch without reading any arbitrary string parameter.
+/// Rejects free string props, mixed/multi-value lists (`"4px 8px"`), elliptical radii (`/`),
+/// and unknown or too-deep `fn` calls.
+pub(crate) fn is_provable_single_value_sides_expr<'a>(
+    name: &str,
+    value: &'a Expr,
+    file: &'a contract_syntax::File,
+    props: &BTreeMap<&str, &Ty>,
+    derives: &BTreeMap<&str, &'a Expr>,
+) -> bool {
+    use contract_syntax::TemplatePart;
+    use exact_kernel_style::style::sides as box_sides;
+    fn check_atom(name: &str, text: &str) -> bool {
+        if name == "border-radius" && box_sides::elliptical(text) {
+            return false;
+        }
+        box_sides::values(text).len() == 1
+    }
+    fn eval_texts<'a>(
+        e: &'a Expr,
+        file: &'a contract_syntax::File,
+        props: &BTreeMap<&str, &Ty>,
+        derives: &BTreeMap<&str, &'a Expr>,
+        env: &mut Vec<(&'a str, &'a Expr)>,
+        in_fn: bool,
+        depth: u8,
+    ) -> Option<Vec<String>> {
+        const MOST: usize = 64;
+        let join = |a: Vec<String>, b: Vec<String>| -> Option<Vec<String>> {
+            (a.len().checked_mul(b.len())? <= MOST).then(|| {
+                a.iter()
+                    .flat_map(|x| b.iter().map(move |y| format!("{x}{y}")))
+                    .collect()
+            })
+        };
+        let either = |mut a: Vec<String>, b: Vec<String>| -> Option<Vec<String>> {
+            a.extend(b);
+            (a.len() <= MOST).then_some(a)
+        };
+        Some(match crate::values::style_input(e) {
+            Expr::Str(s, _) => vec![s.clone()],
+            Expr::Number(n, _) => vec![format!("{n}")],
+            Expr::Some(inner, _) => eval_texts(inner, file, props, derives, env, in_fn, depth)?,
+            Expr::Template(parts, _) => {
+                let mut out = vec![String::new()];
+                for p in parts {
+                    let part = match p {
+                        TemplatePart::Text(t) => vec![t.clone()],
+                        TemplatePart::Expr(inner) => {
+                            eval_texts(inner, file, props, derives, env, in_fn, depth)?
+                        }
+                    };
+                    out = join(out, part)?;
+                }
+                out
+            }
+            Expr::Binary(contract_syntax::BinOp::Add, l, r, _) => join(
+                eval_texts(l, file, props, derives, env, in_fn, depth)?,
+                eval_texts(r, file, props, derives, env, in_fn, depth)?,
+            )?,
+            Expr::Ternary(_, yes, no, _) => either(
+                eval_texts(yes, file, props, derives, env, in_fn, depth)?,
+                eval_texts(no, file, props, derives, env, in_fn, depth)?,
+            )?,
+            Expr::Match { some, none, .. } => either(
+                eval_texts(some, file, props, derives, env, in_fn, depth)?,
+                eval_texts(none, file, props, derives, env, in_fn, depth)?,
+            )?,
+            Expr::Let {
+                name,
+                value,
+                body,
+                ..
+            } => {
+                env.push((name.as_str(), value));
+                let out = eval_texts(body, file, props, derives, env, in_fn, depth);
+                env.pop();
+                out?
+            }
+            Expr::Ident(id, _) => {
+                if let Some(&(_, bound)) = env.iter().rev().find(|(n, _)| *n == id.as_str()) {
+                    eval_texts(bound, file, props, derives, env, in_fn, depth)?
+                } else if !in_fn {
+                    if let Some(&derive) = derives.get(id.as_str()) {
+                        if depth >= 8 {
+                            return None;
+                        }
+                        eval_texts(derive, file, props, derives, env, false, depth + 1)?
+                    } else if matches!(props.get(id.as_str()), Some(Ty::Number)) {
+                        vec!["0".into()]
+                    } else {
+                        // Arbitrary string or non-numeric prop cannot be proven single-value.
+                        return None;
+                    }
+                } else {
+                    // Inside a `fn`, a parameter flowing directly into the result could carry
+                    // arbitrary whitespace or `/`. Only numeric parameters are safe atoms.
+                    return None;
+                }
+            }
+            Expr::Call(f, _, _) => {
+                let decl = file.fns.iter().find(|d| d.name == *f)?;
+                if depth >= 8 {
+                    return None;
+                }
+                // If the `fn` returns a number, it formats as one token without whitespace.
+                if matches!(decl.ret, contract_syntax::TypeExpr::Named(ref t, _) if t == "number") {
+                    vec!["0".into()]
+                } else {
+                    eval_texts(&decl.body, file, props, derives, &mut Vec::new(), true, depth + 1)?
+                }
+            }
+            _ => return None,
+        })
+    }
+    let Some(texts) = eval_texts(value, file, props, derives, &mut Vec::new(), false, 0) else {
+        return false;
+    };
+    !texts.is_empty() && texts.iter().all(|t| check_atom(name, t))
+}
+
 pub(crate) fn style_results(value: &Expr) -> impl Iterator<Item = &Expr> {
-    scoped_style_results(value).map(|(result, _)| result)
+    static EMPTY: std::sync::LazyLock<BTreeSet<&'static str>> =
+        std::sync::LazyLock::new(BTreeSet::new);
+    scoped_style_results(value, &EMPTY).map(|(result, _)| result)
 }
 
 /// Only the result arms supply a style value. Keep their local bindings
 /// separate from props and derives with the same name.
-fn scoped_style_results(value: &Expr) -> impl Iterator<Item = (&Expr, Vec<&str>)> {
-    let mut pending = vec![(value, Vec::new())];
+pub(crate) fn scoped_style_results<'a, 'b>(
+    value: &'a Expr,
+    number_opt_props: &'b BTreeSet<&'b str>,
+) -> impl Iterator<Item = (&'a Expr, Vec<(&'a str, Option<&'a str>)>)> + use<'a, 'b> {
+    let mut pending = vec![(value, Vec::<(&'a str, Option<&'a str>)>::new())];
     std::iter::from_fn(move || {
         while let Some((value, mut bound)) = pending.pop() {
             match value {
@@ -1591,15 +1940,43 @@ fn scoped_style_results(value: &Expr) -> impl Iterator<Item = (&Expr, Vec<&str>)
                     pending.push((yes, bound));
                 }
                 Expr::Match {
-                    var, some, none, ..
+                    subject, var, some, none, ..
                 } => {
                     pending.push((none, bound.clone()));
-                    bound.push(var.as_str());
+                    let mut s = subject.as_ref();
+                    while let Expr::Typed(inner, ..) = s {
+                        s = inner;
+                    }
+                    // Record the source `Option<number>` prop when matching one so callers
+                    // know the arm depends on an `Option<number>` prop rather than treating
+                    // the local binder as an unknown name.
+                    let opt_prop = match s {
+                        Expr::Ident(name, _)
+                            if number_opt_props.contains(name.as_str())
+                                && !bound.iter().any(|&(b, _)| b == name.as_str()) =>
+                        {
+                            Some(name.as_str())
+                        }
+                        _ => None,
+                    };
+                    bound.push((var.as_str(), opt_prop));
                     pending.push((some, bound));
                 }
+                Expr::EnumMatch { arms, .. } => {
+                    for arm in arms.iter().rev() {
+                        let mut arm_bound = bound.clone();
+                        if let contract_syntax::MatchPattern::Variant { bindings, .. } = &arm.pattern {
+                            arm_bound.extend(bindings.iter().map(|b| (b.as_str(), None)));
+                        }
+                        pending.push((&arm.body, arm_bound));
+                    }
+                }
                 Expr::Let { name, body, .. } => {
-                    bound.push(name.as_str());
+                    bound.push((name.as_str(), None));
                     pending.push((body, bound));
+                }
+                Expr::Typed(inner, _, _) => {
+                    pending.push((inner, bound));
                 }
                 _ => return Some((value, bound)),
             }
@@ -1611,31 +1988,138 @@ fn scoped_style_results(value: &Expr) -> impl Iterator<Item = (&Expr, Vec<&str>)
 pub(crate) fn style_prop_reads<'a>(
     value: &'a Expr,
     derives: &BTreeMap<&str, &'a Expr>,
+    fns: &BTreeMap<&str, &'a contract_syntax::FnDecl>,
+    props: &BTreeMap<&str, &Ty>,
 ) -> Option<BTreeSet<&'a str>> {
-    let mut names = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    let mut pending = vec![value];
-    while let Some(value) = pending.pop() {
-        for (result, bound) in scoped_style_results(value) {
-            for operand in result.walk() {
-                let Expr::Ident(name, _) = operand else {
-                    continue;
-                };
-                // A matched payload can carry a caller's string. Web publication
-                // needs the call to resolve its possible colors.
-                if bound.contains(&name.as_str()) {
-                    return None;
-                }
-                if let Some(&derive) = derives.get(name.as_str()) {
-                    if seen.insert(name.as_str()) {
-                        pending.push(derive);
+    const MAX_FN_DEPTH: usize = 8;
+    let scalar_opt_props: BTreeSet<&str> = props
+        .iter()
+        .filter_map(|(&name, ty)| {
+            matches!(ty, Ty::Option(inner) if matches!(**inner, Ty::Number | Ty::String))
+                .then_some(name)
+        })
+        .collect();
+    fn visit<'a>(
+        expr: &'a Expr,
+        derives: &BTreeMap<&str, &'a Expr>,
+        fns: &BTreeMap<&str, &'a contract_syntax::FnDecl>,
+        number_opt_props: &BTreeSet<&str>,
+        param_env: Option<&BTreeMap<&str, &'a Expr>>,
+        seen_derives: &mut BTreeSet<&'a str>,
+        names: &mut BTreeSet<&'a str>,
+        depth: usize,
+    ) -> Option<()> {
+        for (result, bound) in scoped_style_results(expr, number_opt_props) {
+            let mut stack = vec![result];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    Expr::Call(fn_name, args, _) if fns.contains_key(fn_name.as_str()) => {
+                        let decl = fns[fn_name.as_str()];
+                        if depth >= MAX_FN_DEPTH || decl.params.len() != args.len() {
+                            return None;
+                        }
+                        let mut next_env: BTreeMap<&str, &'a Expr> = BTreeMap::new();
+                        let mut fn_opt_props: BTreeSet<&str> = BTreeSet::new();
+                        let mut mapped_ok = true;
+                        for (p, arg) in decl.params.iter().zip(args.iter()) {
+                            let mapped = if let Some(env) = param_env {
+                                match arg {
+                                    Expr::Ident(id, _) if env.contains_key(id.as_str()) => {
+                                        env[id.as_str()]
+                                    }
+                                    Expr::Number(..)
+                                    | Expr::Str(..)
+                                    | Expr::Bool(..)
+                                    | Expr::None(..) => arg,
+                                    _ => {
+                                        mapped_ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                arg
+                            };
+                            let mut stripped = mapped;
+                            while let Expr::Typed(inner, ..) = stripped {
+                                stripped = inner;
+                            }
+                            if let Expr::Ident(prop_name, _) = stripped {
+                                if !bound.iter().any(|&(b, _)| b == prop_name.as_str())
+                                    && number_opt_props.contains(prop_name.as_str())
+                                {
+                                    fn_opt_props.insert(p.name.as_str());
+                                }
+                            }
+                            next_env.insert(p.name.as_str(), mapped);
+                        }
+                        let body_ok = mapped_ok
+                            && visit(
+                                &decl.body,
+                                derives,
+                                fns,
+                                &fn_opt_props,
+                                Some(&next_env),
+                                seen_derives,
+                                names,
+                                depth + 1,
+                            )
+                            .is_some();
+                        if !body_ok {
+                            // Fallback for pure `-> number` fns whose body uses a match payload
+                            // (e.g. `skeletonNum(s)` matching `parseNumber(s)`): cannot leak an
+                            // unvalidated string, so record the props its arguments read.
+                            if matches!(&decl.ret, contract_syntax::TypeExpr::Named(t, _) if t == "number") {
+                                for arg in args {
+                                    visit(arg, derives, fns, number_opt_props, param_env, seen_derives, names, depth + 1)?;
+                                }
+                            } else {
+                                return None;
+                            }
+                        }
                     }
-                } else {
-                    names.insert(name.as_str());
+                    Expr::Ident(name, _) => {
+                        // A matched payload can carry a caller's string. Web publication
+                        // needs the call to resolve its possible colors.
+                        if let Some(&(_, opt_prop)) = bound.iter().rev().find(|&&(b, _)| b == name.as_str()) {
+                            if let Some(prop) = opt_prop {
+                                if let Some(env) = param_env {
+                                    let arg = env.get(prop).copied()?;
+                                    visit(arg, derives, fns, number_opt_props, None, seen_derives, names, depth + 1)?;
+                                } else {
+                                    names.insert(prop);
+                                }
+                                continue;
+                            } else {
+                                return None;
+                            }
+                        }
+                        if let Some(env) = param_env {
+                            let arg = env.get(name.as_str()).copied()?;
+                            visit(arg, derives, fns, number_opt_props, None, seen_derives, names, depth + 1)?;
+                        } else if let Some(&derive) = derives.get(name.as_str()) {
+                            if seen_derives.insert(name.as_str()) {
+                                visit(derive, derives, fns, number_opt_props, None, seen_derives, names, depth)?;
+                            }
+                        } else {
+                            names.insert(name.as_str());
+                        }
+                    }
+                    Expr::Ternary(..) | Expr::Match { .. } | Expr::EnumMatch { .. } | Expr::Let { .. } => {
+                        visit(cur, derives, fns, number_opt_props, param_env, seen_derives, names, depth)?;
+                    }
+                    other => {
+                        for child in other.operands() {
+                            stack.push(child);
+                        }
+                    }
                 }
             }
         }
+        Some(())
     }
+    let mut names = BTreeSet::new();
+    let mut seen_derives = BTreeSet::new();
+    visit(value, derives, fns, &scalar_opt_props, None, &mut seen_derives, &mut names, 0)?;
     Some(names)
 }
 

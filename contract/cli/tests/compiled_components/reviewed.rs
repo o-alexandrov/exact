@@ -632,7 +632,15 @@ component Editor(key: string, submit: action()):
     button "Save" testId=key press=save aria-pressed=opened
 "#;
         let (compiled, inline) = accepted(source);
-        assert_eq!(compiled.component_defs.len(), 1, "the badges share a body");
+        // Both `Badge` and `Editor` (using `CallActionProp` for `submit()`) compile once;
+        // verify each caller's distinct captured types (`(number, string)`, `number`, `string`)
+        // dispatch cleanly alongside a genuinely lifted (unshareable `provide:`) editor.
+        let defs: Vec<_> = compiled
+            .component_defs
+            .iter()
+            .map(|d| compiled.str(d.name))
+            .collect();
+        assert_eq!(defs, ["Badge", "Editor"], "Badge and Editor each share a body");
         for plan in [compiled, inline] {
             let mut runner = boot(plan.redecode().unwrap()).unwrap();
             for (id, expected) in [
@@ -652,6 +660,40 @@ component Editor(key: string, submit: action()):
                 assert!(
                     matches!(text, Some(PropValue::Str(s)) if s.as_str() == expected),
                     "{id}: {text:?}"
+                );
+            }
+        }
+        // Negative case: an editor whose action MUST be lifted into `App` (`provide:` prevents
+        // framing) keeps each caller's distinct captured types while `Badge` still shares 1 body.
+        let lifted_src = source.replace(
+            "component Editor(key: string, submit: action()):\n  state opened = false\n",
+            "component Editor(key: string, submit: action()):\n  state opened = false\n  provide:\n    editorOpen = opened\n",
+        );
+        let (lifted_compiled, lifted_inline) = accepted(&lifted_src);
+        assert_eq!(
+            lifted_compiled.component_defs.len(),
+            1,
+            "only Badge shares a body when Editor lifts its actions"
+        );
+        for plan in [lifted_compiled, lifted_inline] {
+            let mut runner = boot(plan.redecode().unwrap()).unwrap();
+            for (id, expected) in [
+                ("pair", "9 items"),
+                ("word", "ready"),
+                ("number", "count 7"),
+            ] {
+                let button = find_by_test_id(&runner, id).unwrap();
+                runner.dispatch(button, Event::Press).unwrap();
+                let result = find_by_test_id(&runner, "result").unwrap();
+                let text = runner
+                    .kernel()
+                    .node(result)
+                    .unwrap()
+                    .props
+                    .get(PropId::Text);
+                assert!(
+                    matches!(text, Some(PropValue::Str(s)) if s.as_str() == expected),
+                    "lifted {id}: {text:?}"
                 );
             }
         }
@@ -701,11 +743,72 @@ component Editor(key: string, submit: action()):
         assert_eq!(plan.component_defs.len(), 1);
         assert_eq!(targets(&plan), ["Badge", "Badge"]);
 
-        for parent in ["column a11y-merge=true", "button"] {
-            let mixed = src.replace("column popover=\"manual\"", parent);
-            let plan = contract::compile_at_tier(&mixed, contract::ComponentTier::Frames).unwrap();
-            assert!(plan.component_uses.is_empty(), "{parent}");
-        }
+        // `a11y-merge=true` conflicts with plain `Badge` at the same `(span, popover_child)`
+        // key (so lowering cannot disambiguate `site_contexts`) and keeps all uses inline.
+        let merged = src.replace("column popover=\"manual\"", "column a11y-merge=true");
+        let merged_plan = contract::compile_at_tier(&merged, contract::ComponentTier::Frames).unwrap();
+        assert!(merged_plan.component_uses.is_empty(), "column a11y-merge=true");
+
+        // Under a native `button`, exact interned call-chain filtering (`CallChainInterner`)
+        // keeps only the 2 tainted `Pair` uses inside `button` inline while still sharing
+        // the 2 clean `Badge` uses outside `button`, with exact runtime flip parity.
+        let under_button = src.replace("column popover=\"manual\"", "button");
+        let btn_plan = contract::compile_at_tier(&under_button, contract::ComponentTier::Frames).unwrap();
+        assert_eq!(targets(&btn_plan), ["Badge", "Badge"], "button");
+        let btn_inline = contract::compile_inline(&under_button).unwrap();
+        let tests = contract_syntax::parse(&under_button).unwrap().tests;
+        let outcomes = (Outcome::Accepted(btn_plan), Outcome::Accepted(btn_inline));
+        compare("one-use under button", outcomes, &tests).unwrap();
+
+        // Warm `CompileSession` and selected/target compilation preserve dead-arm diagnostics
+        // in the unpruned pass while keeping published pruned plans identical.
+        let dir = std::env::temp_dir().join(format!("exact-unpruned-diag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("app.contract");
+        std::fs::write(&entry, &hidden).unwrap();
+        let mut session = contract::CompileSession::new();
+        let (warm1, map1) = session.compile_path_mapped(&entry).unwrap();
+        assert_eq!(
+            targets(&map1.unpruned().unwrap().0),
+            ["Badge", "Badge", "Badge$pop", "Badge$pop"],
+            "cold session unpruned"
+        );
+        assert_eq!(targets(&warm1), ["Badge$pop", "Badge$pop"], "cold session pruned");
+        // Second compile in the same warm session reuses cache with identical unpruned & pruned targets.
+        let (warm2, map2) = session.compile_path_mapped(&entry).unwrap();
+        assert_eq!(
+            targets(&map2.unpruned().unwrap().0),
+            ["Badge", "Badge", "Badge$pop", "Badge$pop"],
+            "warm session unpruned"
+        );
+        assert_eq!(targets(&warm2), ["Badge$pop", "Badge$pop"], "warm session pruned");
+        // Dead-arm refusal (unnamed control inside `Pair(on=false)`) is still reported on both
+        // cold and warm `CompileSession` compiles and on `compile_path_for_build` (selected path).
+        let dead_refusal = hidden.replace(
+            "text value testId=value",
+            "button \"\" press=noop",
+        ).replace(
+            "component Badge:\n  props:\n    value: string\n",
+            "component Badge:\n  props:\n    value: string\n  action noop:\n    let _ = 0\n",
+        );
+        std::fs::write(&entry, &dead_refusal).unwrap();
+        let err_warm = session.compile_path_mapped(&entry).err().expect("warm dead-arm refusal");
+        assert_eq!(err_warm.id, "lower-control-unnamed", "warm dead-arm diagnostic id");
+        let mut build_session = contract::CompileSession::new();
+        let advised = build_session
+            .compile_path_for_build(&entry, contract_lower::Profile::default(), None)
+            .unwrap();
+        let build_errs = advised
+            .compiled
+            .0
+            .err()
+            .expect("selected/build dead-arm refusal");
+        assert!(
+            build_errs.iter().any(|d| d.id == "lower-control-unnamed"),
+            "selected/build must preserve dead-arm diagnostic: {build_errs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

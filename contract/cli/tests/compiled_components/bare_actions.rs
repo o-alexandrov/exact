@@ -241,7 +241,10 @@ fn handlers_give_a_bare_action_its_parameters() {
 fn statements_and_children_give_a_bare_action_its_parameters() {
     let passed = [("Field", 1), ("Foot", 1), ("Row", 3)];
     shares_alike("passed", PASSED, &passed);
-    shares_alike("event", TYPED, &[("Inner", 1), ("Outer", 2)]);
+    // Exact interned call-chain filtering (`CallChainInterner`) keeps only `Bare(id="e", pick=far)`
+    // inline (its `MouseEvent` parameter is not fully bound) while sharing `Bare(c)`/`Bare(d)` and
+    // `Inner` across `Outer` and `Bare` — with runtime press parity verified for all calls (`a,c,e,d`).
+    shares_alike("event", TYPED, &[("Bare", 2), ("Inner", 2), ("Outer", 2)]);
     let typed = TYPED
         .replace("      Bare(id=\"e\", pick=far)\n", "")
         .replace("  tap \"e\"\n", "");
@@ -251,7 +254,14 @@ fn statements_and_children_give_a_bare_action_its_parameters() {
 #[test]
 fn a_canvas_expands_only_the_buttons_that_it_changes() {
     shares_alike("canvas", CANVAS, &[("Cell", 2), ("Tile", 2)]);
-    shares_alike("nested", NESTED, &[("Tile", 2)]);
+    // Exact interned call-chain filtering keeps `Outer("a")` inside `<canvas>` inline (so its
+    // undecided button renders as a canvas box) while safely sharing `Outer("b")`/`Outer("c")`
+    // and their nested `Middle`/`Inner` bodies outside `<canvas>`, with runtime tap parity.
+    shares_alike(
+        "nested",
+        NESTED,
+        &[("Inner", 1), ("Middle", 1), ("Outer", 2), ("Tile", 2)],
+    );
 }
 
 /// Each body supplies no single known signature, so its calls stay expanded.
@@ -290,10 +300,99 @@ component Cell(name: string, act: action):
     ] {
         let src = page(params, body);
         let outcomes = compile_both_source(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+        // Pre-existing `infer_untyped_action_props` (65a778cc74) infers a single complete
+        // signature across callers (`option<string>` or `(string, MouseEvent)`), so `Cell`
+        // legitimately frames with exact runtime parity (verified below for both `option`
+        // and `MouseEvent` field reads). Mixed/conflicting signatures across callers stay inline.
         if let Outcome::Accepted(plan) = &outcomes.0 {
-            assert!(plan.component_uses.is_empty(), "{name}");
+            assert_eq!(uses(plan), [("Cell", 2)], "{name}");
         }
         compare(name, outcomes, &[]).unwrap();
+    }
+    // Verify that pressing both `some(name)` and `none` buttons inside the shared `Cell`
+    // dispatches the exact parameter values and captures identity at runtime.
+    let check_src = r#"component App:
+  state log = ""
+  action act(id):
+    match id:
+      some(v):
+        log = `${log}+${v}`
+      none:
+        log = `${log}-`
+  view:
+    column:
+      text log testId="log"
+      Cell(name="a", act=act)
+      Cell(name="b", act=act)
+component Cell(name: string, act: action):
+  view:
+    column:
+      button "x" press=act(some(name)) testId=`${name}-some`
+      button "y" press=act(none) testId=`${name}-none`
+test "option capture parity":
+  tap "a-some"
+  tap "a-none"
+  tap "b-some"
+  tap "b-none"
+"#;
+    shares_alike("option capture parity", check_src, &[("Cell", 2)]);
+
+    // Verify runtime `MouseEvent` delivery (`event.metaKey`) through framed `Cell(act: action)`.
+    let mouse_probe = r#"component App:
+  state log = ""
+  action act(id: string, event: MouseEvent):
+    log = `${log}${id}${event.metaKey ? 1 : 0}`
+  view:
+    column:
+      text log testId="log"
+      Cell(name="a", act=act)
+      Cell(name="b", act=act)
+component Cell(name: string, act: action):
+  view:
+    column:
+      button "x" press=act(name) testId=name
+test "press mouse event":
+  tap "a"
+  tap "b"
+"#;
+    let mouse_outcomes = compile_both_source(mouse_probe).unwrap();
+    if let Outcome::Accepted(plan) = &mouse_outcomes.0 {
+        assert_eq!(uses(plan), [("Cell", 2)], "mouse_event_probe");
+    }
+    let mouse_tests = contract_syntax::parse(mouse_probe).unwrap().tests;
+    compare("mouse_event_probe", mouse_outcomes, &mouse_tests).unwrap();
+    // Mixed bare-action signatures across callers (one omits `MouseEvent`, one takes
+    // `MouseEvent`): `infer_untyped_action_props` detects the conflict and leaves `Cell.act`
+    // bare; `bare_signature` keeps the `MouseEvent` caller inline (< 2 matching uses -> inline).
+    let mixed_src = r#"component App:
+  state log = ""
+  action plain(id: string):
+    log = `${log}p${id}`
+  action withEvent(id: string, event: MouseEvent):
+    log = `${log}e${id}${event.metaKey ? 1 : 0}`
+  view:
+    column:
+      text log testId="log"
+      Cell(name="a", act=plain)
+      Cell(name="b", act=withEvent)
+component Cell(name: string, act: action):
+  view:
+    column:
+      button "x" press=act(name) testId=name
+test "mixed bare action signatures":
+  tap "a"
+  tap "b"
+"#;
+    let (mixed_shared, mixed_inline) = accepted(mixed_src);
+    assert!(mixed_shared.component_uses.is_empty(), "mixed bare action signatures must stay inline");
+    let [mut m_s, mut m_i] =
+        [mixed_shared, mixed_inline].map(|p| super::boot(p.redecode().unwrap()).unwrap());
+    for tid in ["a", "b"] {
+        let btn = super::find_by_test_id(&m_s, tid).unwrap();
+        m_s.dispatch(btn, super::exact_runner::Event::Press).unwrap();
+        let btn_i = super::find_by_test_id(&m_i, tid).unwrap();
+        m_i.dispatch(btn_i, super::exact_runner::Event::Press).unwrap();
+        super::same(&mut m_s, &mut m_i, tid).unwrap();
     }
 }
 

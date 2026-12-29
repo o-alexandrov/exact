@@ -30,6 +30,7 @@ pub(crate) struct LoweredKey {
     pub(crate) tier: contract_lower::ComponentTier,
     pub(crate) host: Option<String>,
     pub(crate) web_target: bool,
+    pub(crate) web_mounted_references: bool,
     pub(crate) declared_views: std::collections::BTreeMap<String, contract_lower::DeclaredView>,
     // contract-const-eval folds platform constants for this target.
     pub(crate) target_platform: Option<String>,
@@ -101,6 +102,8 @@ pub struct SessionCache {
     pub(crate) last_framed: std::collections::BTreeSet<String>,
     /// Candidate component names dropped by the previous dev compile's framing fixpoint, with their previous AST and total use count.
     pub(crate) last_admit_dropped: std::collections::BTreeMap<String, (contract_syntax::Component, usize)>,
+    /// `web_mounted_references` setting of the compile that populated `last_admit_dropped`.
+    pub(crate) last_admit_mounted_refs: bool,
     /// Resolved `use` specifiers cached across dev rebuilds, validated by `(len, mtime)` of target and consulted manifests.
     pub(crate) resolved_uses: HashMap<
         (PathBuf, PathBuf, String, crate::resolve::Origin, bool),
@@ -146,6 +149,7 @@ impl SessionCache {
         self.lowered = None;
         self.last_framed.clear();
         self.last_admit_dropped.clear();
+        self.last_admit_mounted_refs = false;
         self.resolved_uses.clear();
     }
 

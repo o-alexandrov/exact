@@ -1248,6 +1248,11 @@ fn compile_file_as_shared<'a>(
 ) -> Result<(LoweredPlan, Option<contract_lower::Sites>), Vec<CompileError>> {
     // Every arm of the whole program is checked, those for the web too.
     let web_target = web_target || cx.selected.is_some();
+    // Only explicit web builds (`host == Some("web")`) with manifest `web_mounted_references: true`
+    // may rely on browser mounted-reference resolution; native, portable, and whole-app compiles
+    // keep `web_mounted_references = false`.
+    let web_mounted_references = host == Some("web")
+        && manifest.is_some_and(|m| m["web_mounted_references"] == true);
     let mapped = capture.is_mapped();
     // Each pass runs on what the one before it accepted, and reports all of
     // its own refusals.
@@ -1285,6 +1290,7 @@ fn compile_file_as_shared<'a>(
         tier,
         host: host.map(str::to_owned),
         web_target,
+        web_mounted_references,
         declared_views: declared_views.clone(),
         target_platform: cx.target_platform.clone(),
     });
@@ -1337,7 +1343,12 @@ fn compile_file_as_shared<'a>(
                 res
             } else {
                 let dev_hint = matches!(capture, CaptureSites::Publication { omissions: true })
-                    .then(|| cx.cache.as_deref().map(|c| c.last_framed.clone()))
+                    .then(|| {
+                        cx.cache
+                            .as_deref()
+                            .filter(|c| c.last_admit_mounted_refs == web_mounted_references)
+                            .map(|c| c.last_framed.clone())
+                    })
                     .flatten()
                     .filter(|s| !s.is_empty());
                 if let Some(hint) = dev_hint {
@@ -1413,6 +1424,7 @@ fn compile_file_as_shared<'a>(
         android_target: host == Some("android"),
         ios_target: host == Some("ios"),
         web_target,
+        web_mounted_references,
         reserved_routes: None,
         declared_views: declared_views.clone(),
         stop: cx.retention.as_ref().map(|r| r.stop),
@@ -1427,6 +1439,9 @@ fn compile_file_as_shared<'a>(
             .then(|| {
                 cx.cache.as_deref().map(|cache| {
                     let mut hint = std::collections::BTreeSet::new();
+                    if cache.last_admit_mounted_refs != web_mounted_references {
+                        return hint;
+                    }
                     for (name, (prev_comp, prev_uses)) in &cache.last_admit_dropped {
                         if file.components.iter().any(|c| c.name == *name && c == prev_comp)
                             && count_component_uses(file, name) == *prev_uses
@@ -1569,6 +1584,7 @@ fn compile_file_as_shared<'a>(
     if let (Some(key), Ok((LoweredPlan::Ordinary(plan), sites))) = (cache_key, &result) {
         if let (Some(cache), Some(reads)) = (cx.cache.as_deref_mut(), captured.reads.take()) {
             cache.last_framed = std::mem::take(&mut captured.fully_framed);
+            cache.last_admit_mounted_refs = web_mounted_references;
             cache.last_admit_dropped = std::mem::take(&mut captured.admit_dropped)
                 .into_iter()
                 .filter_map(|name| {

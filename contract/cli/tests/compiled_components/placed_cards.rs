@@ -1,7 +1,7 @@
 //! Cards that hold a copy of a child that reads the viewport, and cards in a `dialog`.
 
 use super::bare_actions::{shares_alike, uses};
-use super::{accepted, boot, find_by_test_id, same};
+use super::{accepted, boot, find_by_test_id, same, snap_tree};
 use exact_runner::Event;
 
 use super::exact_runner;
@@ -261,6 +261,34 @@ component App:
         let (plan, _) = accepted(&page("aria-labelledby", "b", calls, body));
         assert!(plan.component_uses.is_empty(), "{name}: {:?}", uses(&plan));
     }
+}
+
+#[test]
+fn tied_component_calling_authored_bare_action_in_statement_preserves_external_id_target() {
+    // Pin regression where `infer_untyped_action_props` (65a778cc74) upgraded `pick: action`
+    // to `Ty::Action(Some([string]))`, bypassing `bare_signature`'s `!tied` guard and breaking
+    // web `aria-labelledby="b"` resolution (`web.static-required`).
+    let src = r#"component App:
+  state log = ""
+  action pick(id: string):
+    log = `${log}${id}`
+  view:
+    column:
+      text log
+      column role="region" aria-labelledby="b":
+        text "region"
+      Box(id="a", pick=pick)
+      Box(id="b", pick=pick)
+component Box(id: string, pick: action):
+  action go:
+    pick(id)
+  view:
+    column:
+      text id id=id
+      button press=go testId=id appearance="none":
+        text "go"
+"#;
+    shares_alike("tied bare action statement", src, &[]);
 }
 
 /// A native sheet that holds one `scroll` is a flex column, also when a component draws it.
@@ -553,4 +581,164 @@ fn a_list_that_reads_its_rows_keeps_them_inline() {
     ] {
         shares_alike(list, &page(list, ""), &[("Row", 2)]);
     }
+
+#[test]
+fn web_mounted_references_admits_plain_dialog_ids_while_preserving_default_native_commandfor_alertdialog_and_cache() {
+    // Models form fields (`id=testId`) inside `<dialog>` when an unrelated component has an
+    // external `ID_REFS` (`popovertarget`), plus a `commandfor` child, an `alertdialog`, and
+    // an external-reference component (`aria-controls`) inside the dialog.
+    let source = r#"component App:
+  view:
+    column:
+      Shell(helper="outside"):
+        input id="f0" aria-label="f0"
+      dialog id="edit" aria-label="Edit":
+        column:
+          Shell(helper="d1"):
+            input id="f1" aria-label="f1"
+          Shell(helper="d2"):
+            input id="f2" aria-label="f2"
+          Shell(helper="cmd"):
+            button "Close" commandfor="edit" command="close" appearance="none"
+          ComboInput(id="c1")
+          ComboInput(id="c2")
+      dialog id="sure" role="alertdialog" aria-label="Sure?":
+        Line(label="alert")
+        button "No" commandfor="sure" command="close"
+      button "Menu" popovertarget="m" appearance="none"
+      column id="m" popover="auto":
+        text "item"
+      Line(label="l1")
+      Line(label="l2")
+component Shell(helper: string):
+  slot
+  view:
+    column width="100%":
+      children
+      if helper != "":
+        text helper
+component ComboInput(id: string):
+  view:
+    input id=id aria-label=id aria-controls=`${id}-menu`
+component Line(label: string):
+  view:
+    text label
+"#;
+    let file = contract_syntax::parse(source).unwrap();
+    let checked = contract_types::check(&file, contract_lower::is_module_tag).unwrap();
+    let analysis = contract_analyze::check(&checked).unwrap();
+    let inline = contract_lower::lower_inline(&checked, &analysis, None).unwrap();
+    let lower_with = |web_target: bool, mounted_refs: bool, hint: std::collections::BTreeSet<String>| {
+        let mut opts = contract_lower::LowerOptions::default();
+        opts.web_target = web_target;
+        opts.web_mounted_references = mounted_refs;
+        opts.admit_dropped_hint = hint;
+        let mut cap = contract_lower::LowerCapture::default();
+        let (plan, _) = contract_lower::lower_all_with_options(
+            &checked,
+            &analysis,
+            None,
+            false,
+            contract_lower::Profile::default(),
+            None,
+            contract_lower::ComponentTier::Frames,
+            opts,
+            Some(&mut cap),
+        )
+        .unwrap();
+        (plan, cap)
+    };
+
+    // 1. Default / disabled (web_target=true, web_mounted_references=false): only the outside
+    //    Shell is clean (< 2 uses) -> 0 framed uses. Native/whole-target (web_target=false,
+    //    web_mounted_references=true) must also keep 0 framed uses.
+    let (off_plan, off_cap) = lower_with(true, false, Default::default());
+    assert_eq!(uses(&off_plan), [("Line", 2)], "disabled mounted_refs keeps dialog ids and alertdialog inline");
+    let (native_plan, _) = lower_with(false, true, Default::default());
+    assert_eq!(uses(&native_plan), [("Line", 2)], "non-web target ignores web_mounted_references");
+
+    // 2. Explicitly enabled on web (web_target=true, web_mounted_references=true):
+    //    Shell frames its 3 plain-id uses (outside + d1 + d2) while keeping the `commandfor`
+    //    slot use and `alertdialog` use inline, and keeping `ComboInput` (external `aria-controls`)
+    //    inline inside the dialog.
+    let (on_plan, _) = lower_with(true, true, Default::default());
+    assert_eq!(uses(&on_plan), [("Line", 2), ("Shell", 3)]);
+    assert_ne!(off_plan.encode(), on_plan.encode());
+    let [t_on, t_inline] =
+        [&on_plan, &inline].map(|p| snap_tree(&boot(p.redecode().unwrap()).unwrap()));
+    assert_eq!(t_on, t_inline, "mounted-refs framed tree matches inline");
+
+    // 3. SessionCache option switch (off -> on -> off) via `CompileSession`: cache identity
+    //    and `last_admit_dropped` must invalidate when `web_mounted_references` toggles.
+    let dir = std::env::temp_dir().join(format!("exact-mounted-refs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let entry = dir.join("app.contract");
+    std::fs::write(&entry, source).unwrap();
+    let manifest_path = dir.join("app.json");
+    let write_manifest = |mounted: bool| {
+        std::fs::write(
+            &manifest_path,
+            format!(
+                r#"{{"name":"Test","app":{{"id":"dev.exact.test","name":"Test"}},"web_mounted_references":{mounted}}}"#
+            ),
+        )
+        .unwrap();
+    };
+    let mut session = contract::CompileSession::for_target(Some("web"));
+    write_manifest(false);
+    let (p_off_1, _) = session.compile_path_mapped_with_omissions(&entry, true).unwrap();
+    assert_eq!(uses(&p_off_1), [("Line", 2)], "session off");
+    write_manifest(true);
+    let (p_on_1, _) = session.compile_path_mapped_with_omissions(&entry, true).unwrap();
+    assert_eq!(uses(&p_on_1), [("Line", 2), ("Shell", 3)], "session switched off -> on invalidates cache and hint");
+    write_manifest(false);
+    let (p_off_2, _) = session.compile_path_mapped_with_omissions(&entry, true).unwrap();
+    assert_eq!(uses(&p_off_2), [("Line", 2)], "session switched on -> off invalidates cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = off_cap;
+
+    // 4. Refusal provenance parity inside a mounted-refs dialog: invalid SVG tint inside
+    //    the dialog reports the exact same error id and span as inline.
+    let bad_src = r##"component App:
+  view:
+    column:
+      dialog id="d" aria-label="D":
+        column:
+          Shell(c="#112233", id="a")
+          Shell(c="not-a-color", id="b")
+      button "M" popovertarget="m" appearance="none"
+      column id="m" popover="auto":
+        text "x"
+component Shell(c: string, id: string):
+  view:
+    column id=id:
+      svg width=16 height=16 viewBox="0 0 24 24" color=c:
+        path d="M2 2h20v20H2z" fill="currentColor"
+"##;
+    let bad_file = contract_syntax::parse(bad_src).unwrap();
+    let bad_checked = contract_types::check(&bad_file, contract_lower::is_module_tag).unwrap();
+    let bad_analysis = contract_analyze::check(&bad_checked).unwrap();
+    let mut bad_opts = contract_lower::LowerOptions::default();
+    bad_opts.web_target = true;
+    bad_opts.web_mounted_references = true;
+    let f_err = contract_lower::lower_all_with_options(
+        &bad_checked,
+        &bad_analysis,
+        None,
+        false,
+        contract_lower::Profile::default(),
+        None,
+        contract_lower::ComponentTier::Frames,
+        bad_opts,
+        None,
+    )
+    .expect_err("framed must refuse invalid tint")
+    .into_iter()
+    .next()
+    .unwrap();
+    let i_err = contract_lower::lower_inline(&bad_checked, &bad_analysis, None)
+        .expect_err("inline must refuse invalid tint");
+    assert_eq!(f_err.id, i_err.id);
+    assert_eq!(f_err.span, i_err.span);
 }

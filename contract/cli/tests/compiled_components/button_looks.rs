@@ -370,3 +370,65 @@ component Card(big: bool):
         }
     }
 }
+
+#[test]
+fn conditional_branch_paint_and_excluded_arm_diagnostics_match_between_shared_and_inline() {
+    use super::{PropId, PropValue};
+    let calls = "      Plain(label=\"p\")\n".repeat(8);
+    let source = format!(
+        r##"component App:
+  view:
+    column:
+{calls}      PaintCard(big=false)
+{PLAIN}
+component PaintCard(big: bool):
+  view:
+    column:
+      if big:
+        text "discardedPaint" color="#ff0000"
+      else:
+        text "takenPaint" testId="paint-target" color="#0055ff"
+"##
+    );
+    let (shared, inline) = accepted(&source);
+    assert!(!shared.component_defs.is_empty());
+    for plan in [&shared, &inline] {
+        assert!(plan.strings.iter().any(|s| s == "takenPaint"));
+        assert!(!plan.strings.iter().any(|s| s == "discardedPaint"));
+    }
+    // Verify actual rendered paint state (text + computed text_color) on the taken branch matches across both plans.
+    let read_paint = |plan: &exact_plan::Plan| {
+        let runner = super::boot(plan.redecode().unwrap()).unwrap();
+        let id = super::find_by_test_id(&runner, "paint-target").expect("taken branch mounted");
+        let node = runner.kernel().node(id).unwrap();
+        let text = node.props.get(PropId::Text).cloned();
+        let color = node.style.text_color;
+        (text, color)
+    };
+    let shared_paint = read_paint(&shared);
+    let inline_paint = read_paint(&inline);
+    assert_eq!(shared_paint, inline_paint, "taken-branch paint state must match between shared and inline");
+    assert!(
+        matches!(shared_paint.0, Some(PropValue::Str(ref s)) if s.as_str() == "takenPaint"),
+        "unexpected text prop: {shared_paint:?}"
+    );
+    assert_ne!(shared_paint.1, exact_kernel_style::ColorValue::default(), "expected explicit taken-branch text_color: {shared_paint:?}");
+
+    // Excluded arm diagnostic must still refuse identically in mapped and unmapped lowering.
+    let invalid = source.replace(
+        r##"text "discardedPaint" color="#ff0000""##,
+        r##"text "discardedPaint" "extra" color="#ff0000""##,
+    );
+    super::assert_both_refused(
+        super::compile_both_source(&invalid).unwrap(),
+        "lower-positional",
+    );
+    let mapped_err = contract::compile_path_source_all("probe.contract".as_ref(), &invalid, true)
+        .err()
+        .unwrap();
+    let unmapped_err = contract::compile_path_source_all("probe.contract".as_ref(), &invalid, false)
+        .err()
+        .unwrap();
+    assert_eq!(unmapped_err[0].id, "lower-positional");
+    assert_eq!(unmapped_err, mapped_err);
+}

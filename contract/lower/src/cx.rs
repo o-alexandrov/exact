@@ -49,6 +49,9 @@ pub struct LowerOptions {
     pub ios_target: bool,
     /// Admit web-only handlers during a web build or language check.
     pub web_target: bool,
+    /// True only when explicitly building for web with `"web_mounted_references": true` in `app.json`.
+    /// Allows non-`commandfor` plain `id`s inside non-`alertdialog` dialogs to stay framed.
+    pub web_mounted_references: bool,
     /// The routes to check a named path against, if a path can open another one of them.
     pub reserved_routes: Option<exact_route::Table>,
     /// Declared package views for this compilation, keyed by tag.
@@ -169,6 +172,9 @@ pub(crate) struct LowerCx {
     pub ios_target: bool,
     pub web_target: bool,
     pub native_scene: bool,
+    /// True while lowering the unpruned diagnostic pass (`full_ex.decided_arms || full_ex.folded_arms`),
+    /// before the pruned publication pass omits constant-decided dead arms.
+    pub keep_decided_arms: bool,
     pub reserved_routes: Option<exact_route::Table>,
     /// The alerts whose first text is their name on this target.
     pub titled_alerts: std::collections::BTreeSet<Span>,

@@ -205,21 +205,96 @@ fn holds_page(children: &[Node]) -> bool {
     })
 }
 
-type UseContexts<'a> = BTreeMap<&'a str, Vec<(Span, Option<ContextKey>, Option<&'static str>)>>;
+type UseEntry = (Span, u32, Option<ContextKey>, Option<&'static str>);
+type UseContexts<'a> = BTreeMap<&'a str, Vec<UseEntry>>;
+/// Exact per-occurrence selective retention filter.
+/// Chains are interned as `(parent_id, call_span)` in `chains`, so every occurrence key is
+/// `(component, span, popover_child, chain_id)` with zero `Vec<Span>` cloning.
+/// `PartialEq` compares by exact `(parent, span)` ancestry even if two passes interned
+/// chains in different orders.
+#[derive(Debug, Clone)]
+struct SiteFilter {
+    chains: contract_syntax::inline::CallChainInterner,
+    sites: BTreeMap<(String, Span, bool, u32), ContextKey>,
+}
+
+impl SiteFilter {
+    fn new(chains: contract_syntax::inline::CallChainInterner) -> Self {
+        Self {
+            chains,
+            sites: BTreeMap::new(),
+        }
+    }
+
+    fn insert(&mut self, name: String, span: Span, popover: bool, chain: u32, ctx: ContextKey) {
+        self.sites.insert((name, span, popover, chain), ctx);
+    }
+
+    fn get(&self, name: &str, span: Span, popover: bool, chain: u32) -> Option<ContextKey> {
+        self.sites.get(&(name.to_owned(), span, popover, chain)).copied()
+    }
+
+    fn contains_instance(
+        &self,
+        name: &str,
+        span: Span,
+        popover: bool,
+        instances: &[contract_syntax::Instance],
+        parent: u32,
+    ) -> bool {
+        let Some(chain) = self.chains.lookup_instance(instances, parent) else {
+            return false;
+        };
+        self.sites.contains_key(&(name.to_owned(), span, popover, chain))
+    }
+}
+
+impl PartialEq for SiteFilter {
+    fn eq(&self, other: &Self) -> bool {
+        if self.sites.len() != other.sites.len() {
+            return false;
+        }
+        self.sites.iter().all(|((name, span, pop, cid), ctx)| {
+            // Fast path: identical interner ID with same exact chain.
+            if other.sites.get(&(name.clone(), *span, *pop, *cid)) == Some(ctx)
+                && self.chains.same_chain(*cid, &other.chains, *cid)
+            {
+                return true;
+            }
+            // General path: scan entries for this `(name, span, pop)` and compare exact ancestry.
+            let lo = (name.clone(), *span, *pop, 0u32);
+            let hi = (name.clone(), *span, *pop, u32::MAX);
+            other.sites.range(lo..=hi).any(|((_, _, _, ocid), octx)| {
+                octx == ctx && self.chains.same_chain(*cid, &other.chains, *ocid)
+            })
+        })
+    }
+}
+
+impl Eq for SiteFilter {}
 
 /// Each retained use site's context in an expanded view: `Some(ContextKey)` when its
 /// nearest element is a [`PLAIN`] container or a paragraph with no tainting ancestor and the
 /// caller supplies suitable SVG tints and action bindings.
 fn use_contexts<'a>(
+    file: &contract_syntax::File,
     (caller, types): (&'a Component, &contract_types::ComponentTypes),
+    instances: &[contract_syntax::Instance],
+    use_parents: &[u32],
+    chains: &mut contract_syntax::inline::CallChainInterner,
     task_frames: &BTreeMap<String, Span>,
     styles: &BTreeMap<&str, &[Attr]>,
     svg_tint_props: &BTreeMap<String, BTreeSet<String>>,
+    dimension_props: &BTreeMap<String, BTreeSet<String>>,
+    optional_paint_props: &BTreeMap<String, BTreeMap<String, BTreeSet<exact_kernel_style::StyleId>>>,
+    empty_guard_props: &BTreeMap<String, BTreeSet<String>>,
+    fns: &BTreeMap<&str, &contract_syntax::FnDecl>,
     untyped_actions: &BTreeMap<&str, Signatures<'_>>,
     boxed: &dyn Fn(&str) -> bool,
     around: &Around<'_>,
     strict: bool,
     root_plain: bool,
+    mounted_refs: bool,
 ) -> UseContexts<'a> {
     let mut out = UseContexts::new();
     // A press may supply a MouseEvent even with no explicit arguments.
@@ -251,8 +326,14 @@ fn use_contexts<'a>(
         })
     };
     let start = Place { plain: root_plain, ..Place::default() };
-    let mut stack: Vec<_> = caller.view.iter().rev().map(|n| (n, start)).collect();
-    while let Some((n, mut at)) = stack.pop() {
+    let mut stack: Vec<(&Node, Place, Vec<&str>)> = caller
+        .view
+        .iter()
+        .rev()
+        .map(|n| (n, start, Vec::new()))
+        .collect();
+    let mut use_idx = 0usize;
+    while let Some((n, mut at, shadowed)) = stack.pop() {
         match n {
             Node::Use {
                 name,
@@ -260,16 +341,67 @@ fn use_contexts<'a>(
                 children,
                 span,
             } => {
+                let chain = use_parents
+                    .get(use_idx)
+                    .map_or(contract_syntax::inline::CallChainInterner::ROOT, |&parent| {
+                        chains.intern_instance(instances, parent)
+                    });
+                use_idx += 1;
                 let tint_ok =
-                    crate::components_svg_tint::use_tint_proved(name, args, svg_tint_props);
-                let reads_place = at.dialog && around.reads_dialog(name, children)
+                    crate::components_svg_tint::use_tint_proved(file, name, args, svg_tint_props);
+                let dim_ok = crate::components_svg_tint::use_dimension_proved(
+                    file,
+                    name,
+                    args,
+                    dimension_props,
+                    caller,
+                    &shadowed,
+                    fns,
+                );
+                let opt_paint_ok = crate::components_svg_tint::use_optional_paint_proved(
+                    file,
+                    name,
+                    args,
+                    optional_paint_props,
+                    caller,
+                    fns,
+                );
+                let guard_ok = empty_guard_props.get(name.as_str()).is_none_or(|req| {
+                    let caller_guards = empty_guard_props.get(&caller.name);
+                    req.iter().all(|prop| {
+                        let Some((mut cur, explicit)) =
+                            crate::components_svg_tint::resolved_use_arg(file, name, args, prop)
+                        else {
+                            return false;
+                        };
+                        while let Expr::Typed(inner, ..) = cur {
+                            cur = inner;
+                        }
+                        match cur {
+                            Expr::Str(s, _) => s.is_empty(),
+                            Expr::Ident(fwd, _) if explicit => {
+                                !shadowed.contains(&fwd.as_str())
+                                    && caller_guards.is_some_and(|set| set.contains(fwd.as_str()))
+                            }
+                            _ => false,
+                        }
+                    })
+                });
+                let reads_place = at.dialog && around.reads_dialog(name, children, mounted_refs)
                     || at.scroller && around.scrollers.contains(name.as_str());
+                let sized_scroll = strict
+                    && around.sized_children.contains(name.as_str())
+                    && around.children_may_scroll(children);
                 let (context, bad_kind) = if !fully_bound(name, args) {
                     (None, Some("unproved_action"))
-                } else if !tint_ok {
+                } else if !tint_ok || !dim_ok || !opt_paint_ok {
                     (None, Some("unproved_tint"))
+                } else if !guard_ok {
+                    (None, Some("guarded_dead_use"))
                 } else if holds_page(children) {
                     (None, Some("page_scroll"))
+                } else if sized_scroll {
+                    (None, Some("sized_children_scroll"))
                 } else if (at.plain || at.in_text)
                     && !at.bad
                     && !reads_place
@@ -290,7 +422,7 @@ fn use_contexts<'a>(
                 };
                 out.entry(name.as_str())
                     .or_default()
-                    .push((*span, context, bad_kind));
+                    .push((*span, chain, context, bad_kind));
             }
             Node::WithStyle { .. } => at.bad |= strict,
             Node::Element { tag, attrs, .. } => {
@@ -328,8 +460,15 @@ fn use_contexts<'a>(
             _ => {}
         }
         // This also visits the calls in the children of a call.
-        for kids in n.child_lists().into_iter().rev() {
-            stack.extend(kids.iter().rev().map(|c| (c, at)));
+        for (kids, binds) in n.scoped_child_lists().into_iter().rev() {
+            let next_shadowed = if binds.is_empty() {
+                shadowed.clone()
+            } else {
+                let mut s = shadowed.clone();
+                s.extend(binds.iter());
+                s
+            };
+            stack.extend(kids.iter().rev().map(|c| (c, at, next_shadowed.clone())));
         }
     }
     out
@@ -363,11 +502,18 @@ struct Around<'a> {
     /// Those with an `id` that an element elsewhere may name, or that name one. The web finds
     /// the element for a constant reference in the reference's own tree.
     tied: BTreeSet<&'a str>,
+    /// Those that themselves (or through a callee) carry an external `ID_REFS` attribute
+    /// (e.g. `commandfor`, `popovertarget`, `aria-labelledby`, `aria-controls`).
+    naming: BTreeSet<&'a str>,
     /// Those with a `list` or a `scroll`.
     scrollers: BTreeSet<&'a str>,
     /// Whether a paragraph can hold a shared call. The Android source host takes only the runs
     /// that the plan has directly in their paragraph.
     runs: bool,
+    /// Those with a `scroll` (directly or through a callee), for `sized-children` call checks.
+    scroll_holders: BTreeSet<&'a str>,
+    /// Components that wrap `children` inside a call-sized box (directly or through a callee).
+    sized_children: BTreeSet<&'a str>,
 }
 
 /// Supply the same bare callback signatures to preview stubs and compiled components.
@@ -395,22 +541,47 @@ impl<'a> Around<'a> {
             .collect();
         let ids = |c: &Component| Node::walk(&c.view).any(|n| attrs_of(n).any(|a| a.name == "id"));
         let scrolls = |n: &Node| matches!(n, Node::Element { tag, .. } if is_scroller(tag));
+        let has_scroll = |n: &Node| matches!(n, Node::Element { tag, .. } if tag == "scroll");
         Self {
             tied: holding(components, |c| {
                 naming.contains(c.name.as_str()) || !naming.is_empty() && ids(c)
             }),
+            naming: holding(components, |c| naming.contains(c.name.as_str())),
             scrollers: holding(components, |c| Node::walk(&c.view).any(scrolls)),
             runs,
+            scroll_holders: holding(components, |c| Node::walk(&c.view).any(has_scroll)),
+            sized_children: holding_slot_wrappers(components, |c| {
+                Node::walk(&c.view).any(|n| {
+                    matches!(n, Node::Element { attrs, children, .. }
+                        if crate::scroll_bounds::sized_by_call(c, attrs)
+                            && Node::walk(children).any(|k| matches!(k, Node::Children { .. })))
+                })
+            }),
         }
+    }
+
+    /// Whether a call's `children` can contain a `scroll` whose height bound depends on
+    /// call-sized boxes inside the callee.
+    fn children_may_scroll(&self, children: &[Node]) -> bool {
+        Node::walk(children).any(|n| match n {
+            Node::Element { tag, .. } => tag == "scroll",
+            Node::Use { name, .. } => self.scroll_holders.contains(name.as_str()),
+            _ => false,
+        })
     }
 
     /// Whether the component `name`, or the `children` of its call, can name an element of the
     /// dialog around the call or have one that the dialog names.
-    fn reads_dialog(&self, name: &str, children: &[Node]) -> bool {
-        self.tied.contains(name)
+    /// When `mounted_refs` is true (explicit web build with `web_mounted_references: true`),
+    /// plain `id` attributes resolve in the browser after mount, so only components or slot
+    /// children carrying external `ID_REFS` (`commandfor`, `popovertarget`, `aria-*`) stay inline.
+    fn reads_dialog(&self, name: &str, children: &[Node], mounted_refs: bool) -> bool {
+        let set = if mounted_refs { &self.naming } else { &self.tied };
+        set.contains(name)
             || Node::walk(children).any(|n| {
-                attrs_of(n).any(|a| a.name == "id" || ID_REFS.contains(&a.name.as_str()))
-                    || matches!(n, Node::Use { name, .. } if self.tied.contains(name.as_str()))
+                attrs_of(n).any(|a| {
+                    (!mounted_refs && a.name == "id") || ID_REFS.contains(&a.name.as_str())
+                }) || matches!(n, Node::Use { name, .. } if set.contains(name.as_str()))
             })
     }
 }
@@ -483,6 +654,106 @@ fn holding(components: &[Component], holds: impl Fn(&Component) -> bool) -> BTre
     }
 }
 
+/// Components that satisfy `direct`, or forward their own `children` into the `children` of a
+/// component in the set.
+fn holding_slot_wrappers<'a>(
+    components: &'a [Component],
+    direct: impl Fn(&Component) -> bool,
+) -> BTreeSet<&'a str> {
+    let mut held: BTreeSet<&str> = components
+        .iter()
+        .filter(|c| direct(c))
+        .map(|c| c.name.as_str())
+        .collect();
+    loop {
+        let before = held.len();
+        for c in components {
+            if held.contains(c.name.as_str()) {
+                continue;
+            }
+            let forwards = Node::walk(&c.view).any(|n| {
+                matches!(n, Node::Use { name, children, .. }
+                    if held.contains(name.as_str())
+                        && Node::walk(children).any(|k| matches!(k, Node::Children { .. })))
+            });
+            if forwards {
+                held.insert(c.name.as_str());
+            }
+        }
+        if held.len() == before {
+            break;
+        }
+    }
+    held
+}
+
+/// Propagate empty-string guard requirements upward through direct prop forwarding
+/// (e.g. `AvatarFace(zoomId)` -> `Image(zoomId=zoomId)`), so callers of wrapper
+/// components passing non-empty or dynamic `zoomId` stay selectively inline.
+fn propagate_empty_guards(
+    file: &contract_syntax::File,
+    keep: &BTreeSet<String>,
+    empty_guard_props: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    if empty_guard_props.is_empty() {
+        return;
+    }
+    loop {
+        let mut changed = false;
+        for c in file.components.iter().skip(1) {
+            if !keep.contains(&c.name) {
+                continue;
+            }
+            let own_empty_props: BTreeSet<&str> = c
+                .props
+                .iter()
+                .filter(|p| matches!(p.ty.as_ref(), Some(contract_syntax::TypeExpr::Named(t, _)) if t == "string"))
+                .map(|p| p.name.as_str())
+                .collect();
+            let mut forwarded: Vec<String> = Vec::new();
+            let mut work: Vec<(&Node, Vec<&str>)> = c.view.iter().map(|n| (n, Vec::new())).collect();
+            while let Some((node, shadowed)) = work.pop() {
+                if let Node::Use { name, args, .. } = node {
+                    if let Some(child_guards) = empty_guard_props.get(name) {
+                        for arg in args {
+                            if !child_guards.contains(&arg.name) {
+                                continue;
+                            }
+                            let mut cur = &arg.value;
+                            while let Expr::Typed(inner, ..) = cur {
+                                cur = inner;
+                            }
+                            if let Expr::Ident(prop, _) = cur {
+                                if !shadowed.contains(&prop.as_str())
+                                    && own_empty_props.contains(prop.as_str())
+                                {
+                                    forwarded.push(prop.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                for (kids, binds) in node.scoped_child_lists() {
+                    let mut next = shadowed.clone();
+                    next.extend(binds.iter());
+                    for kid in kids {
+                        work.push((kid, next.clone()));
+                    }
+                }
+            }
+            if !forwarded.is_empty() {
+                let entry = empty_guard_props.entry(c.name.clone()).or_default();
+                for prop in forwarded {
+                    changed |= entry.insert(prop);
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
 /// Whether a scroller inside `n` lowers by what `n` says: it covers the sides of a window, is the
 /// scroller of its route, or decides with a grouped list the ground of its route.
 fn places_scroller(n: &Node, styles: &BTreeMap<&str, &[Attr]>) -> bool {
@@ -524,18 +795,18 @@ enum SiteStep<'a> {
 
 fn site_step<'a>(
     contexts: &UseContexts<'a>,
-    body_sites: Vec<(&str, Span, Option<ContextKey>, &'a str)>,
-    allowed: Option<&SiteContexts>,
-    sites: &SiteContexts,
+    body_sites: Vec<(&str, Span, u32, Option<ContextKey>, &'a str)>,
+    allowed: Option<&SiteFilter>,
+    sites: &SiteFilter,
 ) -> SiteStep<'a> {
-    let covered = |name: &str, span, ctx: Option<ContextKey>| {
-        ctx.is_some_and(|c| sites.get(&(name.to_owned(), span, c.popover_child)) == Some(&c))
+    let covered = |name: &str, span, chain: u32, ctx: Option<ContextKey>| {
+        ctx.is_some_and(|c| sites.get(name, span, c.popover_child, chain) == Some(c))
     };
     // A nested call needs its caller's context. Reconsider the child after
     // expanding the parent, which may expose other shareable calls.
     let mut uncovered = BTreeSet::new();
-    for (name, span, ctx, owner) in body_sites {
-        if !covered(name, span, ctx) {
+    for (name, span, chain, ctx, owner) in body_sites {
+        if !covered(name, span, chain, ctx) {
             uncovered.insert(owner);
         }
     }
@@ -546,7 +817,10 @@ fn site_step<'a>(
         };
     }
     for (&name, list) in contexts {
-        if list.iter().any(|&(span, ctx, _)| !covered(name, span, ctx)) {
+        if list
+            .iter()
+            .any(|&(span, chain, ctx, _)| !covered(name, span, chain, ctx))
+        {
             if uncovered.is_empty() && allowed != Some(sites) {
                 return SiteStep::Filter;
             }
@@ -569,13 +843,12 @@ fn a_stalled_site_filter_inlines_only_the_uncovered_component() {
     let span = Span::point(1, 1);
     let other = Span::point(2, 1);
     let mut contexts = UseContexts::from([
-        ("Card", vec![(span, Some(ctx), None)]),
-        ("Label", vec![(other, Some(ctx), None)]),
+        ("Card", vec![(span, 0, Some(ctx), None)]),
+        ("Label", vec![(other, 0, Some(ctx), None)]),
     ]);
-    let retained = SiteContexts::from([
-        (("Card".into(), span, false), ctx),
-        (("Label".into(), other, false), ctx),
-    ]);
+    let mut retained = SiteFilter::new(contract_syntax::inline::CallChainInterner::new());
+    retained.insert("Card".into(), span, false, 0, ctx);
+    retained.insert("Label".into(), other, false, 0, ctx);
     assert_eq!(
         site_step(&contexts, vec![], None, &retained),
         SiteStep::Ready
@@ -584,7 +857,7 @@ fn a_stalled_site_filter_inlines_only_the_uncovered_component() {
     contexts
         .get_mut("Card")
         .unwrap()
-        .push((Span::point(3, 1), None, Some("tainted")));
+        .push((Span::point(3, 1), 0, None, Some("tainted")));
     assert_eq!(
         site_step(&contexts, vec![], None, &retained),
         SiteStep::Filter
@@ -600,7 +873,8 @@ fn a_stalled_site_filter_inlines_only_the_uncovered_component() {
 
 pub(crate) struct Prepared {
     keep: BTreeSet<String>,
-    filter: Option<SiteContexts>,
+    empty_guard_props: BTreeMap<String, BTreeSet<String>>,
+    filter: Option<SiteFilter>,
     // Retain at most the initial and final expansions of the same candidates.
     unfiltered: Option<Box<Selection>>,
     pub(crate) types: Option<contract_types::Types>,
@@ -611,6 +885,7 @@ pub(crate) struct Prepared {
     pub(crate) a11y_templates: BTreeMap<String, Option<Expr>>,
     pub(crate) fully_framed: BTreeSet<String>,
     pub(crate) admit_dropped: BTreeSet<String>,
+    pub(crate) keyed: BTreeSet<String>,
 }
 
 /// Select pure display components with two or more uses reachable from the entry,
@@ -783,6 +1058,13 @@ pub(crate) fn prepare_with_expanded_tier(
     });
     let mut untyped_actions = BTreeMap::new();
     let mut svg_tint_props: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut dimension_props: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut optional_paint_props: BTreeMap<String, BTreeMap<String, BTreeSet<exact_kernel_style::StyleId>>> = BTreeMap::new();
+    let fns: BTreeMap<&str, &contract_syntax::FnDecl> = file
+        .fns
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
     for (ci, c) in file.components.iter().enumerate().skip(1) {
         let min_count = if single_use(&c.name) {
             1
@@ -891,6 +1173,22 @@ pub(crate) fn prepare_with_expanded_tier(
                         inputs.tint_props.into_iter().map(str::to_owned).collect(),
                     );
                 }
+                if !inputs.dimension_props.is_empty() {
+                    dimension_props.insert(
+                        c.name.clone(),
+                        inputs.dimension_props.into_iter().map(str::to_owned).collect(),
+                    );
+                }
+                if !inputs.optional_paint_props.is_empty() {
+                    optional_paint_props.insert(
+                        c.name.clone(),
+                        inputs
+                            .optional_paint_props
+                            .into_iter()
+                            .map(|(k, v)| (k.to_owned(), v))
+                            .collect(),
+                    );
+                }
                 candidates.append(&mut inputs.styles);
                 images.append(&mut inputs.images);
             }
@@ -898,6 +1196,52 @@ pub(crate) fn prepare_with_expanded_tier(
                 if let Some(cs) = census.as_deref_mut() {
                     cs.reject(&c.name, reason);
                 }
+            }
+        }
+    }
+    // Propagate proved dimension string props upward through direct prop forwarding
+    // (e.g. `Image(maxHeight)` -> `ImagePicture(maxHeight=maxHeight)`), so callers of
+    // wrapper components also validate `maxHeight` at their call sites.
+    if !dimension_props.is_empty() {
+        loop {
+            let mut changed = false;
+            for c in file.components.iter().skip(1) {
+                if !keep.contains(&c.name) {
+                    continue;
+                }
+                let own_props: BTreeSet<&str> = c.props.iter().map(|p| p.name.as_str()).collect();
+                let mut forwarded: Vec<String> = Vec::new();
+                for node in Node::walk(&c.view) {
+                    let Node::Use { name, args, .. } = node else {
+                        continue;
+                    };
+                    let Some(child_dims) = dimension_props.get(name) else {
+                        continue;
+                    };
+                    for arg in args {
+                        if !child_dims.contains(&arg.name) {
+                            continue;
+                        }
+                        // Propagate any own string prop returned from result arms of `arg.value`
+                        // (direct forward `fill=fill` or branch `fill=(bg != "" ? bg : iconFill(...))`).
+                        for leaf in crate::components_frames::style_results(&arg.value) {
+                            if let Expr::Ident(prop, _) = leaf {
+                                if own_props.contains(prop.as_str()) {
+                                    forwarded.push(prop.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                if !forwarded.is_empty() {
+                    let entry = dimension_props.entry(c.name.clone()).or_default();
+                    for prop in forwarded {
+                        changed |= entry.insert(prop);
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }
@@ -915,7 +1259,7 @@ pub(crate) fn prepare_with_expanded_tier(
             // Only the root owns the router, which a component that a route names can read.
             if !held.contains(c.name.as_str())
                 || reads_router(c)
-                || !crate::components_frames::copyable(c, classes)
+                || !crate::components_frames::copyable(c, classes, &style_map)
             {
                 continue;
             }
@@ -929,7 +1273,10 @@ pub(crate) fn prepare_with_expanded_tier(
                 &style_map,
             ) {
                 // The body's label would include text that the caller's value hides.
-                if !inputs.hidden_prop {
+                if !inputs.hidden_prop
+                    && inputs.dimension_props.is_empty()
+                    && inputs.optional_paint_props.is_empty()
+                {
                     copied.insert(c.name.as_str());
                     candidates.append(&mut inputs.styles);
                     images.append(&mut inputs.images);
@@ -973,12 +1320,19 @@ pub(crate) fn prepare_with_expanded_tier(
             copied.remove(c.name.as_str());
         }
     }
+    let mut empty_guard_props: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut nested_inputs = BTreeMap::new();
     if allow_frames {
         let before = census.is_some().then(|| keep.clone());
         nested_inputs =
             crate::components_inputs::nested_inputs(file, types, &expanded.root, &mut keep);
-        crate::components_frames::prune_nested_dag(file, &mut keep, &copied);
+        crate::components_frames::prune_nested_dag(
+            file,
+            &mut keep,
+            &copied,
+            &mut empty_guard_props,
+        );
+        propagate_empty_guards(file, &keep, &mut empty_guard_props);
         if let Some(before) = before {
             crate::components_census::record_pruned(
                 census.as_deref_mut(),
@@ -1024,7 +1378,7 @@ pub(crate) fn prepare_with_expanded_tier(
     let admit_prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
     let mut admit_iters = 0usize;
     let mut partially_inlined: BTreeSet<String> = BTreeSet::new();
-    let mut allowed_sites: Option<SiteContexts> = None;
+    let mut allowed_sites: Option<SiteFilter> = None;
     let mut unfiltered = None;
     loop {
         admit_iters += 1;
@@ -1032,20 +1386,28 @@ pub(crate) fn prepare_with_expanded_tier(
         if keep.is_empty() {
             return None;
         }
-        let retain = |name: &str, span, popover| {
+        let retain = |name: &str, span, popover, instances: &[contract_syntax::Instance], parent: u32| {
             allowed_sites
                 .as_ref()
-                .is_none_or(|sites| sites.contains_key(&(name.to_owned(), span, popover)))
+                .is_none_or(|sites| sites.contains_instance(name, span, popover, instances, parent))
         };
         // Recheck admission on the published tree. Only an identical set of
         // calls and site filter can use the earlier argument substitutions.
         let cached =
-            if let Some(p) = previous.take_if(|p| p.keep == keep && p.filter == allowed_sites) {
+            if let Some(p) = previous.take_if(|p| {
+                p.keep == keep
+                    && p.empty_guard_props == empty_guard_props
+                    && p.filter == allowed_sites
+            }) {
                 Some((p.expanded, p.called))
             } else {
                 previous
                     .as_mut()
-                    .filter(|p| p.keep == keep && allowed_sites.is_none())
+                    .filter(|p| {
+                        p.keep == keep
+                            && p.empty_guard_props == empty_guard_props
+                            && allowed_sites.is_none()
+                    })
                     .and_then(|p| p.unfiltered.take())
                     .map(|s| *s)
             };
@@ -1055,12 +1417,13 @@ pub(crate) fn prepare_with_expanded_tier(
             None => {
                 #[cfg(test)]
                 EXPANSIONS.set(EXPANSIONS.get() + 1);
-                let (ex, mut called, errors) = contract_syntax::inline::expand_selective_sites(
+                let (ex, mut called, errors) = contract_syntax::inline::expand_selective_sites_with_guards(
                     file,
                     &keep,
                     Some(&retain),
                     capture_callers,
                     expanded,
+                    &empty_guard_props,
                 );
                 crate::components_inputs::bind_nested_inputs(&mut called, &keep, &nested_inputs);
                 (ex, called, errors)
@@ -1069,24 +1432,34 @@ pub(crate) fn prepare_with_expanded_tier(
         if let Some(t) = t_iter {
             eprintln!("[exact-profile]     admit.iter#{admit_iters} (keep={}): {:.1}ms", keep.len(), t.elapsed().as_secs_f64() * 1000.0);
         }
+        let mut chains = contract_syntax::inline::CallChainInterner::new();
         // Collect use contexts from the expanded root AND from kept component bodies (for nested DAG uses).
         let mut contexts = use_contexts(
+            file,
             (&ex.root, &types.components[0]),
+            &ex.instances,
+            &ex.use_parents,
+            &mut chains,
             &expanded.task_frames,
             &style_map,
             &svg_tint_props,
+            &dimension_props,
+            &optional_paint_props,
+            &empty_guard_props,
+            &fns,
             &untyped_actions,
             &boxed,
             &around,
             strict,
             false,
+            options.web_target && options.web_mounted_references,
         );
         // A key on another call can keep the frame of a page's component. The page's own call still
         // expands, so that its root element carries the visit's key.
         if let Some(routes) = &file.routes {
             for (name, at) in crate::components_frames::page_calls(&ex.root.view, &routes.slot) {
                 let sites = contexts.get_mut(name).filter(|_| page_roots.contains(name));
-                for (span, context, why) in sites.into_iter().flatten() {
+                for (span, _, context, why) in sites.into_iter().flatten() {
                     if *span == at {
                         (*context, *why) = (None, Some("page-root"));
                     }
@@ -1095,25 +1468,53 @@ pub(crate) fn prepare_with_expanded_tier(
         }
         let mut body_called: BTreeSet<&str> = BTreeSet::new();
         let mut body_sites = Vec::new();
+        let mut body_site_owner: BTreeMap<(&str, Span, u32), &str> = BTreeMap::new();
+        let mut root_clean_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for (&name, list) in &contexts {
+            let has_a11y_tmpl = a11y_templates.contains_key(name);
+            let count = list
+                .iter()
+                .filter(|&&(_, _, ctx, _)| ctx.is_some_and(|c| !c.a11y_merged || has_a11y_tmpl))
+                .count();
+            root_clean_counts.insert(name, count);
+        }
         if allow_frames {
             for caller in called.iter().zip(&types.components).skip(1) {
                 let c = caller.0;
                 if keep.contains(&c.name) {
+                    let body_insts = ex
+                        .body_instances
+                        .get(&c.name)
+                        .map_or(&[][..], Vec::as_slice);
+                    let body_parents = ex
+                        .body_use_parents
+                        .get(&c.name)
+                        .map_or(&[][..], Vec::as_slice);
                     let body_ctxs = use_contexts(
+                        file,
                         caller,
+                        body_insts,
+                        body_parents,
+                        &mut chains,
                         &expanded.task_frames,
                         &style_map,
                         &svg_tint_props,
+                        &dimension_props,
+                        &optional_paint_props,
+                        &empty_guard_props,
+                        &fns,
                         &untyped_actions,
                         &boxed,
                         &around,
                         strict,
                         true,
+                        options.web_target && options.web_mounted_references,
                     );
                     for (name, list) in body_ctxs {
                         body_called.insert(name);
-                        for &(sp, ctx, _) in &list {
-                            body_sites.push((name, sp, ctx, c.name.as_str()));
+                        for &(sp, chain, ctx, _) in &list {
+                            body_sites.push((name, sp, chain, ctx, c.name.as_str()));
+                            body_site_owner.insert((name, sp, chain), c.name.as_str());
                         }
                         let own = contexts.entry(name).or_default();
                         own.extend(list);
@@ -1121,9 +1522,62 @@ pub(crate) fn prepare_with_expanded_tier(
                 }
             }
         }
+        // Effective transitive call count for each candidate in `keep`, so a shared child called
+        // inside a heavily reused parent (e.g. `ButtonCore` -> `LoadingIndicatorCore`) is weighed
+        // by the actual dynamic reuse of the parent+child unit rather than raw syntactic site count.
+        let mut effective_uses: BTreeMap<&str, usize> = root_clean_counts;
+        if allow_frames && !body_sites.is_empty() {
+            for _ in 0..keep.len().min(16) {
+                let mut changed = false;
+                let prev = effective_uses.clone();
+                for name in &keep {
+                    let mut total = contexts
+                        .get(name.as_str())
+                        .map_or(0, |list| {
+                            let has_a11y_tmpl = a11y_templates.contains_key(name.as_str());
+                            list.iter()
+                                .filter(|&&(sp, ch, ctx, _)| {
+                                    ctx.is_some_and(|c| !c.a11y_merged || has_a11y_tmpl)
+                                        && !body_site_owner.contains_key(&(name.as_str(), sp, ch))
+                                })
+                                .count()
+                        });
+                    for &(callee, _, _, ctx, owner) in &body_sites {
+                        if callee == name.as_str() && ctx.is_some() {
+                            let owner_uses = prev.get(owner).copied().unwrap_or(0);
+                            total = total.saturating_add(owner_uses);
+                        }
+                    }
+                    if prev.get(name.as_str()).copied().unwrap_or(0) != total {
+                        effective_uses.insert(name.as_str(), total);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        // Only a parent whose own effective reuse already meets `min_uses` repays sharing a
+        // nested `if`-root child as a unit (e.g. `ButtonCore` -> `LoadingIndicatorCore`);
+        // smaller parents contribute their syntactic call site count (1) so standalone
+        // threshold tests (`2 direct + 1 inside a 2-use Pair = 3 < 4`) stay inline.
+        let site_weight = |name: &str, spans: &[(Span, u32)], min_uses: usize| -> usize {
+            spans.iter().fold(0usize, |acc, &(sp, ch)| {
+                let w = match body_site_owner.get(&(name, sp, ch)) {
+                    Some(&owner) => {
+                        let owner_uses = effective_uses.get(owner).copied().unwrap_or(0);
+                        if owner_uses >= min_uses { owner_uses } else { 1 }
+                    }
+                    None => 1,
+                };
+                acc.saturating_add(w)
+            })
+        };
         let mut next_keep = BTreeSet::new();
         let mut defs = BTreeMap::new();
         let mut site_contexts = SiteContexts::new();
+        let mut site_filter = SiteFilter::new(chains);
         for name in &keep {
             let all = contexts.get(name.as_str()).map_or(&[][..], Vec::as_slice);
             if allowed_sites.is_none() {
@@ -1132,15 +1586,15 @@ pub(crate) fn prepare_with_expanded_tier(
                 }
             }
             let has_a11y_tmpl = a11y_templates.contains_key(name);
-            let mut by_ctx: BTreeMap<ContextKey, Vec<Span>> = BTreeMap::new();
-            for &(span, ctx, _) in all {
+            let mut by_ctx: BTreeMap<ContextKey, Vec<(Span, u32)>> = BTreeMap::new();
+            for &(span, chain, ctx, _) in all {
                 let Some(ctx) = ctx else {
                     continue;
                 };
                 if ctx.a11y_merged && !has_a11y_tmpl {
                     continue;
                 }
-                by_ctx.entry(ctx).or_default().push(span);
+                by_ctx.entry(ctx).or_default().push((span, chain));
             }
             let had_valid_ctx = !by_ctx.is_empty();
             let min_uses = if single_use(name) {
@@ -1150,9 +1604,9 @@ pub(crate) fn prepare_with_expanded_tier(
                 let c = file.components.iter().find(|c| c.name == *name);
                 c.map_or(2, |c| crate::components_frames::min_uses(c, nested))
             };
-            let mut groups: Vec<(ContextKey, Vec<Span>)> = by_ctx
+            let mut groups: Vec<(ContextKey, Vec<(Span, u32)>)> = by_ctx
                 .into_iter()
-                .filter(|(_, spans)| spans.len() >= min_uses)
+                .filter(|(_, spans)| site_weight(name.as_str(), spans, min_uses) >= min_uses)
                 .collect();
             groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
             groups.truncate(2);
@@ -1165,13 +1619,43 @@ pub(crate) fn prepare_with_expanded_tier(
                 }
                 continue;
             }
-            // A tainted occurrence, an inconsistent accessibility merge or a call both in and
-            // out of a paragraph forces the entire span inline. Popover variants can be retained separately.
-            let mut span_ctx: BTreeMap<Span, Option<(bool, bool)>> = BTreeMap::new();
-            for &(span, ctx, _) in all {
+            // Key per-occurrence disambiguation by `(span, exact_interned_chain_id)` so a tainted
+            // caller of an inlined helper only forces that caller's occurrence inline. Retained
+            // occurrences sharing `(span, popover_child)` still must agree on `(a11y_merged, in_text)`
+            // because lowering looks up `site_contexts` by `(name, span, popover_child)`.
+            let mut occ_ctx: BTreeMap<(Span, u32), Option<(bool, bool)>> = BTreeMap::new();
+            for &(span, chain, ctx, _) in all {
                 let key = ctx.map(|c| (c.a11y_merged, c.in_text));
-                span_ctx
-                    .entry(span)
+                occ_ctx
+                    .entry((span, chain))
+                    .and_modify(|prev| {
+                        if *prev != key {
+                            *prev = None;
+                        }
+                    })
+                    .or_insert(key);
+            }
+            let mut span_pop_ctx: BTreeMap<(Span, bool), Option<(bool, bool)>> = BTreeMap::new();
+            let retained_ctxs: BTreeSet<ContextKey> = groups.iter().map(|&(ctx, _)| ctx).collect();
+            for &(span, chain, ctx, _) in all {
+                let Some(c) = ctx else {
+                    continue;
+                };
+                // Only contexts that survive into `groups` will be retained as compiled uses;
+                // occurrences in dropped contexts (e.g. a single `a11y-merge=true` caller of an
+                // inlined `Avatar` wrapper) are expanded inline by `site_filter` and never
+                // look up `site_contexts`, so they must not poison retained callers sharing `span`.
+                if !retained_ctxs.contains(&c) {
+                    continue;
+                }
+                if occ_ctx.get(&(span, chain)).copied().flatten()
+                    != Some((c.a11y_merged, c.in_text))
+                {
+                    continue;
+                }
+                let key = Some((c.a11y_merged, c.in_text));
+                span_pop_ctx
+                    .entry((span, c.popover_child))
                     .and_modify(|prev| {
                         if *prev != key {
                             *prev = None;
@@ -1182,28 +1666,33 @@ pub(crate) fn prepare_with_expanded_tier(
             let mut kept_any = false;
             let mut dropped = crate::components_census::site_drop_reason(all, had_valid_ctx, true);
             for (ctx, spans) in groups {
-                let clean: Vec<Span> = spans
+                let clean: Vec<(Span, u32)> = spans
                     .into_iter()
-                    .filter(|sp| {
-                        span_ctx.get(sp).copied().flatten() == Some((ctx.a11y_merged, ctx.in_text))
+                    .filter(|&(sp, ch)| {
+                        occ_ctx.get(&(sp, ch)).copied().flatten()
+                            == Some((ctx.a11y_merged, ctx.in_text))
+                            && span_pop_ctx.get(&(sp, ctx.popover_child)).copied().flatten()
+                                == Some((ctx.a11y_merged, ctx.in_text))
                     })
                     .collect();
-                if clean.len() < min_uses {
+                if site_weight(name.as_str(), &clean, min_uses) < min_uses {
                     continue;
                 }
                 if let Some(drawings) = icons.get(name.as_str()) {
+                    let clean_spans: Vec<Span> = clean.iter().map(|&(sp, _)| sp).collect();
                     let bodies = called.iter().skip(1).filter(|c| keep.contains(&c.name));
                     let nodes =
                         Node::walk(&ex.root.view).chain(bodies.flat_map(|c| Node::walk(&c.view)));
-                    if !drawings.repay(name, &clean, nodes, options.web_target) {
+                    if !drawings.repay(name, &clean_spans, nodes, options.web_target) {
                         dropped = "conditional-svg";
                         continue;
                     }
                 }
                 kept_any = true;
                 defs.insert((name.clone(), ctx), ());
-                for sp in clean {
+                for (sp, ch) in clean {
                     site_contexts.insert((name.clone(), sp, ctx.popover_child), ctx);
+                    site_filter.insert(name.clone(), sp, ctx.popover_child, ch, ctx);
                 }
             }
             if kept_any {
@@ -1214,7 +1703,15 @@ pub(crate) fn prepare_with_expanded_tier(
         }
         if allow_frames {
             let before = census.is_some().then(|| next_keep.clone());
-            crate::components_frames::prune_nested_dag(file, &mut next_keep, &copied);
+            let mut next_guards = BTreeMap::new();
+            crate::components_frames::prune_nested_dag(
+                file,
+                &mut next_keep,
+                &copied,
+                &mut next_guards,
+            );
+            propagate_empty_guards(file, &next_keep, &mut next_guards);
+            empty_guard_props = next_guards;
             if let Some(before) = before {
                 crate::components_census::record_pruned(
                     census.as_deref_mut(),
@@ -1235,30 +1732,41 @@ pub(crate) fn prepare_with_expanded_tier(
             &contexts,
             body_sites,
             allowed_sites.as_ref(),
-            &site_contexts,
+            &site_filter,
         ) {
             SiteStep::Ready => {}
             SiteStep::Filter => {
                 for (&name, list) in &contexts {
-                    let covered = |span, ctx: Option<ContextKey>| {
+                    let covered = |span, chain: u32, ctx: Option<ContextKey>| {
                         ctx.is_some_and(|c| {
-                            site_contexts.get(&(name.to_owned(), span, c.popover_child)) == Some(&c)
+                            site_filter.get(name, span, c.popover_child, chain) == Some(c)
                         })
                     };
-                    if list.iter().any(|&(span, ctx, _)| !covered(span, ctx)) {
+                    if list
+                        .iter()
+                        .any(|&(span, chain, ctx, _)| !covered(span, chain, ctx))
+                    {
                         partially_inlined.insert(name.to_owned());
                     }
                 }
                 if expanded.decided_arms && allowed_sites.is_none() && errors.is_empty() {
                     unfiltered = Some(Box::new((ex, called)));
                 }
-                allowed_sites = Some(site_contexts);
+                allowed_sites = Some(site_filter);
                 continue;
             }
             SiteStep::Inline { names, nested } => {
                 next_keep.retain(|name| !names.contains(name.as_str()));
                 if allow_frames {
-                    crate::components_frames::prune_nested_dag(file, &mut next_keep, &copied);
+                    let mut next_guards = BTreeMap::new();
+                    crate::components_frames::prune_nested_dag(
+                        file,
+                        &mut next_keep,
+                        &copied,
+                        &mut next_guards,
+                    );
+                    propagate_empty_guards(file, &next_keep, &mut next_guards);
+                    empty_guard_props = next_guards;
                 }
                 let dropped = keep.difference(&next_keep);
                 if keep.len() == next_keep.len()
@@ -1325,6 +1833,7 @@ pub(crate) fn prepare_with_expanded_tier(
             .collect();
         return Some(Prepared {
             keep,
+            empty_guard_props,
             unfiltered,
             filter: allowed_sites,
             types: crate::components_frames::with_signatures(
@@ -1340,6 +1849,7 @@ pub(crate) fn prepare_with_expanded_tier(
             a11y_templates,
             fully_framed,
             admit_dropped,
+            keyed: keyed.into_iter().map(str::to_owned).collect(),
         });
     }
 }

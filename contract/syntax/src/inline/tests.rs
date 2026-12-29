@@ -30,7 +30,7 @@ component Label
     .unwrap();
     let compiled = ["Card".into(), "Label".into()].into();
     for retained in [None, Some(false), Some(true)] {
-        let keep = |name: &str, _, popover| name == "Card" || retained == Some(popover);
+        let keep = |name: &str, _, popover, _: &[super::Instance], _| name == "Card" || retained == Some(popover);
         let (_, bodies, errors) = super::expand_selective_sites(
             &file,
             &compiled,
@@ -48,6 +48,46 @@ component Label
             .collect();
         assert_eq!(calls, [retained == Some(false), retained == Some(true)]);
     }
+}
+
+#[test]
+fn call_chain_interner_distinguishes_distinct_ancestries_and_matches_across_reordered_interners() {
+    let s_a = Span::point(10, 5);
+    let s_b = Span::point(20, 5);
+    let s_inner = Span::point(30, 7);
+
+    let mut i1 = super::CallChainInterner::new();
+    let a1 = i1.intern(super::CallChainInterner::ROOT, s_a);
+    let a_in1 = i1.intern(a1, s_inner);
+    let b1 = i1.intern(super::CallChainInterner::ROOT, s_b);
+    let b_in1 = i1.intern(b1, s_inner);
+    assert_ne!(a_in1, b_in1, "distinct parents with same inner span get distinct IDs");
+    assert!(!i1.same_chain(a_in1, &i1, b_in1));
+
+    // Second interner inserts in reverse order so numeric IDs swap, yet same_chain is exact.
+    let mut i2 = super::CallChainInterner::new();
+    let b2 = i2.intern(super::CallChainInterner::ROOT, s_b);
+    let b_in2 = i2.intern(b2, s_inner);
+    let a2 = i2.intern(super::CallChainInterner::ROOT, s_a);
+    let a_in2 = i2.intern(a2, s_inner);
+    assert_ne!(a_in1, a_in2, "numeric IDs differ when interned in opposite order");
+    assert!(i1.same_chain(a_in1, &i2, a_in2));
+    assert!(i1.same_chain(b_in1, &i2, b_in2));
+    assert!(!i1.same_chain(a_in1, &i2, b_in2));
+
+    // lookup_instance / matches_instance verify exact ancestry against Instance tables.
+    let instances = vec![
+        super::Instance { component: "App".into(), parent: None, call: Span::point(1, 1), span: None },
+        super::Instance { component: "Outer".into(), parent: Some(0), call: s_a, span: None },
+        super::Instance { component: "Inner".into(), parent: Some(1), call: s_inner, span: None },
+        super::Instance { component: "Outer".into(), parent: Some(0), call: s_b, span: None },
+        super::Instance { component: "Inner".into(), parent: Some(3), call: s_inner, span: None },
+    ];
+    assert_eq!(i1.lookup_instance(&instances, 2), Some(a_in1));
+    assert_eq!(i1.lookup_instance(&instances, 4), Some(b_in1));
+    assert_eq!(i2.lookup_instance(&instances, 2), Some(a_in2));
+    assert!(i1.matches_instance(a_in1, &instances, 2));
+    assert!(!i1.matches_instance(a_in1, &instances, 4));
 }
 
 #[test]
@@ -1337,4 +1377,156 @@ type P = {
         };
         assert_eq!(expand(false) != expand(true), folds, "{place}");
     }
+}
+
+/// Real `anime.club` call-chain regression: binder-free child tasks inside `for t in nav.tabs`
+/// + `match some(...)` + `if` (`Gate::Local` + `Gate::Shown`) MUST lift cleanly per 60d22402ab,
+/// while a stateless task that actually reads a row binder (`id`) refuses `syntax-child-request-place`.
+#[test]
+fn binder_free_tasks_lift_under_tab_stack_while_row_binder_reads_refuse() {
+    let allowed = r#"routes nav:
+  tab home "/"
+  tab docs "/docs"
+component App:
+  state open = true
+  view:
+    main:
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}`:
+          if open:
+            Shell()
+component Shell:
+  view:
+    column:
+      MenuChild()
+component MenuChild:
+  state closing = false
+  action hide:
+    closing = false
+  task hideAfterExit when closing:
+    after(150, hide)
+  view:
+    text (closing ? "bye" : "ok")
+"#;
+    let file = crate::parse(allowed).unwrap();
+    let expanded = super::expand(&file).unwrap();
+    assert_eq!(expanded.root.tasks.len(), 1, "binder-free MenuChild task must lift cleanly");
+
+    let forbidden = r#"component App:
+  state log = ""
+  action note(id: string):
+    log = `${log}${id}`
+  view:
+    column:
+      for id in ["a", "b"] key=id:
+        StatelessRow(id=id, note=note)
+component StatelessRow(id: string, note: action(string)):
+  task follow key=id:
+    change(sync)
+  action sync:
+    note(id)
+  view:
+    text id
+"#;
+    let bad_file = crate::parse(forbidden).unwrap();
+    let err = super::expand(&bad_file).unwrap_err();
+    assert_eq!(err.id, "syntax-child-request-place");
+    assert!(err.message.contains("declare a `state` in `StatelessRow`"));
+}
+
+/// Lexical-scope & shadowing checks for `lift_tasks` binder detection:
+/// - same-name local state in child, forwarded root state through same-name `for` binder, and
+///   same-name `let` binder inside a task expression all lift cleanly;
+/// - nested row index binders, `match` arm binders, and row props forwarded through a wrapper
+///   all refuse with `syntax-child-request-place`.
+#[test]
+fn task_binder_detection_respects_lexical_shadowing_and_catches_nested_index_match_and_forwarded_props() {
+    // 1. Permitted: child's own `state id` (renamed to `id#N`), forwarded root state `v` through
+    //    an intermediate `for v` loop (`rename::view` renames the loop binder), and `let id = 1` in task.
+    let permitted = r#"routes nav:
+  tab home "/"
+component App:
+  state v = "root"
+  view:
+    main:
+      for e in stack(nav) key=e.id:
+        column navigationKey=`${e.id}`:
+          Outer(prop=v)
+component Outer(prop: string):
+  view:
+    for v, id in ["a", "b"] key=v:
+      SameNameChild(shared=prop)
+component SameNameChild(shared: string):
+  state id = false
+  action tick:
+    id = false
+  task t when id && (match some(1) { case some(id) => id > 0, case none => false }) && shared == "root":
+    after(100, tick)
+  view:
+    text (id ? shared : "ok")
+"#;
+    let ok_file = crate::parse(permitted).unwrap();
+    let ok_expanded = super::expand(&ok_file).unwrap();
+    assert_eq!(ok_expanded.root.tasks.len(), 1, "shadowed state, forwarded root state, and task-local let must lift");
+
+    // 2. Refused: nested row index binder (`idx`) passed to a stateless child task key.
+    let row_index = r#"component App:
+  state hits = 0
+  action bump:
+    hits = hits + 1
+  view:
+    column:
+      for r, idx in ["a", "b"] key=r:
+        IdxTask(i=idx, bump=bump)
+component IdxTask(i: number, bump: action):
+  task follow key=i:
+    change(bump)
+  view:
+    text `${i}`
+"#;
+    let err = super::expand(&crate::parse(row_index).unwrap()).unwrap_err();
+    assert_eq!(err.id, "syntax-child-request-place");
+
+    // 3. Refused: `match` arm binder (`v`) passed to a stateless child task key.
+    let match_binder = r#"component App:
+  state opt: string? = some("x")
+  state hits = 0
+  action bump:
+    hits = hits + 1
+  view:
+    column:
+      match opt:
+        case some(v):
+          MatchTask(k=v, bump=bump)
+        case none:
+          text "none"
+component MatchTask(k: string, bump: action):
+  task follow key=k:
+    change(bump)
+  view:
+    text k
+"#;
+    let err = super::expand(&crate::parse(match_binder).unwrap()).unwrap_err();
+    assert_eq!(err.id, "syntax-child-request-place");
+
+    // 4. Refused: row binder forwarded through an intermediate wrapper component into a stateless task.
+    let forwarded = r#"component App:
+  state hits = 0
+  action bump:
+    hits = hits + 1
+  view:
+    column:
+      for r in ["a", "b"] key=r:
+        PassRow(x=r, bump=bump)
+component PassRow(x: string, bump: action):
+  view:
+    LeafTask(k=x, bump=bump)
+component LeafTask(k: string, bump: action):
+  task follow key=k:
+    change(bump)
+  view:
+    text k
+"#;
+    let err = super::expand(&crate::parse(forwarded).unwrap()).unwrap_err();
+    assert_eq!(err.id, "syntax-child-request-place");
 }

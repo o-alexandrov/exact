@@ -121,10 +121,11 @@ pub fn unheeded_uses(plan: &Plan, target: &str) -> Vec<(AdmissionSite, String)> 
         .collect();
     let heard = heard_keys(plan);
     for (index, node) in plan.nodes.iter().enumerate() {
+        let owner = NodesId(index as u32);
         for id in node.handlers.iter() {
             let sends = match plan.handler(id).event {
                 EventKind::Key | EventKind::Keycapture | EventKind::Keyup
-                    if heard.contains(&id) =>
+                    if heard.contains(&(owner, id)) =>
                 {
                     continue
                 }
@@ -174,21 +175,32 @@ pub fn unheeded_uses(plan: &Plan, target: &str) -> Vec<(AdmissionSite, String)> 
 }
 
 /// The key handlers on the way to and from each field, canvas or box that takes keys.
-fn heard_keys(plan: &Plan) -> BTreeSet<HandlersId> {
+fn heard_keys(plan: &Plan) -> BTreeSet<(NodesId, HandlersId)> {
     use EventKind::{Key, Keycapture, Keyup};
     let mut index = exact_core_plan::ComponentCache::default();
     let mounts = exact_core_plan::Mounts::new(plan, &mut index);
     let bubbling = exact_core_plan::bubbling_keys(plan);
     let mut heard = BTreeSet::new();
-    let surfaces = exact_core_plan::key_surfaces(plan, &[Key, Keyup]);
-    for target in surfaces.chain(exact_core_plan::text_fields(plan)) {
+    let targets: Vec<_> = exact_core_plan::key_surfaces(plan, &[Key, Keyup])
+        .chain(exact_core_plan::text_fields(plan))
+        .collect();
+    for (index, target) in plan.nodes.iter().enumerate() {
+        if !targets.contains(&target) {
+            continue;
+        }
+        let target_id = NodesId(index as u32);
         let around = mounts.ancestors(&target);
-        let handlers: Vec<_> = (target.handlers.iter())
-            .chain(around.iter().flat_map(|&id| plan.node(id).handlers.iter()))
-            .map(|id| (id, plan.handler(id)))
+        let handlers: Vec<_> = (target.handlers.iter().map(|id| (target_id, id)))
+            .chain(around.iter().flat_map(|&node_id| {
+                plan.node(node_id)
+                    .handlers
+                    .iter()
+                    .map(move |id| (node_id, id))
+            }))
+            .map(|(node_id, id)| (node_id, id, plan.handler(id)))
             .collect();
-        let captures = handlers.iter().filter(|(_, h)| h.event == Keycapture);
-        let captures: Vec<_> = captures.map(|(id, _)| *id).collect();
+        let captures = handlers.iter().filter(|(_, _, h)| h.event == Keycapture);
+        let captures: Vec<_> = captures.map(|&(node_id, id, _)| (node_id, id)).collect();
         let own = [Key, Keyup]
             .into_iter()
             .any(|event| exact_core_plan::handles(plan, &target, event));
@@ -197,8 +209,8 @@ fn heard_keys(plan: &Plan) -> BTreeSet<HandlersId> {
         }
         heard.extend(captures);
         for event in [Key, Keyup] {
-            for (id, handler) in handlers.iter().filter(|(_, h)| h.event == event) {
-                heard.insert(*id);
+            for &(node_id, id, handler) in handlers.iter().filter(|(_, _, h)| h.event == event) {
+                heard.insert((node_id, id));
                 if !bubbling.contains(&handler.action) {
                     break;
                 }
