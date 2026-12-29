@@ -569,4 +569,54 @@ fn a_fixed_product_names_the_reader_that_a_closed_paint_lacks() {
     };
     let missing = links.admit(&plan).unwrap().missing;
     assert_eq!(missing.get("style.value-unlinked"), Some(&1), "{missing:?}");
+
+#[test]
+fn shared_look_bindings_preserve_non_document_inspection_and_pressed_precedence() {
+    use crate::vocab::StyleId;
+    use exact_plan::{builder::PlanBuilder, BindingKind, BindingsRow, Value};
+    let mut b = PlanBuilder::new(exact_schema::SCHEMA_DIGEST, 2);
+    let root = b.node(0, None, None, 0, &[], &[], None);
+    // Hover uses a style unsupported on a bare non-document host (`backdrop-filter`) that
+    // must be ignored as a non-pressed look; pressed uses `opacity` which must be rewritten
+    // to `PressOpacityTo` and admitted.
+    let hover_val = b.constant(&Value::str("blur(4px)"));
+    let press_val = b.constant(&Value::Number(0.8));
+    let hover_row = BindingsRow {
+        kind: BindingKind::Style,
+        id: StyleId::BackdropFilter as u16,
+        expr: hover_val,
+        written: true,
+    };
+    let press_row = BindingsRow {
+        kind: BindingKind::Style,
+        id: StyleId::Opacity as u16,
+        expr: press_val,
+        written: true,
+    };
+    let n0 = b.node(1, Some(root), None, 0, &[], &[], None);
+    let n1 = b.node(1, Some(root), None, 1, &[], &[], None);
+    // Interleave hover and press looks across n0 and n1 so shared look binding IDs
+    // appear out of monotonic order across `plan.looks`.
+    b.set_looks(n0, &[(1, vec![hover_row]), (3, vec![press_row])]);
+    b.set_looks(n1, &[(1, vec![hover_row]), (3, vec![press_row])]);
+    let plan = b.finish().unwrap();
+    assert_eq!(plan.looks.len(), 4);
+    // Both hover looks share one range, and both press looks share a disjoint range.
+    assert_eq!(plan.looks[0].bindings, plan.looks[2].bindings);
+    assert_eq!(plan.looks[1].bindings, plan.looks[3].bindings);
+    assert_ne!(plan.looks[0].bindings, plan.looks[1].bindings);
+    // Non-document inspection on a host that plays press must ignore hover look rows
+    // (even when out-of-order due to sharing) and rewrite pressed look rows to PressOpacityTo.
+    let report = Links { property_mask: 0, ..DYNAMIC }
+        .admit_on(AdmissionHost::AppKit, &plan, |_, _| {})
+        .unwrap();
+    assert!(
+        !report.missing.keys().any(|k| k.contains("backdrop")),
+        "hover look row with unlinked BackdropFilter must be ignored: {:?}",
+        report.missing
+    );
+    let pressed: Vec<_> = crate::pressed_rows(&plan).collect();
+    assert_eq!(pressed.len(), 2);
+    assert_eq!(pressed[0].0, pressed[1].0);
+    assert_eq!(pressed[0].1.id, StyleId::PressOpacityTo as u16);
 }

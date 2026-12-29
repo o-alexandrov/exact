@@ -1055,39 +1055,54 @@ pub mod op {
         let row = &f.plan.functions[id as usize];
         let malformed = || Trap::Malformed { pc: s.pc };
         let at = f.arguments(usize::from(row.arity)).ok_or_else(malformed)?;
-        if !f.stack[at..].iter().all(|v| matches!(v, Value::Number(_))) {
-            return Err(s.mismatch(Opcode::CallFn));
-        }
-        let base = f.stack_base;
-        f.stack_base = f.stack.len();
         let body = f.plan.code_at(row.body);
-        for ins in exact_plan::bytecode::instructions(&body) {
-            let ins = ins.map_err(|_| malformed())?;
-            match ins.op {
-                Opcode::Number => f.stack.push(Value::Number(ins.number)),
-                Opcode::LoadLocal => {
-                    let arg = f.stack[at..f.stack_base]
-                        .get(ins.args[0] as usize)
-                        .ok_or_else(malformed)?;
-                    f.stack.push(arg.clone());
+        // Fast path for pure numeric arithmetic functions (zero allocation).
+        let all_numeric = f.stack[at..].iter().all(|v| matches!(v, Value::Number(_)));
+        let is_arith_only = all_numeric && f.plan.is_arithmetic_function(row);
+        if is_arith_only {
+            let base = f.stack_base;
+            f.stack_base = f.stack.len();
+            for ins in exact_plan::bytecode::instructions(&body) {
+                let ins = ins.map_err(|_| malformed())?;
+                match ins.op {
+                    Opcode::Number => f.stack.push(Value::Number(ins.number)),
+                    Opcode::LoadLocal => {
+                        let arg = f.stack[at..f.stack_base]
+                            .get(ins.args[0] as usize)
+                            .ok_or_else(malformed)?;
+                        f.stack.push(arg.clone());
+                    }
+                    Opcode::Neg => neg(f, s)?,
+                    Opcode::Add => add(f, s)?,
+                    Opcode::Sub => sub(f, s)?,
+                    Opcode::Mul => mul(f, s)?,
+                    Opcode::Div => div(f, s)?,
+                    Opcode::Rem => rem(f, s)?,
+                    Opcode::Return if f.stack.len() == f.stack_base + 1 => {
+                        let result = f.pop(s.pc)?;
+                        f.stack_base = base;
+                        f.stack.truncate(at);
+                        f.stack.push(result);
+                        return Ok(());
+                    }
+                    _ => return Err(malformed()),
                 }
-                Opcode::Neg => neg(f, s)?,
-                Opcode::Add => add(f, s)?,
-                Opcode::Sub => sub(f, s)?,
-                Opcode::Mul => mul(f, s)?,
-                Opcode::Div => div(f, s)?,
-                Opcode::Rem => rem(f, s)?,
-                Opcode::Return if f.stack.len() == f.stack_base + 1 => {
-                    let result = f.pop(s.pc)?;
-                    f.stack_base = base;
-                    f.stack.truncate(at);
-                    f.stack.push(result);
-                    return Ok(());
-                }
-                _ => return Err(malformed()),
             }
+            return Err(malformed());
         }
-        Err(malformed())
+        if f.depth >= MAX_CALL_DEPTH {
+            return Err(Trap::CallDepth { pc: s.pc });
+        }
+        let args: Vec<Value> = f.stack.drain(at..).collect();
+        let steps = crate::steps::lower(&body).map_err(|_| malformed())?;
+        let mut sub = Frame {
+            locals: args,
+            depth: f.depth + 1,
+            ..Frame::new(&steps, f.plan, f.scope, f.fuel)
+        };
+        let result = execute(&mut sub)?;
+        f.stack.push(result);
+        Ok(())
     }
     pub fn load_resource(f: &mut Frame<'_>, s: &Step) -> Result<(), Trap> {
         let id = s.operand as u32;

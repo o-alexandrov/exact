@@ -786,7 +786,7 @@ fn function_bodies_are_checked_when_a_plan_is_built_or_decoded() {
         ("infinity", Asm::new().number(f64::INFINITY)),
         ("foreign local", Asm::new().load_local(1)),
         ("state", Asm::new().load_slot(SlotsId(0))),
-        ("boolean", Asm::new().bool(true)),
+        ("side effect", Asm::new().number(1.).store_slot(SlotsId(0))),
         (
             "recursion",
             Asm::new().load_local(0).call_fn(FunctionsId(0)),
@@ -846,4 +846,287 @@ fn operands_keep_their_wire_order() {
     assert_eq!(read, Ok((Opcode::Send, [7, 8, 9])));
     let decoded = exact_plan::bytecode::decode(&mut Reader::new(&body)).unwrap();
     assert_eq!(decoded.args, [7, 8, 9]);
+}
+
+#[test]
+fn shared_branching_function_evaluates_identically_to_unshared() {
+    use exact_plan::{asm::Asm, builder::PlanBuilder, TypeKind};
+    let mut b = PlanBuilder::new(0, 0);
+    let num_ty = b.primitive(TypeKind::Number);
+    let str_ty = b.primitive(TypeKind::String);
+    let s_zero = b.str("zero-branch-long-text");
+    let s_other = b.str("nonzero-branch-long-text");
+    let s_tail = b.str("-tail");
+    let mut derives = Vec::new();
+    for i in 0..8usize {
+        let init = b.constant(&Value::Number(i as f64));
+        let slot = b.slot(&format!("s{i}"), num_ty, init);
+        let mut asm = Asm::new();
+        let else_lbl = asm.label();
+        let end_lbl = asm.label();
+        asm.load_slot(slot);
+        asm.simple(Opcode::BindLocal);
+        asm.load_local(0);
+        asm.number(0.0);
+        asm.simple(Opcode::Eq);
+        asm.jump_if_false(else_lbl);
+        asm.str(s_zero);
+        asm.jump(end_lbl);
+        asm.place(else_lbl);
+        asm.str(s_other);
+        asm.place(end_lbl);
+        asm.str(s_tail);
+        asm.simple(Opcode::Concat);
+        asm.simple(Opcode::DropLocal);
+        let body = b.code(asm);
+        derives.push(b.derive(&format!("d{i}"), str_ty, body));
+    }
+    struct SlotScope(Vec<Value>);
+    impl Scope for SlotScope {
+        fn executable(&self, _: u32) -> Option<std::rc::Rc<[exact_core_eval::Step]>> { None }
+        fn cut(&self, region: Option<u32>) -> Option<u16> { region.is_none().then_some(0) }
+        fn slot(&mut self, id: SlotsId, _pc: usize) -> Result<Value, Trap> {
+            Ok(self.0[id.0 as usize].clone())
+        }
+    }
+    let orig = b.finish().unwrap();
+    let mut shared = orig.clone();
+    let report = shared.share_all_code();
+    assert_eq!(report.functions_added, 1);
+    shared.validate().unwrap();
+
+    let vals: Vec<Value> = (0..8).map(|i| Value::Number(i as f64)).collect();
+    let mut s1 = SlotScope(vals.clone());
+    let mut s2 = SlotScope(vals);
+    for &d in &derives {
+        let r_orig = run(&lower(orig.code(orig.derive(d).body)).unwrap(), &orig, &mut s1);
+        let r_shared = run(&lower(shared.code(shared.derive(d).body)).unwrap(), &shared, &mut s2);
+        assert_eq!(r_shared, r_orig, "derive {d:?} must evaluate identically after share_code");
+    }
+
+    // Verify shared call-depth limit: running a general CallFn at MAX_CALL_DEPTH traps with CallDepth.
+    let body = shared.code(shared.derive(derives[0]).body);
+    let steps = lower(body).unwrap();
+    let deep = exact_core_eval::run_at_depth(&steps, &shared, &mut s2, exact_core_eval::MAX_CALL_DEPTH);
+    assert!(
+        matches!(deep, Err(Trap::CallDepth { .. })),
+        "expected CallDepth trap at MAX_CALL_DEPTH, got {deep:?}"
+    );
+
+    // Verify trap ordering: an argument slot read trap fires BEFORE entering the shared CallFn body.
+    struct TrappingScope;
+    impl Scope for TrappingScope {
+        fn executable(&self, _: u32) -> Option<std::rc::Rc<[exact_core_eval::Step]>> { None }
+        fn cut(&self, region: Option<u32>) -> Option<u16> { region.is_none().then_some(0) }
+        fn slot(&mut self, id: SlotsId, pc: usize) -> Result<Value, Trap> {
+            let _ = id; Err(Trap::Malformed { pc })
+        }
+    }
+    let mut trap_orig = TrappingScope;
+    let mut trap_shared = TrappingScope;
+    let e_orig = run(&lower(orig.code(orig.derive(derives[0]).body)).unwrap(), &orig, &mut trap_orig);
+    let e_shared = run(&steps, &shared, &mut trap_shared);
+    assert_eq!(e_shared, e_orig, "argument trap ordering must match unshared body");
+}
+
+#[test]
+fn conditional_arm_sharing_never_hoists_untaken_lazy_derive_or_trap() {
+    use exact_plan::{asm::Asm, builder::PlanBuilder, TypeKind};
+    let mut b = PlanBuilder::new(0, 0);
+    let bool_ty = b.primitive(TypeKind::Bool);
+    let num_ty = b.primitive(TypeKind::Number);
+    let str_ty = b.primitive(TypeKind::String);
+    let s_pre = b.str("arm-prefix-long-constant-");
+    let s_mid = b.str("-middle-segment-");
+    let s_end = b.str("-suffix-constant");
+    let s_fallback = b.str("fallback");
+
+    // Build 4 derives whose `else` arm is a >48B pure subexpression reading a lazy derive `lazy_d[i]`
+    // that TRAPS if evaluated. When `cond[i]` is true (`then` arm taken), `lazy_d[i]` must NOT be read.
+    let mut cond_slots = Vec::new();
+    let mut lazy_derives = Vec::new();
+    let mut out_derives = Vec::new();
+    for i in 0..4usize {
+        let c_init = b.constant(&Value::Bool(true));
+        let c_slot = b.slot(&format!("c{i}"), bool_ty, c_init);
+        cond_slots.push(c_slot);
+        let n_init = b.constant(&Value::Number(i as f64));
+        let n_slot = b.slot(&format!("n{i}"), num_ty, n_init);
+        let mut d_asm = Asm::new();
+        d_asm.load_slot(n_slot);
+        let d_code = b.code(d_asm);
+        let lazy_d = b.derive(&format!("lazy{i}"), num_ty, d_code);
+        lazy_derives.push(lazy_d);
+
+        // `cond ? "fallback" : (let v = lazy_d; (v == 0 ? s_pre : s_mid) + s_end + s_pre + s_mid)`
+        let mut asm = Asm::new();
+        let else_lbl = asm.label();
+        let end_lbl = asm.label();
+        asm.load_slot(c_slot);
+        asm.jump_if_false(else_lbl);
+        asm.str(s_fallback);
+        asm.jump(end_lbl);
+        asm.place(else_lbl);
+        let inner_else = asm.label();
+        let inner_end = asm.label();
+        asm.load_derive(lazy_d);
+        asm.simple(Opcode::BindLocal);
+        asm.load_local(0);
+        asm.number(0.0);
+        asm.simple(Opcode::Eq);
+        asm.jump_if_false(inner_else);
+        asm.str(s_pre);
+        asm.jump(inner_end);
+        asm.place(inner_else);
+        asm.str(s_mid);
+        asm.place(inner_end);
+        asm.str(s_end);
+        asm.simple(Opcode::Concat);
+        asm.str(s_pre);
+        asm.simple(Opcode::Concat);
+        asm.str(s_mid);
+        asm.simple(Opcode::Concat);
+        asm.simple(Opcode::DropLocal);
+        asm.place(end_lbl);
+        let out_code = b.code(asm);
+        out_derives.push(b.derive(&format!("out{i}"), str_ty, out_code));
+    }
+
+    let orig = b.finish().unwrap();
+    let mut shared = orig.clone();
+    let r2 = shared.share_all_code();
+    assert_eq!(r2.functions_added, 1, "share_all_code must extract the repeated else arm in place");
+    assert_eq!(r2.bodies_rewritten, 4);
+    assert!(r2.pool_bytes_after < r2.pool_bytes_before);
+    shared.validate().unwrap();
+    let rt = Plan::decode(&shared.encode()).unwrap();
+    rt.validate().unwrap();
+    assert_eq!(rt.structure(), shared.structure());
+
+    struct BranchScope { cond: bool, trap_derive: bool, derive_reads: usize }
+    impl Scope for BranchScope {
+        fn executable(&self, _: u32) -> Option<std::rc::Rc<[exact_core_eval::Step]>> { None }
+        fn cut(&self, region: Option<u32>) -> Option<u16> { region.is_none().then_some(0) }
+        fn slot(&mut self, _: SlotsId, _: usize) -> Result<Value, Trap> { Ok(Value::Bool(self.cond)) }
+        fn derive(&mut self, _: u32, pc: usize) -> Result<Value, Trap> {
+            self.derive_reads += 1;
+            if self.trap_derive { Err(Trap::Malformed { pc }) } else { Ok(Value::Number(0.0)) }
+        }
+    }
+
+    let orig_steps = lower(orig.code(orig.derive(out_derives[0]).body)).unwrap();
+    let shared_steps = lower(shared.code(shared.derive(out_derives[0]).body)).unwrap();
+
+    // 1. Taken `then` arm (cond=true): untaken `else` arm's lazy derive MUST NOT be read or trap!
+    let mut s_orig = BranchScope { cond: true, trap_derive: true, derive_reads: 0 };
+    let mut s_shared = BranchScope { cond: true, trap_derive: true, derive_reads: 0 };
+    assert_eq!(run(&shared_steps, &shared, &mut s_shared), run(&orig_steps, &orig, &mut s_orig));
+    assert_eq!(s_shared.derive_reads, 0, "untaken arm must never evaluate lazy derive");
+
+    // 2. Taken `else` arm (cond=false, non-trapping): produces identical concatenated string.
+    let mut s_orig = BranchScope { cond: false, trap_derive: false, derive_reads: 0 };
+    let mut s_shared = BranchScope { cond: false, trap_derive: false, derive_reads: 0 };
+    assert_eq!(run(&shared_steps, &shared, &mut s_shared), run(&orig_steps, &orig, &mut s_orig));
+    assert_eq!(s_shared.derive_reads, 1);
+
+    // 3. Taken `else` arm (cond=false, trapping): traps identically to unshared.
+    let mut s_orig = BranchScope { cond: false, trap_derive: true, derive_reads: 0 };
+    let mut s_shared = BranchScope { cond: false, trap_derive: true, derive_reads: 0 };
+    assert!(run(&orig_steps, &orig, &mut s_orig).is_err());
+    assert!(run(&shared_steps, &shared, &mut s_shared).is_err());
+    assert_eq!(s_shared.derive_reads, 1);
+}
+
+#[test]
+fn action_subexpr_sharing_preserves_write_targets_command_order_and_params() {
+    use exact_plan::{asm::Asm, builder::PlanBuilder, TypeKind};
+    let mut b = PlanBuilder::new(0, 0);
+    let num_ty = b.primitive(TypeKind::Number);
+    let str_ty = b.primitive(TypeKind::String);
+    let s_zero = b.str("action-zero-long-payload-");
+    let s_pos = b.str("action-pos-long-payload-");
+    let s_end = b.str("-action-suffix");
+    let cmd_name = b.str("notify");
+
+    let mut slots = Vec::new();
+    let mut actions = Vec::new();
+    for i in 0..4usize {
+        let init = b.constant(&Value::str(""));
+        let target = b.slot(&format!("dst{i}"), str_ty, init);
+        slots.push(target);
+
+        // Action with event param p0 (number): computes a >48B pure string RHS, writes `dst{i}`,
+        // then emits `Command("notify", 0)` — write target & command must stay in place.
+        let mut asm = Asm::new();
+        let else_lbl = asm.label();
+        let end_lbl = asm.label();
+        asm.load_param(0);
+        asm.simple(Opcode::BindLocal);
+        asm.load_local(0);
+        asm.number(0.0);
+        asm.simple(Opcode::Eq);
+        asm.jump_if_false(else_lbl);
+        asm.str(s_zero);
+        asm.jump(end_lbl);
+        asm.place(else_lbl);
+        asm.str(s_pos);
+        asm.place(end_lbl);
+        asm.str(s_end);
+        asm.simple(Opcode::Concat);
+        asm.str(s_zero);
+        asm.simple(Opcode::Concat);
+        asm.str(s_pos);
+        asm.simple(Opcode::Concat);
+        asm.simple(Opcode::DropLocal);
+        asm.store_slot(target);
+        asm.command(cmd_name, 0);
+        asm.simple(Opcode::Unit);
+        let code = b.code(asm);
+        actions.push(b.action(&format!("act{i}"), &[("p", num_ty)], &[target], code));
+    }
+
+    let orig = b.finish().unwrap();
+    let mut shared = orig.clone();
+    let r2 = shared.share_all_code();
+    assert_eq!(r2.functions_added, 1, "expected 1 shared pure RHS function across 4 actions");
+    assert_eq!(r2.bodies_rewritten, 4);
+    assert!(r2.pool_bytes_after < r2.pool_bytes_before);
+    shared.validate().unwrap();
+    let rt = Plan::decode(&shared.encode()).unwrap();
+    rt.validate().unwrap();
+    assert_eq!(rt.structure(), shared.structure());
+
+    #[derive(Default, PartialEq, Debug)]
+    struct ActionLog { param: f64, events: Vec<String> }
+    impl Scope for ActionLog {
+        fn executable(&self, _: u32) -> Option<std::rc::Rc<[exact_core_eval::Step]>> { None }
+        fn cut(&self, region: Option<u32>) -> Option<u16> { region.is_none().then_some(0) }
+        fn slot(&mut self, _: SlotsId, _: usize) -> Result<Value, Trap> { Ok(Value::Unit) }
+        fn param(&self, index: u16, _pc: usize) -> Result<Value, Trap> {
+            assert_eq!(index, 0);
+            Ok(Value::Number(self.param))
+        }
+        fn store(&mut self, slot: SlotsId, value: Value, _pc: usize) -> Result<(), Trap> {
+            self.events.push(format!("store:{}:{:?}", slot.0, value));
+            Ok(())
+        }
+        fn command(&mut self, name: exact_plan::StrId, args: Vec<Value>, _pc: usize) -> Result<(), Trap> {
+            self.events.push(format!("cmd:{}:{}", name.0, args.len()));
+            Ok(())
+        }
+    }
+
+    for (idx, &act) in actions.iter().enumerate() {
+        for p in [0.0, 5.0] {
+            let mut log_orig = ActionLog { param: p, events: Vec::new() };
+            let mut log_shared = ActionLog { param: p, events: Vec::new() };
+            let res_orig = run(&lower(orig.code(orig.action(act).body)).unwrap(), &orig, &mut log_orig);
+            let res_shared = run(&lower(shared.code(shared.action(act).body)).unwrap(), &shared, &mut log_shared);
+            assert_eq!(res_shared, res_orig);
+            assert_eq!(log_shared, log_orig, "action {idx} param={p} write/command sequence must match");
+            assert_eq!(log_shared.events.len(), 2);
+            assert!(log_shared.events[0].starts_with(&format!("store:{}:", slots[idx].0)));
+            assert!(log_shared.events[1].starts_with("cmd:"));
+        }
+    }
 }

@@ -119,7 +119,14 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32, const DOCUMENT: 
     // A host that shows the resting style reads no look but a pressed one, so another look's rows
     // need no support. A resting row can hold the same facts, so check each row alone.
     let ignores_looks = !DOCUMENT && !p.looks.is_empty();
-    let mut looks = p.looks.iter().flat_map(|l| l.bindings.iter()).peekable();
+    let looks: alloc::collections::BTreeSet<BindingsId> = if ignores_looks {
+        p.looks
+            .iter()
+            .flat_map(|l| l.bindings.iter())
+            .collect()
+    } else {
+        alloc::collections::BTreeSet::new()
+    };
     let plays = ignores_looks && host.plays_press();
     let pressed = exact_core::small_map(crate::pressed_rows(p).filter(|_| plays));
     let count = if ignores_looks {
@@ -181,7 +188,7 @@ pub(super) fn inspect_rows<const DATA: bool, const SELECT: u32, const DOCUMENT: 
     for (index, b) in p.bindings.iter().enumerate() {
         let id = BindingsId(index as u32);
         let switch_size = SELECT & LISTS != 0 && implicit_control_size(&b);
-        let look = ignores_looks && looks.next_if_eq(&id).is_some();
+        let look = ignores_looks && looks.contains(&id);
         let (b, look) = pressed.get(&id).map_or((b, look), |row| (*row, false));
         if b.kind == BindingKind::Style && !b.written {
             site(AdmissionSite::Binding(id), "style-binding.implied");

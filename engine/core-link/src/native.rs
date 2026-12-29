@@ -461,6 +461,11 @@ pub(super) fn body_links(p: &Plan, session: bool, any: bool) -> Result<String, S
                 bodies.insert(p.code_at(row));
             }
         });
+        for row in &p.functions {
+            if row.body.len > 0 && !p.is_arithmetic_function(row) {
+                bodies.insert(p.code_at(row.body));
+            }
+        }
     }
     // Local packages can relocate every string operand without changing a host feature.
     // Validate the same code as a release, then resolve it from the current plan on boot.
