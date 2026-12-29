@@ -1086,8 +1086,8 @@ pub(crate) fn prune_nested_dag(
     }
 }
 
-/// Match `prop != ""` where `prop` is an unshadowed `string` prop of `c` (not shadowed by
-/// a local `for`/`let`/`match` binding or a same-named `state`/`derive`).
+/// Match `prop != ""` (`string` prop) or `prop` (`bool` prop) where `prop` is an unshadowed
+/// prop of `c` (not shadowed by a local `for`/`let`/`match` binding or a same-named `state`/`derive`).
 fn empty_string_guard_prop<'a>(
     cond: &'a Expr,
     c: &'a Component,
@@ -1097,15 +1097,16 @@ fn empty_string_guard_prop<'a>(
     while let Expr::Typed(inner, ..) = cur {
         cur = inner;
     }
-    let Expr::Binary(contract_syntax::BinOp::Ne, l, r, _) = cur else {
-        return None;
-    };
-    let prop_name = match (l.as_ref(), r.as_ref()) {
-        (Expr::Ident(n, _), Expr::Str(s, _)) | (Expr::Str(s, _), Expr::Ident(n, _))
-            if s.is_empty() =>
-        {
-            n.as_str()
-        }
+    let (prop_name, expected_ty) = match cur {
+        Expr::Binary(contract_syntax::BinOp::Ne, l, r, _) => match (l.as_ref(), r.as_ref()) {
+            (Expr::Ident(n, _), Expr::Str(s, _)) | (Expr::Str(s, _), Expr::Ident(n, _))
+                if s.is_empty() =>
+            {
+                (n.as_str(), "string")
+            }
+            _ => return None,
+        },
+        Expr::Ident(n, _) => (n.as_str(), "bool"),
         _ => return None,
     };
     if shadowed.contains(&prop_name)
@@ -1117,7 +1118,7 @@ fn empty_string_guard_prop<'a>(
     c.props
         .iter()
         .find(|p| p.name == prop_name)
-        .filter(|p| matches!(p.ty.as_ref(), Some(contract_syntax::TypeExpr::Named(t, _)) if t == "string"))
+        .filter(|p| matches!(p.ty.as_ref(), Some(contract_syntax::TypeExpr::Named(t, _)) if t == expected_ty))
         .map(|p| p.name.as_str())
 }
 

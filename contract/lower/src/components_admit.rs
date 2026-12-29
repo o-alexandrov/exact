@@ -292,6 +292,7 @@ fn use_contexts<'a>(
     untyped_actions: &BTreeMap<&str, Signatures<'_>>,
     boxed: &dyn Fn(&str) -> bool,
     around: &Around<'_>,
+    retained_scrollers: &BTreeSet<&str>,
     strict: bool,
     root_plain: bool,
     mounted_refs: bool,
@@ -379,6 +380,7 @@ fn use_contexts<'a>(
                         }
                         match cur {
                             Expr::Str(s, _) => s.is_empty(),
+                            Expr::Bool(false, _) => true,
                             Expr::Ident(fwd, _) if explicit => {
                                 !shadowed.contains(&fwd.as_str())
                                     && caller_guards.is_some_and(|set| set.contains(fwd.as_str()))
@@ -387,8 +389,14 @@ fn use_contexts<'a>(
                         }
                     })
                 });
-                let reads_place = at.dialog && around.reads_dialog(name, children, mounted_refs)
-                    || at.scroller && around.scrollers.contains(name.as_str());
+                let reads_place = at.dialog
+                    && around.reads_dialog(file, name, args, children, mounted_refs, &shadowed)
+                    || at.scroller
+                        && if guard_ok {
+                            retained_scrollers.contains(name.as_str())
+                        } else {
+                            around.scrollers.contains(name.as_str())
+                        };
                 let sized_scroll = strict
                     && around.sized_children.contains(name.as_str())
                     && around.children_may_scroll(children);
@@ -505,6 +513,10 @@ struct Around<'a> {
     /// Those that themselves (or through a callee) carry an external `ID_REFS` attribute
     /// (e.g. `commandfor`, `popovertarget`, `aria-labelledby`, `aria-controls`).
     naming: BTreeSet<&'a str>,
+    /// For components in `naming` whose every direct and transitive external `ID_REFS`
+    /// attribute evaluates to `""` whenever a fixed set of their own unshadowed `string`
+    /// props are `""`, the required empty prop names (e.g. `ButtonCore` -> `{appleMenu, menu}`).
+    naming_empty_props: BTreeMap<&'a str, BTreeSet<String>>,
     /// Those with a `list` or a `scroll`.
     scrollers: BTreeSet<&'a str>,
     /// Whether a paragraph can hold a shared call. The Android source host takes only the runs
@@ -524,7 +536,7 @@ pub fn preview_types(checked: Checked<'_>) -> contract_types::Types {
         file,
         &types,
         &checked.expanded,
-        &Around::new(&file.components, false).tied,
+        &Around::new(file, false).tied,
     );
     let known = signatures
         .into_iter()
@@ -534,19 +546,23 @@ pub fn preview_types(checked: Checked<'_>) -> contract_types::Types {
 }
 
 impl<'a> Around<'a> {
-    fn new(components: &'a [Component], runs: bool) -> Self {
-        let naming: BTreeSet<_> = (components.iter())
+    fn new(file: &'a contract_syntax::File, runs: bool) -> Self {
+        let components = &file.components;
+        let direct_naming: BTreeSet<_> = (components.iter())
             .filter(|c| names_elsewhere(c))
             .map(|c| c.name.as_str())
             .collect();
         let ids = |c: &Component| Node::walk(&c.view).any(|n| attrs_of(n).any(|a| a.name == "id"));
         let scrolls = |n: &Node| matches!(n, Node::Element { tag, .. } if is_scroller(tag));
         let has_scroll = |n: &Node| matches!(n, Node::Element { tag, .. } if tag == "scroll");
+        let naming = holding(components, |c| direct_naming.contains(c.name.as_str()));
+        let naming_empty_props = compute_naming_empty_props(file, &naming);
         Self {
             tied: holding(components, |c| {
-                naming.contains(c.name.as_str()) || !naming.is_empty() && ids(c)
+                direct_naming.contains(c.name.as_str()) || !direct_naming.is_empty() && ids(c)
             }),
-            naming: holding(components, |c| naming.contains(c.name.as_str())),
+            naming,
+            naming_empty_props,
             scrollers: holding(components, |c| Node::walk(&c.view).any(scrolls)),
             runs,
             scroll_holders: holding(components, |c| Node::walk(&c.view).any(has_scroll)),
@@ -575,13 +591,57 @@ impl<'a> Around<'a> {
     /// When `mounted_refs` is true (explicit web build with `web_mounted_references: true`),
     /// plain `id` attributes resolve in the browser after mount, so only components or slot
     /// children carrying external `ID_REFS` (`commandfor`, `popovertarget`, `aria-*`) stay inline.
-    fn reads_dialog(&self, name: &str, children: &[Node], mounted_refs: bool) -> bool {
-        let set = if mounted_refs { &self.naming } else { &self.tied };
-        set.contains(name)
+    /// If every external `ID_REFS` attribute of `name` (directly or transitively) is proved
+    /// empty (`""`) from the call's arguments/defaults, that specific call cannot name any
+    /// element of the enclosing dialog and may share its compiled definition.
+    fn call_naming_empty(
+        &self,
+        file: &contract_syntax::File,
+        name: &str,
+        args: &[Attr],
+    ) -> bool {
+        let Some(req) = self.naming_empty_props.get(name) else {
+            return false;
+        };
+        req.iter().all(|prop| {
+            let Some((mut cur, _explicit)) =
+                crate::components_svg_tint::resolved_use_arg(file, name, args, prop)
+            else {
+                return false;
+            };
+            while let Expr::Typed(inner, ..) = cur {
+                cur = inner;
+            }
+            matches!(cur, Expr::Str(s, _) if s.is_empty())
+        })
+    }
+
+    fn reads_dialog(
+        &self,
+        file: &contract_syntax::File,
+        name: &str,
+        args: &[Attr],
+        children: &[Node],
+        mounted_refs: bool,
+        _shadowed: &[&str],
+    ) -> bool {
+        if !mounted_refs {
+            return self.tied.contains(name)
+                || Node::walk(children).any(|n| {
+                    attrs_of(n).any(|a| a.name == "id" || ID_REFS.contains(&a.name.as_str()))
+                        || matches!(n, Node::Use { name, .. } if self.tied.contains(name.as_str()))
+                });
+        }
+        let self_names =
+            self.naming.contains(name) && !self.call_naming_empty(file, name, args);
+        self_names
             || Node::walk(children).any(|n| {
                 attrs_of(n).any(|a| {
-                    (!mounted_refs && a.name == "id") || ID_REFS.contains(&a.name.as_str())
-                }) || matches!(n, Node::Use { name, .. } if set.contains(name.as_str()))
+                    ID_REFS.contains(&a.name.as_str())
+                        && !matches!(&a.value, Expr::Str(s, _) if s.is_empty())
+                }) || matches!(n, Node::Use { name, args, .. }
+                    if self.naming.contains(name.as_str())
+                        && !self.call_naming_empty(file, name, args))
             })
     }
 }
@@ -633,6 +693,228 @@ fn names_elsewhere(c: &Component) -> bool {
         arms.extend((inner.into_iter()).map(|arm| (arm.iter().collect(), ids.clone())));
     }
     false
+}
+
+/// Whether `expr` is guaranteed to evaluate to `""` whenever every prop recorded in `req`
+/// is `""`, respecting lexical shadowing and component `state` / `derive` bindings.
+fn expr_empty_when_props_empty<'a>(
+    mut expr: &'a Expr,
+    derives: &BTreeMap<&'a str, &'a Expr>,
+    states: &BTreeSet<&'a str>,
+    string_props: &BTreeSet<&'a str>,
+    shadowed: &[&str],
+    seen_derives: &mut BTreeSet<&'a str>,
+    req: &mut BTreeSet<String>,
+) -> bool {
+    while let Expr::Typed(inner, ..) = expr {
+        expr = inner;
+    }
+    match expr {
+        Expr::Str(s, _) => s.is_empty(),
+        Expr::Ident(id, _) => {
+            let name = id.as_str();
+            if shadowed.contains(&name) || states.contains(name) {
+                return false;
+            }
+            if let Some(&d) = derives.get(name) {
+                if !seen_derives.insert(name) {
+                    return false;
+                }
+                let ok = expr_empty_when_props_empty(
+                    d,
+                    derives,
+                    states,
+                    string_props,
+                    &[],
+                    seen_derives,
+                    req,
+                );
+                seen_derives.remove(name);
+                return ok;
+            }
+            if string_props.contains(name) {
+                req.insert(name.to_owned());
+                return true;
+            }
+            false
+        }
+        Expr::Ternary(_, yes, no, _) => {
+            expr_empty_when_props_empty(yes, derives, states, string_props, shadowed, seen_derives, req)
+                && expr_empty_when_props_empty(no, derives, states, string_props, shadowed, seen_derives, req)
+        }
+        _ => false,
+    }
+}
+
+/// For every component in `naming`, compute the minimal set of its own unshadowed `string`
+/// props whose emptiness (`""`) proves every direct and transitive external `ID_REFS`
+/// attribute inside the component evaluates to `""`.
+fn compute_naming_empty_props<'a>(
+    file: &'a contract_syntax::File,
+    naming: &BTreeSet<&'a str>,
+) -> BTreeMap<&'a str, BTreeSet<String>> {
+    let components = &file.components;
+    let by_name: BTreeMap<&str, &Component> = components.iter().map(|c| (c.name.as_str(), c)).collect();
+    let mut provable: BTreeMap<&'a str, BTreeSet<String>> = BTreeMap::new();
+    for c in components {
+        let derives: BTreeMap<&str, &Expr> = c.derives.iter().map(|d| (d.name.as_str(), &d.expr)).collect();
+        let states: BTreeSet<&str> = c.states.iter().map(|s| s.name.as_str()).collect();
+        let string_props: BTreeSet<&str> = c
+            .props
+            .iter()
+            .filter(|p| matches!(p.ty.as_ref(), Some(contract_syntax::TypeExpr::Named(t, _)) if t == "string"))
+            .map(|p| p.name.as_str())
+            .collect();
+        let mut req = BTreeSet::new();
+        let mut ok = true;
+        let mut arms: Vec<(Vec<(&Node, Vec<&str>)>, Vec<&Expr>)> = vec![(
+            c.view.iter().map(|n| (n, Vec::new())).collect(),
+            Vec::new(),
+        )];
+        while let Some((mut nodes, mut ids)) = arms.pop() {
+            let mut refs: Vec<(&Expr, Vec<&str>)> = Vec::new();
+            let mut inner: Vec<Vec<(&Node, Vec<&str>)>> = Vec::new();
+            while let Some((n, sh)) = nodes.pop() {
+                for a in attrs_of(n) {
+                    if a.name == "id" {
+                        ids.push(&a.value);
+                    } else if ID_REFS.contains(&a.name.as_str()) {
+                        refs.push((&a.value, sh.clone()));
+                    }
+                }
+                let is_arm_node = matches!(
+                    n,
+                    Node::When { .. }
+                        | Node::Match { .. }
+                        | Node::MatchArms { .. }
+                        | Node::Each { .. }
+                );
+                for (kids, binds) in n.scoped_child_lists() {
+                    let next_sh = if binds.is_empty() {
+                        sh.clone()
+                    } else {
+                        let mut s = sh.clone();
+                        s.extend(binds.iter());
+                        s
+                    };
+                    if is_arm_node {
+                        inner.push(kids.iter().map(|k| (k, next_sh.clone())).collect());
+                    } else {
+                        nodes.extend(kids.iter().map(|k| (k, next_sh.clone())));
+                    }
+                }
+            }
+            let known = |id: &Expr| ids.iter().any(|at| contract_syntax::same::same(at, id));
+            for (r, sh) in refs {
+                if !known(r) {
+                    let mut seen = BTreeSet::new();
+                    if !expr_empty_when_props_empty(
+                        r,
+                        &derives,
+                        &states,
+                        &string_props,
+                        &sh,
+                        &mut seen,
+                        &mut req,
+                    ) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            arms.extend(inner.into_iter().map(|arm| (arm, ids.clone())));
+        }
+        if ok {
+            provable.insert(c.name.as_str(), req);
+        }
+    }
+    // Fixpoint propagation across `Node::Use` calls so wrapper components (e.g. `Button`,
+    // `ButtonBase`, `ButtonIcon`) inherit only the non-empty-defaulted props of their callees.
+    loop {
+        let mut changed = false;
+        let keys: Vec<&'a str> = provable.keys().copied().collect();
+        for cname in keys {
+            let Some(&c) = by_name.get(cname) else {
+                continue;
+            };
+            let derives: BTreeMap<&str, &Expr> = c.derives.iter().map(|d| (d.name.as_str(), &d.expr)).collect();
+            let states: BTreeSet<&str> = c.states.iter().map(|s| s.name.as_str()).collect();
+            let string_props: BTreeSet<&str> = c
+                .props
+                .iter()
+                .filter(|p| matches!(p.ty.as_ref(), Some(contract_syntax::TypeExpr::Named(t, _)) if t == "string"))
+                .map(|p| p.name.as_str())
+                .collect();
+            let mut added = BTreeSet::new();
+            let mut ok = true;
+            let mut work: Vec<(&Node, Vec<&str>)> = c.view.iter().map(|n| (n, Vec::new())).collect();
+            while let Some((n, sh)) = work.pop() {
+                if let Node::Use { name, args, .. } = n {
+                    if naming.contains(name.as_str()) {
+                        let Some(callee_req) = provable.get(name.as_str()) else {
+                            ok = false;
+                            break;
+                        };
+                        for prop in callee_req {
+                            let arg_expr = args
+                                .iter()
+                                .find(|a| a.name == *prop)
+                                .map(|a| &a.value)
+                                .or_else(|| file.prop_default(name, prop));
+                            let Some(val) = arg_expr else {
+                                ok = false;
+                                break;
+                            };
+                            let mut seen = BTreeSet::new();
+                            if !expr_empty_when_props_empty(
+                                val,
+                                &derives,
+                                &states,
+                                &string_props,
+                                &sh,
+                                &mut seen,
+                                &mut added,
+                            ) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                for (kids, binds) in n.scoped_child_lists() {
+                    let next_sh = if binds.is_empty() {
+                        sh.clone()
+                    } else {
+                        let mut s = sh.clone();
+                        s.extend(binds.iter());
+                        s
+                    };
+                    work.extend(kids.iter().map(|k| (k, next_sh.clone())));
+                }
+            }
+            if !ok {
+                provable.remove(cname);
+                changed = true;
+            } else if let Some(entry) = provable.get_mut(cname) {
+                let before = entry.len();
+                entry.extend(added);
+                if entry.len() != before {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    provable.retain(|name, _| naming.contains(name));
+    provable
 }
 
 /// The components that `holds` accepts, and those that call one.
@@ -707,7 +989,7 @@ fn propagate_empty_guards(
             let own_empty_props: BTreeSet<&str> = c
                 .props
                 .iter()
-                .filter(|p| matches!(p.ty.as_ref(), Some(contract_syntax::TypeExpr::Named(t, _)) if t == "string"))
+                .filter(|p| matches!(p.ty.as_ref(), Some(contract_syntax::TypeExpr::Named(t, _)) if matches!(t.as_str(), "string" | "bool")))
                 .map(|p| p.name.as_str())
                 .collect();
             let mut forwarded: Vec<String> = Vec::new();
@@ -1052,7 +1334,7 @@ pub(crate) fn prepare_with_expanded_tier(
     let mut candidates = BTreeMap::new();
     let mut images = BTreeMap::new();
     let around =
-        std::cell::LazyCell::new(|| Around::new(&file.components, !options.android_target));
+        std::cell::LazyCell::new(|| Around::new(file, !options.android_target));
     let signatures = std::cell::LazyCell::new(|| {
         crate::components_frames::bare_signatures(file, types, expanded, &around.tied)
     });
@@ -1432,7 +1714,16 @@ pub(crate) fn prepare_with_expanded_tier(
         if let Some(t) = t_iter {
             eprintln!("[exact-profile]     admit.iter#{admit_iters} (keep={}): {:.1}ms", keep.len(), t.elapsed().as_secs_f64() * 1000.0);
         }
-        let mut chains = contract_syntax::inline::CallChainInterner::new();
+            let mut chains = contract_syntax::inline::CallChainInterner::new();
+        // Reuse the already-pruned retained bodies in `called` (where dead `if prop != ""`
+        // arms have been stripped by `expand_selective_sites_with_guards`) with the existing
+        // transitive `holding` walk so a scroller only inside a pruned dead arm (e.g.
+        // `Image -> if zoomId != "": ImageOverlayPreview -> DialogSurface -> scroll`) does
+        // not taint empty-guard callers under `viewport-fit` / `-exact-safe-area-*`.
+        let retained_scrollers = holding(&called, |c| {
+            Node::walk(&c.view)
+                .any(|n| matches!(n, Node::Element { tag, .. } if is_scroller(tag)))
+        });
         // Collect use contexts from the expanded root AND from kept component bodies (for nested DAG uses).
         let mut contexts = use_contexts(
             file,
@@ -1450,6 +1741,7 @@ pub(crate) fn prepare_with_expanded_tier(
             &untyped_actions,
             &boxed,
             &around,
+            &retained_scrollers,
             strict,
             false,
             options.web_target && options.web_mounted_references,
@@ -1506,6 +1798,7 @@ pub(crate) fn prepare_with_expanded_tier(
                         &untyped_actions,
                         &boxed,
                         &around,
+                        &retained_scrollers,
                         strict,
                         true,
                         options.web_target && options.web_mounted_references,

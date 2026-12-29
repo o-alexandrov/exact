@@ -146,8 +146,8 @@ pub fn is_popover(attrs: &[Attr]) -> bool {
     attrs.iter().any(|a| a.name == "popover")
 }
 
-/// Replace `if prop != "": then else: otherwise` with `otherwise` inside a shared body
-/// when every retained caller is proved to pass `prop == ""`, respecting lexical shadowing.
+/// Replace `if prop != "":` or `if prop:` with `otherwise` inside a shared body when every
+/// retained caller is proved to pass `""` or `false`, respecting lexical shadowing.
 pub(super) fn prune_empty_string_guard_arms(nodes: &mut Vec<Node>, props: &BTreeSet<String>) {
     fn go(nodes: &mut Vec<Node>, props: &BTreeSet<String>, shadowed: &mut Vec<String>) {
         let mut i = 0;
@@ -158,18 +158,20 @@ pub(super) fn prune_empty_string_guard_arms(nodes: &mut Vec<Node>, props: &BTree
                     while let Expr::Typed(inner, ..) = cur {
                         cur = inner;
                     }
-                    matches!(
-                        cur,
-                        Expr::Binary(crate::BinOp::Ne, l, r, _)
-                            if matches!(
-                                (l.as_ref(), r.as_ref()),
-                                (Expr::Ident(n, _), Expr::Str(s, _))
-                                    | (Expr::Str(s, _), Expr::Ident(n, _))
-                                    if s.is_empty()
-                                        && props.contains(n.as_str())
-                                        && !shadowed.iter().any(|b| b == n)
-                            )
-                    )
+                    match cur {
+                        Expr::Binary(crate::BinOp::Ne, l, r, _) => matches!(
+                            (l.as_ref(), r.as_ref()),
+                            (Expr::Ident(n, _), Expr::Str(s, _))
+                                | (Expr::Str(s, _), Expr::Ident(n, _))
+                                if s.is_empty()
+                                    && props.contains(n.as_str())
+                                    && !shadowed.iter().any(|b| b == n)
+                        ),
+                        Expr::Ident(n, _) => {
+                            props.contains(n.as_str()) && !shadowed.iter().any(|b| b == n)
+                        }
+                        _ => false,
+                    }
                 }
                 _ => false,
             };
