@@ -701,9 +701,12 @@ impl Facts {
         self.dialog_row_handlers
             .borrow_mut()
             .extend(d.dialog_row_handlers.iter().copied());
-        self.outer_item_reads
-            .borrow_mut()
-            .extend(d.outer_item_reads.iter().copied());
+        {
+            let mut target = self.outer_item_reads.borrow_mut();
+            for (&k, v) in &d.outer_item_reads {
+                target.entry(k).or_default().extend(v.iter().copied());
+            }
+        }
         if d.used_frame_cut { self.used_frame_cut.set(true); }
         let const_renames = crate::expr::fns::merge_printed(
             &mut self.printed_fns.borrow_mut(),
@@ -812,7 +815,7 @@ pub(crate) struct ViewWorkerDelta {
     part_rules: BTreeSet<String>,
     dialog_row_ids: BTreeMap<usize, String>,
     dialog_row_handlers: BTreeSet<u32>,
-    outer_item_reads: BTreeSet<(exact_plan::RegionsId, exact_plan::RegionsId)>,
+    outer_item_reads: BTreeMap<(exact_plan::RegionsId, exact_plan::RegionsId), BTreeSet<Option<u64>>>,
     derive_functions: BTreeMap<u32, crate::derive::DeriveEntry>,
     used_frame_cut: bool,
     printed_fns: crate::expr::fns::Printed,

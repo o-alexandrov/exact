@@ -312,9 +312,9 @@ pub(crate) fn framed_candidate<'a>(
                 // admission (`Around::sized_children` in `components_admit.rs`) keeps any call
                 // whose `children` hold a `scroll` inline while allowing scroll-free callers
                 // (e.g. ButtonCore, CardSurface, FieldLabel) to share a frame.
-                *saw_framed_feature |=
+                saw_framed_feature |=
                     matches!(tag.as_str(), "button" | "link" | "input" | "textarea");
-                if is_scroller(tag) && !in_svg {
+                if is_scroller(tag) && !svg_root {
                     framed_scroller(attrs)?;
                     // The rows of a list lower by the list around them, and the caller lowers
                     // `children`.
@@ -1201,7 +1201,7 @@ fn has_unkept_use<'a>(
                     has_children_slot(c)
                         || !inlineable_pure_child(target)
                         || by_name.get(target.as_str()).is_some_and(|child| {
-                            crate::components_svg_tint::has_inline_unproved_svg_tint(child, args)
+                            crate::components_svg_tint::has_inline_unproved_svg_tint(file, child, args)
                         })
                 };
                 if unkept {

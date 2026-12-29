@@ -106,6 +106,7 @@ impl Lowerer<'_> {
             self.sharing.arm = None;
         }
         Ok(())
+    }
 
     /// Factor repeated closed top-level `&&` conjuncts across root timer gates into lazy
     /// `@gate:N` derives. Uses span-erased AST grouping first so each promoted conjunct is

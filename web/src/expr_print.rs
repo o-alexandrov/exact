@@ -35,6 +35,20 @@ pub(crate) fn print(form: &str, args: &[impl AsRef<str>]) -> String {
 }
 
 impl Entry {
+    pub(super) fn pure_known(&self) -> bool {
+        self.value.is_some()
+            && self.binding.is_none()
+            && self.subject.is_none()
+            && !self.failure
+            && (matches!(self.js.as_str(), "null" | "true" | "false")
+                || (self.js.starts_with('"') && self.js.ends_with('"'))
+                || (self.js.starts_with('\'') && self.js.ends_with('\''))
+                || (!self.js.is_empty()
+                    && self.js.bytes().all(|b| {
+                        b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'+' | b'e' | b'E')
+                    })))
+    }
+
     pub(super) fn simple_read(&self) -> bool {
         !self.js.starts_with('[')
             && self

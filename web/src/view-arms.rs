@@ -301,8 +301,8 @@ pub(super) fn emit(
                     || (plan.router.is_some()
                         && crate::regions::data_arms::subject_reads_route(plan, id, false));
                 if joined && !route_selector {
-                    let yes_fn = yes.strip_suffix(&format!("(k{args})"));
-                    let no_fn = no.strip_suffix(&format!("(k{args})"));
+                    let yes_fn = yes.strip_suffix(&format!("(k{params})"));
+                    let no_fn = no.strip_suffix(&format!("(k{params})"));
                     let frame_args = if index.is_some() {
                         "[undefined,...a],[undefined,...b]"
                     } else {
@@ -347,7 +347,7 @@ pub(super) fn emit(
             }
             if joined {
                 let some_fn = some.strip_suffix(&format!("(k{some_args})"));
-                let none_fn = none.strip_suffix(&format!("(k{none_args})"));
+                let none_fn = none.strip_suffix(&format!("(k{params})"));
                 let some_frame = if index.is_some() {
                     "[v,...a],[undefined,...b]"
                 } else {

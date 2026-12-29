@@ -1177,7 +1177,7 @@ impl<'a> NodeContext<'a> {
                 && plan.facts.binding_graph.get()
                 && row_plan
                     .as_ref()
-                    .is_some_and(|rp| !rp.dominated && rp.fast.is_empty());
+                    .is_some_and(|rp| match rp { crate::binding_elide::RowPlan::Shared(_) => true, crate::binding_elide::RowPlan::Local(_, fast) => fast.is_empty() });
             let fields = range_rows::fields(census, scope, id, level, site_key, &attrs);
             let mut fields = if tag == "a"
                 && namespace == crate::projection::nodes::HTML

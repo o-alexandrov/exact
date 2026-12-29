@@ -185,6 +185,7 @@ helpers! {
         "let handled=false;e.handleLength=()=>{handled=true};",
         "queueMicrotask(()=>{if(!handled)reportError(e)});throw e;}"
     ),
+    CheckNum => "function $nv(v,p,s){if(!Number.isFinite(v)||(!s&&v<0))throw Error('Invalid '+p);return v}",
     Finite => include_str!("finite.js"),
     FiniteParts => include_str!("finite-parts.js"),
     Data => include_str!("dataset.js"),

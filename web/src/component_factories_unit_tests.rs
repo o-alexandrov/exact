@@ -714,6 +714,7 @@ component Clock:
     assert!(timed("\n      Clock()", ""));
     let rows = "\n      for id in [1, 2] key=id:\n        column:\n          Clock()";
     assert!(!timed("", rows));
+}
 
 /// Deterministic equivalence harness: compares serial per-item fresh worker prep against
 /// amortized per-worker reuse across cold misses, mixed cached/uncached items, and warm hits

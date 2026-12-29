@@ -363,9 +363,6 @@ pub enum Factory {
 
 /// Wrap a checked graph in the same factory as named app.ts sources.
 pub fn factory_esm<'a>(
-
-/// Wrap a checked graph in the same per-login factory as named app.ts sources.
-pub fn account_esm<'a>(
     tools: &Tools,
     factory: Factory,
     entry: &str,
@@ -774,6 +771,7 @@ fn web_uploads_exclude_the_native_reader() {
     let snapshot = snapshot::stage(app.path(), "app.ts", None, None, None).unwrap();
     assert!(snapshot.work.reader);
     assert!(!snapshot.work.runtime_http);
+}
 
 #[cfg(test)]
 mod resident_tests {

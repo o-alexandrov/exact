@@ -666,17 +666,16 @@ pub(super) fn finite_lower(
     // Defer derive registration during probing using the existing `pending_derives` queue.
     // Only derives whose `d<id>(` call actually survives in the final emitted `js` are defined;
     // unfolded static-CSS derives and failed-probe derives never run `derive::define()`.
-    let owned_pending = scope.pending_derives.is_none().then(|| {
-        let q = crate::derive::Pending::default();
-        scope.pending_derives = Some(q.clone());
-        q
-    });
     #[cfg(test)]
     let use_lazy = !plan.facts.inline_finite_conditions_seed.get();
     #[cfg(not(test))]
     let use_lazy = true;
     scope.lazy_conditions = use_lazy;
-    scope.pending_derives = (use_lazy && plan.facts.derive_cache.get()).then(Default::default);
+    let owned_pending = (use_lazy && plan.facts.derive_cache.get() && scope.pending_derives.is_none()).then(|| {
+        let q = crate::derive::Pending::default();
+        scope.pending_derives = Some(q.clone());
+        q
+    });
     let mut traps = false;
     let mut prelude = String::new();
     let value = super::lower_checked_with_locals(

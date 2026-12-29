@@ -178,7 +178,7 @@ impl Site<'_> {
         // Keep their order and the first cache key. Development counts each read.
         if !census.development {
             styles.dedup_by(|(_, later), (_, prev)| {
-                let (Some((_, a)), Some((_, b))) = (&later.cache, &prev.cache) else {
+                let (Some((_, _, _, a)), Some((_, _, _, b))) = (&later.cache, &prev.cache) else {
                     return false;
                 };
                 if a != b {

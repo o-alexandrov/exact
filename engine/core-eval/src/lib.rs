@@ -1093,14 +1093,29 @@ pub mod op {
         if f.depth >= MAX_CALL_DEPTH {
             return Err(Trap::CallDepth { pc: s.pc });
         }
-        let args: Vec<Value> = f.stack.drain(at..).collect();
+        let locals_base = f.locals.len();
+        f.locals.extend(f.stack.drain(at..));
         let steps = crate::steps::lower(&body).map_err(|_| malformed())?;
         let mut sub = Frame {
-            locals: args,
+            stack_base: f.stack.len(),
+            locals_base,
+            callback_base: f.callbacks.len(),
+            stack: f.stack,
+            locals: f.locals,
+            callbacks: f.callbacks,
+            steps: &steps,
+            plan: f.plan,
+            scope: f.scope,
+            fuel: f.fuel,
+            next: 0,
+            done: false,
+            callback_end: usize::MAX,
             depth: f.depth + 1,
-            ..Frame::new(&steps, f.plan, f.scope, f.fuel)
+            cut: f.cut,
         };
         let result = execute(&mut sub)?;
+        sub.stack.truncate(sub.stack_base);
+        sub.locals.truncate(sub.locals_base);
         f.stack.push(result);
         Ok(())
     }

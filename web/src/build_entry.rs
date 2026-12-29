@@ -222,7 +222,8 @@ fn build_cached(
                                 .into_iter()
                                 .filter_map(|(used, name)| used.then_some(name))
                                 .collect::<Vec<_>>(),
-                                prev.account,
+                                prev.account.then_some(exact_js_ts_build::Factory::Login),
+                                None,
                                 Some(&mut app_bundle),
                                 |path| session.record_input_lookup(path),
                             )
@@ -334,6 +335,7 @@ fn build_cached(
                         });
                     }
                 }
+            }
         }
     }
     if options.development && result.exit_code == 0 && dev_ios_emit_enabled() {

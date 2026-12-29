@@ -709,6 +709,10 @@ pub(super) fn shared_list(
         helpers: Helpers::default(),
         traps: false,
         refuses: false,
+        scalar: false,
+        option: false,
+        bool_val: false,
+        scalar_text: false,
     });
     name
 }

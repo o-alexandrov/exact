@@ -520,11 +520,11 @@ fn group_lists(plan: &Plan) -> bool {
     }
 }
 
-#[cfg(test)]
 pub(crate) fn runtime(scoped: bool, journal: bool, root_only: bool) -> String {
     cache_runtime(scoped, journal, root_only, false)
 }
 
+#[cfg(test)]
 pub(crate) fn for_page(plan: &Plan, scoped: bool, journal: bool, root_only: bool) -> String {
     cache_runtime(scoped, journal, root_only, group_lists(plan))
 }
@@ -1223,14 +1223,15 @@ fn define(plan: &Plan, root: u32) -> Result<(), String> {
                 let i = cap.route_slots[pos];
                 definition.push_str(&format!("const s{i}=routeLocal({i},k).value;"));
             }
-            if list_steps {
+            let close = if list_steps {
                 definition.push_str(&format!("return $derive('{id}|'+k,{},$run=>", d.unsettled));
                 body = format!("$run(()=>{body})");
                 ")"
             } else {
                 definition.push_str("return ");
-            }
-            definition.push_str(&format!("derived({id},k,{deps},()=>{body});}}"));
+                ""
+            };
+            definition.push_str(&format!("derived({id},k,{deps},()=>{body}){close};}}"));
             entry.insert(DeriveEntry::Raw(definition.into()));
         }
     }

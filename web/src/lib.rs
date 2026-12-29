@@ -734,7 +734,6 @@ fn prepare_inner(
     }
     let encoded_plan = plan.encode();
     digest.update(&encoded_plan);
-    drop(encoded_plan);
     let router_key = digest.clone().finalize().into();
     digest.update([u8::from(options.development)]);
     if census.session_selection {

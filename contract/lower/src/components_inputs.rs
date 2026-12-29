@@ -274,6 +274,8 @@ pub(crate) fn shared_inputs<'a>(
     sources.extend(c.states.iter().map(|s| (s.name.as_str(), &s.expr)));
     let scope = std::cell::OnceCell::new();
     let numbers = std::cell::OnceCell::new();
+    let cx = std::cell::OnceCell::new();
+    let resolved_derives = std::cell::OnceCell::new();
 
     let mut pending_nodes: Vec<(&Node, Vec<&str>)> = c.view.iter().rev().map(|n| (n, Vec::new())).collect();
     while let Some((node, shadowed)) = pending_nodes.pop() {
@@ -852,6 +854,117 @@ impl<'a> BoundedNumbers<'a> {
                 valid(&subst_values(&value, &inputs.collect()))
             })
     }
+}
+
+fn provably_valid_numeric_style(
+    cx: &crate::cx::LowerCx,
+    a: &Attr,
+    attr_name: &str,
+    rows: &[exact_kernel_style::StyleId],
+    props: &BTreeMap<&str, &contract_types::Ty>,
+    state_map: &BTreeMap<&str, &contract_types::Ty>,
+    resolved_derives: &BTreeMap<String, Expr>,
+    file: &contract_syntax::File,
+    shapes: &contract_types::Shapes,
+) -> bool {
+    const MAX_COMBINATIONS: usize = 64;
+    let expanded = contract_syntax::inline::subst_values(&a.value, resolved_derives);
+    let empty_scope = contract_types::Scope::default();
+    let check_num = |n: f64| {
+        let probe = Attr {
+            name: attr_name.to_owned(),
+            value: Expr::Number(n, a.span),
+            span: a.span,
+            written: a.written,
+        };
+        crate::values::check_style_value(
+            cx,
+            &probe,
+            rows,
+            &contract_types::Ty::Number,
+            &[],
+            &empty_scope,
+            shapes,
+        )
+        .is_ok()
+    };
+    // Separate branch conditions from returned values: when every returned result leaf
+    // (e.g. `outline == "" ? 0 : 0.5`, `off ? 0 : down ? 0.1 : hovered ? 0.08 : 0`) folds
+    // directly to a constant number, validate every leaf without enumerating condition vars.
+    let mut leaves = crate::components_frames::style_results(&expanded).peekable();
+    if leaves.peek().is_some()
+        && leaves.all(|leaf| {
+            crate::keyframes::constant_number(leaf, &file.fns).is_some_and(&check_num)
+        })
+    {
+        return true;
+    }
+    // Collect every prop read anywhere in the expanded expression (including fn arguments and
+    // ternary conditions, which `style_prop_reads` intentionally skips when tracing fn results).
+    let mut read_names: BTreeSet<&str> = BTreeSet::new();
+    for operand in expanded.walk() {
+        if let Expr::Ident(name, _) = operand {
+            if props.contains_key(name.as_str()) || state_map.contains_key(name.as_str()) {
+                read_names.insert(name.as_str());
+            }
+        }
+    }
+    let mut domains: Vec<(String, Vec<Expr>)> = Vec::with_capacity(read_names.len());
+    let mut total: usize = 1;
+    for name in read_names {
+        let Some(&ty) = props.get(name).or_else(|| state_map.get(name)) else {
+            return false;
+        };
+        let vals = match ty {
+            contract_types::Ty::Bool => {
+                vec![Expr::Bool(false, Span::default()), Expr::Bool(true, Span::default())]
+            }
+            contract_types::Ty::Enum(members) if !members.is_empty() => members
+                .iter()
+                .map(|m| Expr::Str(m.clone(), Span::default()))
+                .collect(),
+            _ => return false,
+        };
+        total = total.checked_mul(vals.len()).unwrap_or(usize::MAX);
+        if total > MAX_COMBINATIONS {
+            return false;
+        }
+        domains.push((name.to_owned(), vals));
+    }
+    let mut subst = BTreeMap::new();
+    fn check_all(
+        idx: usize,
+        domains: &[(String, Vec<Expr>)],
+        subst: &mut BTreeMap<String, Expr>,
+        check_one: &impl Fn(&BTreeMap<String, Expr>) -> bool,
+    ) -> bool {
+        if idx == domains.len() {
+            return check_one(subst);
+        }
+        let (name, vals) = &domains[idx];
+        for v in vals {
+            subst.insert(name.clone(), v.clone());
+            let ok = check_all(idx + 1, domains, subst, check_one);
+            subst.remove(name);
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+    check_all(0, &domains, &mut subst, &|env| {
+        let concrete = contract_syntax::inline::subst_values(&expanded, env);
+        let Some(n) = crate::keyframes::constant_number(&concrete, &file.fns) else {
+            return false;
+        };
+        check_num(n)
+    })
+}
+
+/// Whether every result leaf of a `flex` attribute is a valid literal CSS `flex` shorthand
+/// whose three longhands (`flex-grow`, `flex-shrink`, `flex-basis`) all pass both
+/// [`crate::values::flex_component`] and [`crate::values::check_style_value`], respecting
+/// lexical shadowing.
 
 fn provably_valid_literal_flex(
     a: &Attr,

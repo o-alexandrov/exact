@@ -185,6 +185,10 @@ pub(super) fn lower_ops(
         && !scope.shared_stores
         && !ops.iter().any(|i| fns::target(i.op) || i.op == Opcode::CallActionProp);
     let mut deferred_stores: Vec<String> = Vec::new();
+    let materialize = |name: String, value: &mut Entry, out: &mut String| {
+        out.push_str(&format!("var {name}={};", value.js));
+        value.js = name;
+    };
     // Both arms can use the same function-scoped variables. At a join reserve
     // the larger range so later assignments cannot overwrite a captured value.
     let next = std::cell::Cell::new(0usize);

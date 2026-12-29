@@ -1311,6 +1311,7 @@ component App:
                     &plan,
                     binding.expr,
                     &scope,
+                    0,
                     BindingsId(i as u32),
                     if reads.len() == 2 {
                         "unit()".into()

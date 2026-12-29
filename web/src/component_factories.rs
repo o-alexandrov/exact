@@ -99,7 +99,7 @@ fn dev_preemit_cache() -> &'static std::sync::Mutex<DevPreemitCache> {
 
 fn hash_code_deep(
     plan: &Plan,
-    code: Code,
+    code: exact_plan::Code,
     seen_derives: &mut std::collections::HashSet<u32>,
     seen_actions: &mut std::collections::HashSet<u32>,
     h: &mut sha2::Sha256,
@@ -1146,7 +1146,7 @@ fn emit_action_prop_arg(
         // A focus event goes on to an element around this one that reads `within`, and a press
         // to each element around it.
         let mut handlers = (0..plan.handlers.len() as u32).map(exact_plan::HandlersId);
-        let stop = if plan.focus_paths().iter().any(|id| runs(*id)) {
+        let stop = if plan.focus_paths().iter().any(|(_, id)| runs(*id)) {
             "e?.key&&e.stopPropagation();"
         } else if handlers
             .any(|id| crate::events::stop(plan.handler(id).event).is_empty() && runs(id))

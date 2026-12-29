@@ -89,6 +89,7 @@ impl Helper {
             | Helper::DynCss
             | Helper::Finite
             | Helper::FiniteParts => return None,
+            _ => return None,
         })
     }
 }
