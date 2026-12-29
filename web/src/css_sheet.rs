@@ -177,7 +177,7 @@ pub(crate) fn class_split(
         let Some(style) = StyleId::from_bit(b.id.into()) else {
             continue;
         };
-        if pointer.binding(id.0) {
+        if pointer.binding(site as u32, id.0) {
             excluded.insert(style);
             continue;
         }
@@ -223,6 +223,14 @@ fn split_declarations(css: &str) -> Vec<(&str, &str)> {
     .filter_map(|decl| decl.split_once(':'))
     .map(|(key, value)| (key.trim(), value.trim()))
     .collect()
+}
+
+/// True when `css` declares the CSS `direction` property (ignoring whitespace around `;` or `:`
+/// while never matching hyphenated properties like `flex-direction` or `animation-direction`).
+fn has_direction_decl(css: &str) -> bool {
+    split_declarations(css)
+        .into_iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("direction"))
 }
 
 fn four_edge_short(t: &str, r: &str, b: &str, l: &str) -> String {
@@ -402,12 +410,11 @@ impl Sheet {
         edit_only: bool,
         has_paint: bool,
     ) {
-        let eligible = !options.development
+        let eligible = !(options.development && crate::provenance::dev_enabled(plan.nodes.len()))
             && options.fragment.is_none()
             && !embed
             && !crate::expr::dataset::has_custom_properties(plan)
             && !crate::grouped::selected(plan)
-            && !crate::routes::split::selected(plan)
             && !edit_only
             && !has_paint;
         *self = Self::default();
@@ -462,12 +469,10 @@ impl Sheet {
     pub(crate) fn apply_doc(
         &mut self,
         layout_css: &mut String,
-        covered: bool,
-        has_drag_style: bool,
         has_sites: bool,
         has_paint: bool,
     ) {
-        if covered || has_drag_style || has_sites || has_paint {
+        if has_sites || has_paint {
             self.enabled = false;
         }
         if self.enabled {
@@ -499,6 +504,26 @@ impl Sheet {
         sheet
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_new_enabled() -> Self {
+        Self {
+            enabled: true,
+            mark: "\x02".into(),
+            slot: "\x03".into(),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_slot(&self) -> &str {
+        &self.slot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_attr(&mut self, kind: u8, css: &str) -> String {
+        self.attr(kind, css, None)
+    }
+
     pub(crate) fn mark(&self) -> &str {
         &self.mark
     }
@@ -511,6 +536,17 @@ impl Sheet {
     /// Leave a full word for the entry index, even on a 32-bit builder.
     pub(crate) fn for_thread(&self) -> Self {
         let worker = self.workers.fetch_add(1, Ordering::Relaxed) + 1;
+        self.with_base(worker)
+    }
+
+    /// Deterministic per-item worker sheet whose token base depends only on `slot`
+    /// (not thread count or worker reuse order), so cached and uncached preemit items
+    /// emit identical CSS token placeholders.
+    pub(crate) fn for_item(&self, slot: usize) -> Self {
+        self.with_base(slot)
+    }
+
+    fn with_base(&self, worker: usize) -> Self {
         Self {
             enabled: self.enabled,
             mark: self.mark.clone(),
@@ -561,6 +597,7 @@ impl Sheet {
         if !self.enabled
             || css.is_empty()
             || css.contains("revert-layer")
+            || has_direction_decl(css)
             || css.contains(&self.mark)
         {
             return None;
@@ -665,7 +702,7 @@ impl Sheet {
         };
         let mut attribute = "style:".to_owned();
         let mut pending = None;
-        if let Some((prefix, body)) = (!census.development).then(literals).flatten() {
+        if let Some((prefix, body)) = (!census.development || census.css_sheet.enabled).then(literals).flatten() {
             let (excluded, hoist) = class_split(plan, id, tag, &census.pointer);
             let normalized = normalize_css(&prefix, &body, &excluded);
             styles.clear();
@@ -724,29 +761,17 @@ impl Sheet {
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| e.uses > e.docs.len())
-            .filter(|(_, e)| {
-                !self.inline_direction
-                    || !(e.css.starts_with("direction:") || e.css.contains(";direction:"))
-            })
-            .map(|(id, e)| (id, (e.uses - e.docs.len()) * e.css.len()))
+            .filter(|(_, e)| e.uses > 0)
+            .filter(|(_, e)| !self.inline_direction || !has_direction_decl(&e.css))
+            .map(|(id, e)| (id, e.uses * e.css.len()))
             .collect();
         candidates.sort_by(|(a_id, a_save), (b_id, b_save)| {
             b_save
                 .cmp(a_save)
                 .then_with(|| self.entries[*a_id].css.cmp(&self.entries[*b_id].css))
         });
-        let mut rank = 0usize;
-        for (id, _) in candidates {
-            let name = base36_class(rank);
-            let e = &self.entries[id];
-            let docs = e.docs.len().max(1);
-            let inline_cost = e.uses * (e.css.len() + 9);
-            let hoisted_cost = docs * (e.css.len() + 4 + name.len()) + e.uses * (9 + name.len());
-            if hoisted_cost < inline_cost {
-                self.entries[id].class_name = Some(name);
-                rank += 1;
-            }
+        for (rank, (id, _)) in candidates.into_iter().enumerate() {
+            self.entries[id].class_name = Some(base36_class(rank));
         }
     }
 
@@ -832,32 +857,10 @@ impl Sheet {
         if !self.enabled {
             return allowed;
         }
-        let mut counts = BTreeMap::new();
         for (_, _, id) in self.tokens(html) {
-            *counts.entry(id).or_insert(0usize) += 1;
-        }
-        let mut saved = 0;
-        for (id, uses) in counts {
-            if uses < 2 {
-                continue;
-            }
-            let Some(entry) = self.entries.get(id) else {
-                continue;
-            };
-            let Some(name) = &entry.class_name else {
-                continue;
-            };
-            let inline_cost = uses * (entry.css.len() + 9);
-            let hoisted_cost = (entry.css.len() + 4 + name.len()) + uses * (9 + name.len());
-            if hoisted_cost + 32 < inline_cost {
+            if self.entries.get(id).and_then(|e| e.class_name.as_ref()).is_some() {
                 allowed.insert(id);
-                saved += inline_cost - hoisted_cost;
             }
-        }
-        // Brotli can copy the repeated style attribute. A lone class on a static
-        // page adds a selector and a new attribute even when it saves raw bytes.
-        if allowed.len() == 1 && saved < 128 && !html.contains("<script") {
-            allowed.clear();
         }
         allowed
     }
@@ -948,6 +951,7 @@ impl Sheet {
         files: &mut BTreeMap<String, Vec<u8>>,
         region_scripts: &mut BTreeMap<String, crate::regions::Document>,
         activations: &mut BTreeMap<String, std::ops::Range<usize>>,
+        deferred_activations: &mut BTreeMap<String, Arc<String>>,
         boots: &mut BTreeMap<String, crate::tx_lazy::Boot>,
     ) {
         fn offset(map: &[(usize, usize)], old: usize) -> usize {
@@ -960,13 +964,80 @@ impl Sheet {
         let Some(control) = self.mark.as_bytes().last() else {
             return;
         };
+        // Documents that share a cached session script must resolve activation tokens identically
+        // so `cache_session` deduplicates them into one `assets/session.<hash>.js`.
+        let pub_allowed: Option<BTreeSet<usize>> =
+            (self.enabled && (!activations.is_empty() || !deferred_activations.is_empty())).then(|| {
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(id, e)| e.class_name.is_some().then_some(id))
+                    .collect()
+            });
+        let empty_allowed = BTreeSet::new();
+        let pub_allowed_ref = pub_allowed.as_ref().unwrap_or(&empty_allowed);
+        // Resolve each unique deferred `Arc<String>` once while `deferred_activations` still
+        // holds every source `Arc` alive (so no pointer can be recycled), then drop any
+        // single-owner source buffer immediately on replacement without pinning extra copies.
+        let mut resolved_deferred: BTreeMap<usize, (Arc<String>, BTreeSet<usize>, bool)> =
+            BTreeMap::new();
+        for act in deferred_activations.values() {
+            let ptr = Arc::as_ptr(act) as usize;
+            if resolved_deferred.contains_key(&ptr) {
+                continue;
+            }
+            let has_mark = act.as_bytes().contains(control);
+            let (resolved_act, act_used) = if has_mark {
+                let mut act_used = BTreeSet::new();
+                let resolved = self.resolve(act, pub_allowed_ref, &mut act_used);
+                (Arc::new(resolved), act_used)
+            } else {
+                (Arc::clone(act), BTreeSet::new())
+            };
+            resolved_deferred.insert(ptr, (resolved_act, act_used, has_mark));
+        }
+        // Snapshot each document's resolved entry before mutating `deferred_activations` so
+        // replacing `*act_slot` frees unreferenced source `Arc<String>` buffers immediately.
+        let mut doc_deferred: BTreeMap<String, (Arc<String>, BTreeSet<usize>, bool)> =
+            BTreeMap::new();
+        for (file, act_slot) in deferred_activations.iter_mut() {
+            let ptr = Arc::as_ptr(act_slot) as usize;
+            if let Some((resolved_act, act_used, has_mark)) = resolved_deferred.get(&ptr) {
+                *act_slot = Arc::clone(resolved_act);
+                doc_deferred.insert(file.clone(), (Arc::clone(resolved_act), act_used.clone(), *has_mark));
+            }
+        }
+        drop(resolved_deferred);
         for file in documents {
             let bytes = files.get_mut(file).expect("a published document exists");
-            if !bytes.contains(control) {
+            let html_has_mark = bytes.contains(control);
+            if let Some((_, act_used, act_has_mark)) = doc_deferred.get(file) {
+                if !html_has_mark && !*act_has_mark {
+                    continue;
+                }
+                let html = std::str::from_utf8(bytes).expect("generated document");
+                let mut used = BTreeSet::new();
+                let head_and_markup = if html_has_mark {
+                    self.resolve(html, pub_allowed_ref, &mut used)
+                } else {
+                    html.to_owned()
+                };
+                used.extend(act_used.iter().copied());
+                let resolved = self.install(head_and_markup, &used);
+                *bytes = resolved.into_bytes();
+                continue;
+            }
+            if !html_has_mark {
                 continue;
             }
             let html = std::str::from_utf8(bytes).expect("generated document");
-            let allowed = self.doc_allowed(html);
+            let doc_allowed_owned;
+            let allowed = if activations.contains_key(file) {
+                pub_allowed_ref
+            } else {
+                doc_allowed_owned = self.doc_allowed(html);
+                &doc_allowed_owned
+            };
             let mut used = BTreeSet::new();
             let resolved = if let Some(doc) = region_scripts.get_mut(file) {
                 let act_start = doc.activation.start.min(html.len());

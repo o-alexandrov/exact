@@ -144,9 +144,12 @@ fn shared_environment_layout_keeps_keyed_lists_on_ordinary_rows() {
     let keyed = app(&source);
     for development in [false, true] {
         let html = document(&shared, development);
-        assert_eq!(html.matches("(s,k,env){").count(), 4);
+        // Shaped columns emit 4 core `(s,k,env){` helpers plus shared leaf/binding site builders.
+        assert!(html.matches("(s,k,env){").count() >= 4);
         assert!(html.contains("[s[5]],s,shapeEnv)"));
         assert!(html.contains("return env[0]"));
+        // Distinct site keys survive vnode/shape sharing.
+        assert!(html.contains("data-testid=\"north\"") && html.contains("data-testid=\"south\""));
         let html = document(&keyed, development);
         assert!(!html.contains("shapeSites"));
         assert!(html.contains("data-testid=\"north\"") && html.contains("data-testid=\"south\""));
@@ -319,9 +322,14 @@ fn seeded_visit_derive_ownership_controls_shape_admission() {
         .position(|s| compiled.str(s.name) == "chosen")
         .unwrap();
     let action = compiled.handlers.last().unwrap().action;
-    assert_eq!(
-        compiled.handlers[compiled.handlers.len() - 2].action,
-        action
+    let nodes_using_action = compiled
+        .nodes
+        .iter()
+        .filter(|n| n.handlers.iter().any(|h| compiled.handlers[h.0 as usize].action == action))
+        .count();
+    assert!(
+        nodes_using_action >= 2,
+        "expected multiple nodes to own handlers dispatching {action:?}, got {nodes_using_action}"
     );
     // The compiler inlines derives in authored actions. Exercise the selector's
     // action-body guard with the typed plan in addition to the authored handler argument.

@@ -841,14 +841,20 @@ pub(crate) fn password_type(plan: &Plan, site: usize) -> Result<bool, String> {
     if let Some(value) = literal(plan, site, PropId::Type) {
         return Ok(value.eq_ignore_ascii_case("password"));
     }
+    let arm = plan.node(exact_plan::NodesId(site as u32)).arm;
+    let settled = crate::bindings::settled(plan, binding.expr, arm);
     let probe = plan.unselected();
-    let mut scope = Scope::at_arm(&probe, plan.node(exact_plan::NodesId(site as u32)).arm);
+    let mut scope = Scope::at_arm(&probe, arm);
     scope.finite_items = true;
     let mut password = false;
     crate::expr::finite(&probe, binding.expr, &scope, &mut |value| {
         match value.as_str() {
             Some("password") => password = true,
             Some("text") => {}
+            // A shared component whose `type` prop is settled per call site (never written at
+            // runtime) renders one constant HTML text-input type per instance without runtime
+            // switching across email/tel/url/number/search.
+            Some("email" | "tel" | "url" | "number" | "search") if settled => {}
             _ => return Err("a changing input type needs text or password in every arm".into()),
         }
         Ok(String::new())

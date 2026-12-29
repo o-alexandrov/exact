@@ -227,7 +227,11 @@ fn seeded_emitter_omissions_fail_the_same_census() {
             .expect("seed must be refused")
             .remove(0);
         assert!(refusal.message.contains("Unaccounted"), "{refusal:?}");
-        assert!(refusal.message.contains(key), "{refusal:?}");
+        let matched = refusal.message.contains(key)
+            || key
+                .strip_prefix("handler ")
+                .is_some_and(|id| refusal.message.contains(&format!(":{id}")));
+        assert!(matched, "{refusal:?}");
         println!("seed refused: {}", refusal.message);
     }
 }
@@ -302,10 +306,10 @@ fn seeded_record_two_emit_one_fails_the_handler_census() {
     let plan = crate::plan::Plan::new(&plan);
     let mut census = Census::default();
     census.plan(&plan);
-    for id in 0..plan.handlers.len() {
-        census.record(format!("handler {id}"), "script");
+    for (node, id) in crate::regions::planned_node_handlers(&plan) {
+        census.record(crate::census::handler_key(node, id), "script");
     }
-    assert!(census.handler_count(&plan, plan.handlers.len()).is_ok());
+    assert!(census.handler_count(&plan, crate::regions::handler_count(&plan)).is_ok());
     let refusal = census.handler_count(&plan, 1).unwrap_err();
     assert!(
         refusal.contains("1 emitted, 2 recorded, 2 planned"),
@@ -499,14 +503,15 @@ fn seeded_missing_handlers_are_named_by_place_and_event() {
     let (compiled, map) = contract::compile_path_mapped(&entry).unwrap();
     let mut plan = crate::plan::Plan::new(&compiled);
     plan.places = Some((&map, &request.app));
-    let refusal = |plan: &crate::plan::Plan, recorded: &[u32]| {
+    let refusal = |plan: &crate::plan::Plan, recorded: &[(exact_plan::NodesId, exact_plan::HandlersId)]| {
         let mut census = Census::default();
-        for id in recorded {
-            census.record(format!("handler {id}"), "script");
+        for &(node, id) in recorded {
+            census.record(crate::census::handler_key(node, id), "script");
         }
         census.handler_count(plan, recorded.len()).unwrap_err()
     };
-    let all: Vec<u32> = (0..15).collect();
+    let all: Vec<_> = crate::regions::planned_node_handlers(&plan).collect();
+    assert_eq!(all.len(), 15);
     assert_eq!(
         refusal(&plan, &all[1..]),
         "Handler census: 14 emitted, 14 recorded, 15 planned. \
@@ -571,14 +576,15 @@ fn publication_reports_the_selected_site_closure() {
     assert_eq!(result.exit_code, 0, "{:?}", result.findings);
     let plan = contract::compile_path(&app.join("app.contract")).unwrap();
     let complete = |closure: &serde_json::Value| {
-        plan.nodes.iter().all(|n| {
-            n.bindings
-                .iter()
-                .all(|b| closure.get(format!("binding {}", b.0)).is_some())
-                && n.handlers
+            plan.nodes.iter().enumerate().all(|(idx, n)| {
+                let node = exact_plan::NodesId(idx as u32);
+                n.bindings
                     .iter()
-                    .all(|h| closure.get(format!("handler {}", h.0)).is_some())
-        })
+                    .all(|b| closure.get(format!("binding {}", b.0)).is_some())
+                    && n.handlers
+                        .iter()
+                        .all(|h| closure.get(crate::census::handler_key(node, h)).is_some())
+            })
     };
     assert!(complete(&result.result["closure"]), "{}", result.result);
     let mut seeded = result.result["closure"].clone();
@@ -634,4 +640,86 @@ component App:
         "expected resource-to-derive fix hint, got: {:?}",
         d.fixes
     );
+}
+
+#[test]
+fn identical_handlers_on_distinct_nodes_keep_distinct_census_and_focus_paths() {
+    let source = r#"component App:
+  state n = 0
+  action bump:
+    n = n + 1
+  action outer(e: FocusEvent):
+    if !e.within:
+      n = n + 1
+  view:
+    column:
+      column focusin=outer:
+        button "Inside" focusin=bump press=bump
+      column:
+        button "Outside" focusin=bump press=bump
+"#;
+    let path = std::path::Path::new("app.contract");
+    let (compiled, map) = contract::compile_path_source_mapped(path, source).unwrap();
+    // Both buttons share one (focusin=bump, press=bump) handler run (2 rows) + 1 outer focusin = 3 rows.
+    assert_eq!(compiled.handlers.len(), 3, "identical button handler runs should share");
+    let mut plan = crate::plan::Plan::new(&compiled);
+    plan.event_fields = Some(map.event_fields());
+    assert_eq!(crate::regions::handler_count(&plan), 5, "all 5 per-node handler sites counted");
+    let focus = plan.focus_paths();
+    assert_eq!(focus.len(), 1, "only the button inside focusin=outer is on a focus path: {focus:?}");
+    let (_temp, request) = crate::regressions_tests::fixture(source);
+    assert!(prepare_recorded(&request, &mut Census::default()).is_ok());
+}
+
+#[test]
+fn shared_bindings_and_shared_handlers_on_distinct_nodes_keep_combined_identity() {
+    // Two buttons with identical literal style/prop bindings AND identical handlers,
+    // one inside a focusin-within ancestor and one outside, plus Android keycapture check.
+    let source = r#"component App:
+  state n = 0
+  action bump:
+    n = n + 1
+  action onKey(key: string):
+    n = n + 1
+  action outer(e: FocusEvent):
+    if !e.within:
+      n = n + 1
+  view:
+    column:
+      column focusin=outer keycapture=onKey:
+        input value="" aria-label="Search"
+        button "Same" padding=8 focusin=bump press=bump
+      column keycapture=onKey:
+        button "Same" padding=8 focusin=bump press=bump
+"#;
+    let path = std::path::Path::new("app.contract");
+    let (compiled, map) = contract::compile_path_source_mapped(path, source).unwrap();
+    // Both buttons share the same bindings range (padding=8) AND the same handlers range (focusin=bump, press=bump).
+    let buttons: Vec<_> = compiled
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| {
+            n.handlers.len == 2
+                && n.handlers
+                    .iter()
+                    .any(|h| compiled.handler(h).event == exact_plan::EventKind::Press)
+        })
+        .collect();
+    assert_eq!(buttons.len(), 2);
+    assert_eq!(buttons[0].1.bindings, buttons[1].1.bindings, "identical bindings ranges share");
+    assert_eq!(buttons[0].1.handlers, buttons[1].1.handlers, "identical handlers ranges share");
+    // Android unheeded_uses: only the second column (without input) is unheeded.
+    let unheeded = contract::unheeded_uses(&compiled, "android");
+    assert_eq!(unheeded.len(), 1, "only second column keycapture is unheeded: {unheeded:?}");
+    let (_, span) = map.admission_source(&compiled, unheeded[0].0).expect("span");
+    assert_eq!(span.line, 15, "unheeded diagnostic points to second column");
+    // Web focus_paths + census: only the first button is on a focus path; all per-node handlers accounted.
+    let mut plan = crate::plan::Plan::new(&compiled);
+    plan.event_fields = Some(map.event_fields());
+    let focus = plan.focus_paths();
+    assert_eq!(focus.len(), 1, "only first button is on a focus path: {focus:?}");
+    assert!(focus.iter().all(|(nid, _)| nid.0 == buttons[0].0 as u32));
+    let (_temp, request) = crate::regressions_tests::fixture(source);
+    assert!(prepare_recorded(&request, &mut Census::default()).is_ok());
 }

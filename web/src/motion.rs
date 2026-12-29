@@ -88,7 +88,7 @@ pub(crate) fn check(
                 Ok(String::new())
             });
             if let Err(why) = result {
-                census.refuse(format!("binding:{}", id.0), why);
+                census.refuse(format!("binding:{}:{site}", id.0), why);
                 continue;
             }
             if moves.values().any(Option::is_some) {
@@ -434,7 +434,8 @@ impl Motion {
         use EventKind as E;
 
         let mut motion = std::mem::take(&mut census.motion);
-        for node in plan.nodes.iter().filter(|n| regions::emitted_node(plan, n)) {
+        for (index, node) in plan.nodes.iter().enumerate().filter(|(_, n)| regions::emitted_node(plan, n)) {
+            let node_id = exact_plan::NodesId(index as u32);
             let gesture = has_gesture(plan, &node);
             motion.surface |= gesture;
             motion.wasm |= gesture
@@ -444,7 +445,7 @@ impl Motion {
                 let handler = plan.handler(id);
                 let event = handler.event;
                 let mut refuse = |what: &str, fix: &str| {
-                    let site = format!("handler:{}", id.0);
+                    let site = crate::census::handler_site(node_id, id);
                     let refusal = diagnostic::refusal(diagnostic::STATIC, what, fix);
                     census.record_refusal(site.clone(), refusal.actual(site));
                 };
@@ -892,6 +893,7 @@ pub(crate) fn runtime(plan: &Plan) -> String {
 
 pub(crate) fn dynamic_style(
     plan: &Plan,
+    node_site: usize,
     id: exact_plan::BindingsId,
     b: &exact_plan::BindingsRow,
     scope: &crate::expr::Scope,
@@ -920,7 +922,7 @@ pub(crate) fn dynamic_style(
     let expr = if shaped {
         expr
     } else {
-        crate::bindings::value(plan, b.expr, scope, id, expr, census)?
+        crate::bindings::value(plan, b.expr, scope, node_site, id, expr, census)?
     };
     Ok(Some(expr))
 }

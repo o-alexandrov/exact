@@ -328,7 +328,7 @@ pub(crate) struct Facts {
     pub(crate) unscoped_dialog: Cell<bool>,
     pub(crate) tab_keys: crate::tab_keys::Selection,
     pub(crate) action_clock: OnceCell<bool>,
-    focus_paths: OnceCell<BTreeSet<HandlersId>>,
+    focus_paths: OnceCell<BTreeSet<(NodesId, HandlersId)>>,
     pub(crate) wall_fields: OnceCell<BTreeSet<String>>,
     pub(crate) option_lines: OnceCell<BTreeSet<usize>>,
     pub(crate) formats: OnceCell<BTreeSet<crate::formats::Form>>,
@@ -387,8 +387,11 @@ pub(crate) struct Facts {
     pub(crate) keeps_records: Cell<bool>,
     pub(crate) passive_lists: OnceCell<bool>,
     pub(crate) hatch_bindings: OnceCell<Vec<usize>>,
-    pub(crate) derive_functions: RefCell<BTreeMap<u32, String>>,
     pub(crate) shared_derives: RefCell<HashMap<(Code, TypesId, bool), u32>>,
+    pub(crate) shared_bindings: OnceCell<Vec<bool>>,
+    pub(crate) derive_functions: RefCell<BTreeMap<u32, crate::derive::DeriveEntry>>,
+    pub(crate) frame_cut_eligible: OnceCell<bool>,
+    pub(crate) used_frame_cut: std::cell::Cell<bool>,
     /// The place among the page's functions of each `fn` body it prints once and calls.
     pub(crate) shared_fns: OnceCell<Vec<Option<usize>>>,
     /// The constant lists that a page prints once and names, each at its place.
@@ -633,6 +636,7 @@ impl Facts {
             dialog_row_handlers: self.dialog_row_handlers.take(),
             outer_item_reads: self.outer_item_reads.take(),
             derive_functions: self.derive_functions.take(),
+            used_frame_cut: self.used_frame_cut.get(),
             printed_fns: self.printed_fns.take(),
             action_functions: self.action_functions.take(),
             live_flags: [
@@ -703,6 +707,7 @@ impl Facts {
         self.derive_functions
             .borrow_mut()
             .extend(d.derive_functions.iter().map(|(&k, v)| (k, v.clone())));
+        if d.used_frame_cut { self.used_frame_cut.set(true); }
         self.printed_fns
             .borrow_mut()
             .extend(d.printed_fns.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -791,7 +796,8 @@ pub(crate) struct ViewWorkerDelta {
     dialog_row_ids: BTreeMap<usize, String>,
     dialog_row_handlers: BTreeSet<u32>,
     outer_item_reads: BTreeSet<(exact_plan::RegionsId, exact_plan::RegionsId)>,
-    derive_functions: BTreeMap<u32, String>,
+    derive_functions: BTreeMap<u32, crate::derive::DeriveEntry>,
+    used_frame_cut: bool,
     printed_fns: crate::expr::fns::Printed,
     action_functions: BTreeMap<u32, String>,
     live_flags: [bool; 7],
@@ -1227,7 +1233,7 @@ impl<'p> Plan<'p> {
     }
 
     /// Listeners below a reader of the same event, including through slot fills.
-    pub(crate) fn focus_paths(&self) -> &BTreeSet<HandlersId> {
+    pub(crate) fn focus_paths(&self) -> &BTreeSet<(NodesId, HandlersId)> {
         self.facts.focus_paths.get_or_init(|| {
             use exact_plan::EventKind::{Focusin, Focusout};
             let mut paths = BTreeSet::new();
@@ -1237,7 +1243,8 @@ impl<'p> Plan<'p> {
             else {
                 return paths;
             };
-            for node in self.nodes.iter() {
+            for (index, node) in self.nodes.iter().enumerate() {
+                let node_id = NodesId(index as u32);
                 for id in node.handlers.iter() {
                     let event = self.handler(id).event;
                     if !matches!(event, Focusin | Focusout) {
@@ -1250,7 +1257,7 @@ impl<'p> Plan<'p> {
                             h.event == event && read.actions.contains(&h.action)
                         })
                     }) {
-                        paths.insert(id);
+                        paths.insert((node_id, id));
                     }
                 }
             }

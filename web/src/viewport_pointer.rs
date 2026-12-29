@@ -26,7 +26,9 @@ fn field(plan: &exact_plan::Plan, row: &exact_plan::ResourcesRow) -> Option<usiz
 #[derive(Clone, Default)]
 pub(crate) struct Sheet {
     nodes: BTreeMap<u32, (&'static str, Paint)>,
-    bindings: BTreeSet<u32>,
+    /// Node-scoped `(node_site, binding_id)` overrides so shared literal binding rows
+    /// keep distinct per-node pointer/size media rules.
+    bindings: BTreeSet<(u32, u32)>,
     // True when the media sheet also supplies the initial declaration.
     styles: BTreeMap<(u32, StyleId), bool>,
     pub css: String,
@@ -61,8 +63,13 @@ impl Sheet {
         self.nodes.get(&site).copied()
     }
 
-    pub fn binding(&self, id: u32) -> bool {
-        self.bindings.contains(&id)
+    pub fn binding(&self, site: u32, id: u32) -> bool {
+        self.bindings.contains(&(site, id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_binding_for_test(&mut self, site: u32, id: u32) {
+        self.bindings.insert((site, id));
     }
 
     pub fn style(&self, site: u32, id: StyleId) -> bool {
@@ -81,7 +88,7 @@ impl Sheet {
         // Keep the box's literal display in its normal layout rule. It can share
         // that rule with other boxes until a media query overrides it.
         if self.supplies_default(site, style) {
-            self.bindings.insert(binding);
+            self.bindings.insert((site, binding));
             write!(self.css, "{selector}{{{}!important}}", values[0]).unwrap();
         }
         for (pointer, value) in POINTERS.iter().skip(1).zip(&values[1..]) {
@@ -250,7 +257,7 @@ impl Sheet {
             let priority = if live {
                 ""
             } else {
-                self.bindings.insert(id.0);
+                self.bindings.insert((site, id.0));
                 "!important"
             };
             let first = match style {

@@ -905,3 +905,68 @@ routes nav:
     assert_eq!(one.matches("more than ten").count(), 1, "{one}");
     assert_eq!(page(4), one);
 }
+
+#[test]
+fn settings_only_persisted_input_shares_one_72b_deferred_session_and_keeps_reload_edits_scoped() {
+    let source = r##"routes nav:
+  home "/" render=build
+  about "/about" render=build
+  settings "/settings" render=build
+component App:
+  state theme = "light" persist
+  state note = ""
+  action setTheme(v: string):
+    theme = v
+  action setNote(v: string):
+    note = v
+  action follow(u: string):
+    nav = go(nav, u)
+  view:
+    column navigationKey=top(nav).id.toString() navigate=follow:
+      if top(nav).name == "settings":
+        input type="text" value=theme input=setTheme aria-label="Theme" testId="persisted-theme"
+      elif top(nav).name == "about":
+        input type="text" value=note input=setNote aria-label="Note" testId="ordinary-note"
+      else:
+        text "Welcome"
+"##;
+    let (_temp, mut request) = regressions_tests::fixture(source);
+    request.development = false;
+    let site = prepare(&request).unwrap();
+    let home_html = std::str::from_utf8(&site.files["index.html"]).unwrap();
+    let about_html = std::str::from_utf8(&site.files["about/index.html"]).unwrap();
+    let settings_html = std::str::from_utf8(&site.files["settings/index.html"]).unwrap();
+    assert!(!home_html.contains("r._draftEdits="), "cold home must not emit RELOAD_EDITS");
+    fn split_act(html: &str) -> (&str, &str) {
+        let s = html.rfind("<script>").expect("activation <script>");
+        let e = html[s..].find("</script>").expect("activation </script>");
+        (&html[..s], &html[s..s + e + "</script>".len()])
+    }
+    let (about_head, about_act) = split_act(about_html);
+    let (settings_head, settings_act) = split_act(settings_html);
+    assert_eq!(about_act, settings_act, "ordinary /about and persisted /settings must produce identical session scripts");
+    let shared_arc = std::sync::Arc::new(about_act.to_owned());
+    let mut files = BTreeMap::from([
+        ("about/index.html".to_owned(), about_head.as_bytes().to_vec()),
+        ("settings/index.html".to_owned(), settings_head.as_bytes().to_vec()),
+    ]);
+    let deferred = BTreeMap::from([
+        ("about/index.html".to_owned(), std::sync::Arc::clone(&shared_arc)),
+        ("settings/index.html".to_owned(), std::sync::Arc::clone(&shared_arc)),
+    ]);
+    drop(shared_arc);
+    output::cache_session(&mut files, &BTreeMap::new(), deferred, "en");
+    let sessions: Vec<_> = files.iter().filter(|(p, _)| p.starts_with("assets/session.")).collect();
+    assert_eq!(sessions.len(), 1, "must emit exactly 1 shared session asset");
+    let (sess_path, sess_bytes) = sessions[0];
+    let sri = crate::chunk_api::inline_digest(sess_bytes);
+    let expected = format!(r#"<script src="/{sess_path}" integrity="sha256-{sri}"></script>"#);
+    let about_doc = std::str::from_utf8(&files["about/index.html"]).unwrap();
+    let settings_doc = std::str::from_utf8(&files["settings/index.html"]).unwrap();
+    assert!(about_doc.contains(&expected));
+    assert!(settings_doc.contains(&expected));
+    assert!(settings_doc.contains("r._draftEdits="));
+    assert!(settings_doc.contains("data-exact-persist"));
+    assert!(!about_doc.contains("r._draftEdits="));
+    assert!(!about_doc.contains("data-exact-persist"));
+}

@@ -192,6 +192,11 @@ pub(crate) fn can_refuse(function: Stdlib) -> bool {
 #[path = "expr_calls_tests.rs"]
 mod tests;
 
+/// True when `row.body` is a pure numeric arithmetic function (eligible for inline placeholder substitution).
+pub(crate) fn is_arithmetic_fn(plan: &super::Plan, row: &exact_plan::FunctionsRow) -> bool {
+    plan.is_arithmetic_function(row)
+}
+
 /// Use the same numbered placeholders as the standard arithmetic forms.
 pub(crate) fn arithmetic_fn(
     plan: &super::Plan,
@@ -202,6 +207,27 @@ pub(crate) fn arithmetic_fn(
         ..Default::default()
     };
     super::lower(plan, row.body, &scope)
+}
+
+/// Lower a general pure `FunctionsRow` body with `$f0, $f1, ...` parameters and invoke it via an
+/// IIFE so arguments evaluate once in source order and string literals containing `{0}` are safe.
+pub(crate) fn general_fn_call(
+    plan: &super::Plan,
+    row: &exact_plan::FunctionsRow,
+    args: Vec<String>,
+    turns: bool,
+    traps: &mut bool,
+) -> super::Checked<super::Entry> {
+    let scope = super::Scope {
+        fn_arity: row.arity,
+        fn_named_params: true,
+        turns,
+        ..Default::default()
+    };
+    let mut body = super::lower_checked(plan, row.body, &scope, None, traps, None)?;
+    let params: Vec<String> = (0..row.arity).map(|i| format!("$f{i}")).collect();
+    body.js = format!("(({})=>({}))({})", params.join(","), body.js, args.join(","));
+    Ok(body)
 }
 
 /// Substitute names and unsigned integers directly. Bind each computed argument

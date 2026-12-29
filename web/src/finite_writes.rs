@@ -223,6 +223,26 @@ pub(crate) fn store_check(plan: &Plan, ty: TypesId, site: Site) -> Option<&'stat
 }
 
 /// Check the result and count the evaluation whether the derive is inlined or cached.
+pub(crate) fn derive_check_fn(plan: &Plan, id: u32, cached: bool) -> Option<&'static str> {
+    let row = &plan.derives[id as usize];
+    let name = plan.str(row.name);
+    let guarded = !crate::expr::capture_thunk(plan, row) && crate::resource::guarded(plan, None);
+    let parts = guarded
+        && !row.unsettled
+        && !name.starts_with('@')
+        && arrives(plan, row.ty, Site::Derive(id));
+    let checked = guarded && (cached || crate::active::numeric(plan, row.ty) || parts);
+    if !checked {
+        return None;
+    }
+    if parts {
+        Some(function(plan, row.ty))
+    } else {
+        plan.facts.expr_finite.set(true);
+        Some("finite")
+    }
+}
+
 pub(crate) fn finish_derive(plan: &Plan, id: u32, body: &mut String, cached: bool) -> bool {
     let row = &plan.derives[id as usize];
     let name = plan.str(row.name);

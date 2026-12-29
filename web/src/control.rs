@@ -605,7 +605,19 @@ impl Hooks {
                 hooks.unbound_text |= !bound;
                 hooks.text |= reads;
                 hooks.typed_keys |=
-                    reads && props::literal(plan, site, PropId::Type).as_deref() == Some("number");
+                    reads
+                        && (props::literal(plan, site, PropId::Type).as_deref() == Some("number")
+                            || props::binding(plan, site, PropId::Type).is_some_and(|b| {
+                                let probe = plan.unselected();
+                                let mut scope = crate::expr::Scope::at_arm(&probe, node.arm);
+                                scope.finite_items = true;
+                                crate::expr::any_finite_alternative(
+                                    &probe,
+                                    b.expr,
+                                    &scope,
+                                    |value| value == "number",
+                                )
+                            }));
                 let completion = events().any(|event| event == Compositionend);
                 hooks.completion |= completion;
                 hooks.starts |= events().any(|event| event == Compositionstart);

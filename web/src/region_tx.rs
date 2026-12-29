@@ -435,10 +435,15 @@ fn split_tx(
     let mut artwork = BTreeSet::new();
     let mut raw_templates = BTreeMap::new();
     // Check only nodes with a binding or handler missing from the initial documents.
-    let mut unshown: Vec<_> = plan
+    let mut unshown: Vec<(exact_plan::NodesId, exact_plan::NodesRow)> = plan
         .nodes
         .iter()
-        .filter(|node| crate::census::sites(node).any(|key| !census.emitted.contains_key(&key)))
+        .enumerate()
+        .filter(|(i, node)| {
+            crate::census::sites(exact_plan::NodesId(*i as u32), node)
+                .any(|key| !census.emitted.contains_key(&key))
+        })
+        .map(|(i, node)| (exact_plan::NodesId(i as u32), node))
         .collect();
     for (route_row, sample) in plan.routes.iter().zip(samples) {
         let name = plan.str(route_row.name).to_string();
@@ -511,12 +516,7 @@ fn split_tx(
                 false,
                 false,
             )?);
-            let mut derives: String = facts
-                .derive_functions
-                .borrow()
-                .values()
-                .map(String::as_str)
-                .collect();
+            let mut derives = crate::derive::emit_definitions(&selected_plan);
             facts
                 .action_functions
                 .borrow()
@@ -549,14 +549,14 @@ fn split_tx(
             Ok(format!("(()=>{{{css_install}{rules}{tab_install}{login}{tables}{row_tables}{helpers}{fns}{derives}{val_install}{mut_install}{view_code}return ()=>({view_expr});}})()"))
         })();
         census.css_sheet = std::mem::take(&mut local.css_sheet);
-        unshown.retain(|node| !regions::emitted_node(&selected_plan, node));
+        unshown.retain(|(_, node)| !regions::emitted_node(&selected_plan, node));
         for (key, classes) in local.emitted {
             census.emitted.entry(key).or_default().extend(classes);
         }
         raw_templates.insert(name, emitted?);
     }
-    for node in unshown {
-        census.unshown(&node);
+    for (node_id, node) in unshown {
+        census.unshown(node_id, &node);
     }
 
     const NAV_MODULE_KEY: &str = "__tx_nav__";

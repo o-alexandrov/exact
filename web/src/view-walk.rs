@@ -98,6 +98,8 @@ pub(crate) fn view(
         )?;
     }
     let mut body = nested(plan, parent, arm, census, &scope, split)?;
+    census.view_functions.share_event_wrappers(&mut body);
+    census.view_functions.alias_merged_duplicates();
     census.view_functions.share_literals(&mut body);
     Ok(body)
 }

@@ -228,7 +228,7 @@ impl Active {
         }
         for id in node.handlers.iter() {
             if crate::snapshot::navigation(plan, site, tag == "a") {
-                census.record(format!("handler {}", id.0), "markup");
+                census.record(crate::census::handler_key(site, id), "markup");
                 continue;
             }
             match self.handler(plan, id) {
@@ -564,7 +564,7 @@ impl Active {
             let writes = &handler.writes;
             let control_node = written_control(node, handler.event);
             let extended = !control_node && events::extended(handler.event);
-            let key = format!("handler {id}");
+            let key = crate::census::handler_key(exact_plan::NodesId(*node), exact_plan::HandlersId(*id));
             if census.drops(&key) {
                 continue;
             }
@@ -919,6 +919,10 @@ fn visit_bodies(
             for i in &ops {
                 if i.op == Opcode::LoadDerive {
                     inputs.push(plan.derives[i.args[0] as usize].body);
+                } else if i.op == Opcode::CallFn {
+                    if let Some(row) = plan.functions.get(i.args[0] as usize) {
+                        inputs.push(row.body);
+                    }
                 } else if i.op == Opcode::CallActionProp {
                     let aid = exact_plan::ActionsId(i.args[0] as u32);
                     if plan.component_action_prop(aid).is_none() {

@@ -214,21 +214,35 @@ impl Graph {
             let params = self.actions[id].params;
             self.code(plan, action.body, params, self.clean, Some(id))?;
         }
-        for site in &plan.component_uses {
-            let def = plan.component_def(site.def);
-            let scope = self.scope(plan.caller_arm(site));
-            for (arg, prop) in site.args.iter().zip(def.props.iter()) {
-                let value = self.code(plan, plan.arg(arg).expr, 0, scope, None)?;
-                self.edge(value, self.derives + prop.0 as usize);
-            }
-        }
-        // Count uses per component def: a shared def with >1 uses merges all callers'
-        // action_props into one vertex (context-insensitive), which would falsely propagate
-        // taint from one caller's credential input to unrelated callers' actions.
+        // Count uses per component def: a shared def with >1 uses must not merge all callers'
+        // props and action_props into one context-insensitive vertex, which would falsely
+        // propagate credential taint across unrelated callers. For shared defs during credential
+        // analysis (`self.numbers.is_none()`), keep prop arguments per-use and connect each
+        // caller's prop argument only to that caller's own bound `action_args` targets and
+        // direct sinks reached inside the def.
         let mut def_use_counts = vec![0usize; plan.component_defs.len()];
         for u in &plan.component_uses {
             if let Some(c) = def_use_counts.get_mut(u.def.0 as usize) {
                 *c += 1;
+            }
+        }
+        let mut shared_use_props: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
+        for (use_idx, site) in plan.component_uses.iter().enumerate() {
+            let def = plan.component_def(site.def);
+            let shared_def = self.numbers.is_none()
+                && def_use_counts.get(site.def.0 as usize).copied().unwrap_or(0) > 1;
+            let scope = self.scope(plan.caller_arm(site));
+            for (arg, prop) in site.args.iter().zip(def.props.iter()) {
+                let value = self.code(plan, plan.arg(arg).expr, 0, scope, None)?;
+                let prop_vertex = self.derives + prop.0 as usize;
+                if shared_def {
+                    shared_use_props
+                        .entry(use_idx)
+                        .or_default()
+                        .push((prop_vertex, value));
+                } else {
+                    self.edge(value, prop_vertex);
+                }
             }
         }
         for frame in &plan.component_use_frames {
@@ -236,7 +250,8 @@ impl Graph {
             let Some(def) = plan.def_frame(site.def) else {
                 continue;
             };
-            let shared_def = def_use_counts.get(site.def.0 as usize).copied().unwrap_or(0) > 1;
+            let shared_def = self.numbers.is_none()
+                && def_use_counts.get(site.def.0 as usize).copied().unwrap_or(0) > 1;
             let scope = self.scope(plan.caller_arm(site));
             for (id, prop) in frame.action_args.iter().zip(def.action_props.iter()) {
                 let binding = plan.component_use_action(id);
@@ -306,6 +321,59 @@ impl Graph {
                 if let Some(binding) = props::binding(plan, site, property) {
                     let value = self.code(plan, binding.expr, 0, scope, None)?;
                     self.sink(Sink::Property { site, property }, [value]);
+                }
+            }
+        }
+        // Context-sensitive propagation for shared component defs (`>1` uses): trace each
+        // def prop through the def's internal graph and connect a caller's prop argument
+        // only to that same caller's `action_args` target parameters and direct def sinks.
+        if !shared_use_props.is_empty() {
+            let mut reach_cache: BTreeMap<usize, Vec<bool>> = BTreeMap::new();
+            let base_sinks: Vec<(Sink, usize)> = self.sinks.clone();
+            let mut extra_sinks: Vec<(Sink, usize)> = Vec::new();
+            for (use_idx, caller_props) in &shared_use_props {
+                let _ = use_idx;
+                for &(prop_vertex, caller_arg) in caller_props {
+                    let marked = reach_cache
+                        .entry(prop_vertex)
+                        .or_insert_with(|| self.close(&[prop_vertex]));
+                    for &(sink, sink_vertex) in &base_sinks {
+                        if marked[sink_vertex] {
+                            extra_sinks.push((sink, caller_arg));
+                        }
+                    }
+                }
+            }
+            for (sink, arg) in extra_sinks {
+                self.sink(sink, [arg]);
+            }
+            for frame in &plan.component_use_frames {
+                let use_idx = frame.use_id.0 as usize;
+                let Some(caller_props) = shared_use_props.get(&use_idx) else {
+                    continue;
+                };
+                let site = plan.component_use(frame.use_id);
+                let Some(def) = plan.def_frame(site.def) else {
+                    continue;
+                };
+                for &(prop_vertex, caller_arg) in caller_props {
+                    let marked = reach_cache
+                        .entry(prop_vertex)
+                        .or_insert_with(|| self.close(&[prop_vertex]));
+                    for (id, prop) in frame.action_args.iter().zip(def.action_props.iter()) {
+                        let binding = plan.component_use_action(id);
+                        let total = plan.action(binding.target).params.len as usize;
+                        let first = self.actions[prop.0 as usize].params;
+                        let passed = binding.curried.len as usize..total;
+                        for (value, i) in
+                            (first..).zip(passed.take(plan.action(prop).params.len as usize))
+                        {
+                            if marked[value] {
+                                let site = Site::Passed(id.0, i);
+                                self.argument(plan, (binding.target, i), site, caller_arg);
+                            }
+                        }
+                    }
                 }
             }
         }

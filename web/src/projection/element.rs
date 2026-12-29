@@ -64,7 +64,7 @@ pub(super) fn open(
         page.note_popover(plan, at);
     }
     if census.native {
-        for key in crate::census::sites(&authored) {
+        for key in crate::census::sites(site, &authored) {
             if !census.drops(&key) {
                 census.record(key, "markup");
             }
@@ -275,7 +275,7 @@ pub(super) fn open(
     let inherits = nodes::inherits_ink(plan, site.0 as usize, &authored, tag);
     let ink = crate::control_emission::pick(inherits, "color:inherit;");
     let prefix = format!("{fixed}{reset}{default_css}{ink}{img_auto}");
-    let (excluded, hoist) = if census.development {
+    let (excluded, hoist) = if census.development && !census.css_sheet.enabled {
         (std::collections::BTreeSet::new(), Hoist::None)
     } else {
         crate::css_sheet::class_split(plan, site.0 as usize, tag, &census.pointer)
@@ -283,6 +283,24 @@ pub(super) fn open(
     // A static route has no activation that could remount a row in a different document.
     let share = (census.native && census.css_sheet.enabled)
         || crate::css_sheet::can_share_class(plan, site, census);
+    // On a static (`!*live`) document, no hydration script will ever mutate `style`,
+    // so a compiled component's prop-driven style rows are fixed for this rendered element.
+    // Promoting `Hoist::Prefix` to `Hoist::Site` (when no media/pointer rule, mode-retained
+    // override, or animation-shorthand dependency applies) lets `css_sheet` collapse and
+    // intern the full declaration set once with identical cascade and specificity.
+    let static_whole = !*live
+        && share
+        && hoist == Hoist::Prefix
+        && !census.pointer.marks(site.0)
+        && !crate::mode::retained(plan)
+        && !excluded
+            .iter()
+            .any(|&s| crate::css_sheet::follows_animation(plan, site.0 as usize, s));
+    let (excluded, hoist) = if static_whole {
+        (std::collections::BTreeSet::new(), Hoist::Site)
+    } else {
+        (excluded, hoist)
+    };
     let split_prefix = share && hoist == Hoist::Prefix;
     let share_mode = *live
         && share
@@ -303,7 +321,7 @@ pub(super) fn open(
             .then_some(runner),
         if split_prefix { Some(&excluded) } else { None },
     );
-    let (css, prefix_split) = if census.development {
+    let (css, prefix_split) = if census.development && !census.css_sheet.enabled {
         (format!("{prefix}{body_css}"), None)
     } else if split_prefix {
         let static_css = crate::css_sheet::normalize_css(&prefix, &body_css, &excluded);
@@ -724,7 +742,9 @@ pub(super) fn open(
         .filter(|_| authored.handlers.len == 1)
         .map(|tuple| crate::window_mode::bare_script(plan, tuple, &page.root_mode));
     if literal_press.is_some() {
-        census.record("handler 0".into(), "script");
+        if let Some(hid) = authored.handlers.iter().next() {
+            census.record(crate::census::handler_key(site, hid), "script");
+        }
     } else if !*live
         && !census.native
         && page.active.node(

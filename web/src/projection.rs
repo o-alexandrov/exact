@@ -312,8 +312,7 @@ pub(crate) fn project_plan<'p>(
     let proj_prof = std::env::var_os("EXACT_DEV_PROFILE").is_some();
     let want_provenance = census.paint.is_some()
         || census.edit_only
-        || plan.nodes.len() <= 2048
-        || std::env::var("EXACT_DESIGN_PROVENANCE").as_deref() == Ok("1");
+        || provenance::dev_enabled(plan.nodes.len());
     if census.development && census.selections.is_none() && want_provenance {
         let (map, app) = sources.ok_or_else(|| unsupported("Development needs source ranges"))?;
         let t_prov = proj_prof.then(std::time::Instant::now);
@@ -671,7 +670,7 @@ fn property_owner(runner: &DevStyleSnapshot, site: NodesId, id: PropId) -> Strin
     });
     binding.map_or_else(
         || format!("node:{}", site.0),
-        |b| format!("binding:{}", b.0),
+        |b| format!("binding:{}:{}", b.0, site.0),
     )
 }
 

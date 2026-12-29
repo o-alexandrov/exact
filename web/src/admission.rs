@@ -420,7 +420,7 @@ fn authored_nodes(
                 && props::idref::reserved_alert_id(plan, &ids, node.arm, binding.expr)
             {
                 census.record_refusal(
-                    format!("binding:{}", index.0),
+                    format!("binding:{}:{site}", index.0),
                     refusal(
                         STATIC,
                         format!(
@@ -435,7 +435,7 @@ fn authored_nodes(
                 && !can_paint_progressive_blur(plan, &node)
             {
                 census.record_refusal(
-                    format!("binding:{}", index.0),
+                    format!("binding:{}:{site}", index.0),
                     refusal(
                         STATIC,
                         r#"progressiveBlurRadius needs backgroundMaterial="progressive-blur" on the same box"#,
@@ -448,7 +448,7 @@ fn authored_nodes(
                     crate::routes::slide::shared_refusal(plan, exact_plan::NodesId(site as u32))
                 {
                     census
-                        .record_refusal(format!("binding:{}", index.0), refusal(STATIC, why, fix));
+                        .record_refusal(format!("binding:{}:{site}", index.0), refusal(STATIC, why, fix));
                 }
             }
             if !props::hatch(&binding) {

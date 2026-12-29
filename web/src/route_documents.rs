@@ -55,6 +55,9 @@ pub(crate) struct Out {
     pub(crate) elements: BTreeMap<String, exact_diag::Range>,
     pub(crate) region_links: BTreeMap<String, Vec<String>>,
     pub(crate) activations: BTreeMap<String, Range<usize>>,
+    /// Classic session activations held out-of-line as shared `Arc<String>` until
+    /// `output::cache_session` replaces them with `<script src="/assets/session.*.js">`.
+    pub(crate) deferred_activations: BTreeMap<String, std::sync::Arc<String>>,
     pub(crate) region_scripts: BTreeMap<String, regions::Document>,
     pub(crate) long_list_hints: BTreeMap<String, list_hint::Hint>,
     pub(crate) tx_docs: Vec<region_tx::TxDoc>,
@@ -139,8 +142,6 @@ pub(crate) fn sheets(
         census.layout_defaults.css() + html_css(&mode_css, HtmlCss::StyleElement).as_ref();
     census.css_sheet.apply_doc(
         &mut layout_css,
-        page.covered,
-        !page.drag_style.is_empty(),
         !census.sites.is_empty(),
         census.paint.is_some(),
     );
@@ -679,6 +680,18 @@ pub(crate) fn project(
             }
         }
         page.boot.widget_press = out.tabs_by_document.get(file).is_some_and(|s| s.press);
+        let defer_session_inline = shared.cache_session
+            && census.shell_codec.is_none()
+            && !page.activation.is_empty()
+            && !page.activation_module
+            && !census.split_regions
+            && !share_url_reader
+            && !census.defer_activation()
+            && census.embed.is_none()
+            && options.fragment.is_none()
+            && page.boot.split.is_none()
+            && !page.boot.cold
+            && !(page.cold.pressed || page.cold.picked.is_some());
         let html = if let Some(embed) = &census.embed {
             embed_build::bundle_module(plan, &page, &root_css, embed, census.app_id.as_deref())
                 .map_err(projection::unsupported)?
@@ -693,14 +706,25 @@ pub(crate) fn project(
                 page.boot.pattern = pattern_shell;
                 census.boots.insert(file.clone(), page.boot);
             }
-            output::open_document(
-                shared.title,
-                lang,
-                &page,
-                (census.ink_order, &root_css, sizes),
-                viewport_meta,
-                editable_sheet,
-            )
+            if defer_session_inline {
+                output::open_document_without_activation(
+                    shared.title,
+                    lang,
+                    &page,
+                    (census.ink_order, &root_css, sizes),
+                    viewport_meta,
+                    editable_sheet,
+                )
+            } else {
+                output::open_document(
+                    shared.title,
+                    lang,
+                    &page,
+                    (census.ink_order, &root_css, sizes),
+                    viewport_meta,
+                    editable_sheet,
+                )
+            }
         };
 
         if !options.development && options.fragment.is_none() && snapshot.is_none() {
@@ -744,7 +768,10 @@ pub(crate) fn project(
         if !page.region_links.is_empty() {
             out.region_links.insert(file.clone(), page.region_links);
         }
-        if (page.activation_module || shared.cache_session) && !page.activation.is_empty() {
+        if defer_session_inline {
+            out.deferred_activations
+                .insert(file.clone(), std::sync::Arc::clone(&page.activation));
+        } else if (page.activation_module || shared.cache_session) && !page.activation.is_empty() {
             out.activations
                 .insert(file.clone(), html.len() - page.activation.len()..html.len());
             if page.activation_module {
@@ -926,6 +953,7 @@ pub(crate) fn project_again(
                 &mut out.files,
                 &mut out.region_scripts,
                 &mut out.activations,
+                &mut out.deferred_activations,
                 &mut census.boots,
             );
             if agree(&out.files, &out.activations) == logged {
@@ -1080,6 +1108,7 @@ impl Out {
             &mut self.files,
             &mut self.region_scripts,
             &mut self.activations,
+            &mut self.deferred_activations,
             &mut census.boots,
         );
     }
@@ -1096,6 +1125,7 @@ impl Out {
         self.elements.extend(part.elements);
         self.region_links.extend(part.region_links);
         self.activations.extend(part.activations);
+        self.deferred_activations.extend(part.deferred_activations);
         self.region_scripts.extend(part.region_scripts);
         self.long_list_hints.extend(part.long_list_hints);
         self.tx_docs.extend(part.tx_docs);

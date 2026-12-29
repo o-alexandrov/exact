@@ -455,7 +455,7 @@ impl<'a> NodeContext<'a> {
                 census.record(format!("binding {}", id.0), "script");
                 continue;
             }
-            let site = format!("binding:{}", id.0);
+            let site = format!("binding:{}:{}", id.0, node_id.0);
             let emitted = (|| -> Checked<()> {
                 if invalid_element && b.id == PropId::ImageSource as u16 {
                     return Ok(());
@@ -469,7 +469,15 @@ impl<'a> NodeContext<'a> {
                     {
                         Ok(value)
                     } else {
-                        crate::bindings::value(plan, b.expr, inner_scope, id, value, census)
+                        crate::bindings::value(
+                            plan,
+                            b.expr,
+                            inner_scope,
+                            node_id.0 as usize,
+                            id,
+                            value,
+                            census,
+                        )
                     }
                 };
                 if b.kind == BindingKind::Style {
@@ -846,7 +854,7 @@ impl<'a> NodeContext<'a> {
                 continue;
             }
             if tag == "a" && crate::snapshot::navigation(plan, node_id, true) {
-                let key = format!("handler {}", id.0);
+                let key = crate::census::handler_key(node_id, id);
                 if !census.drops(&key) {
                     census.record(key, "markup");
                 }
@@ -856,7 +864,7 @@ impl<'a> NodeContext<'a> {
             if plan.takes_tap_position(&h) {
                 attrs.push("'data-exact-tap':''".into());
             }
-            let site = format!("handler:{}", id.0);
+            let site = crate::census::handler_site(node_id, id);
             let mut action_scope = scope.clone();
             action_scope.gesture = matches!(h.event, EventKind::Press | EventKind::Submit)
                 && !crate::control::gesture_values::slots(plan).is_empty();
@@ -943,7 +951,7 @@ impl<'a> NodeContext<'a> {
                 if let Some(test) = read.filter(|_| focus && plan.shared_focus_path()) {
                     within = format!(",within:{test}");
                 }
-                let stop = if focus && plan.focus_paths().contains(&id) {
+                let stop = if focus && plan.focus_paths().contains(&(node_id, id)) {
                     pick(plan.shared_focus_path(), "stopFocus(e);")
                 } else {
                     let passes = transactional && crate::commands::handles_key(plan, &h);
@@ -976,6 +984,9 @@ impl<'a> NodeContext<'a> {
                     format!("e=>{{{stop}{capture}{result}{turn}}}")
                 }
             };
+            if !captures_row && shape.is_none() {
+                press = census.view_functions.record_event_wrapper(plan, scope, press);
+            }
             if captures_row {
                 press = format!("(($ids)=>{press})($ids.slice())");
             }
@@ -987,7 +998,7 @@ impl<'a> NodeContext<'a> {
                     std::mem::take(&mut within)
                 ));
             }
-            let key = format!("handler {}", id.0);
+            let key = crate::census::handler_key(node_id, id);
             if !census.drops(&key) {
                 census.record(key, "script");
             }
@@ -1155,7 +1166,19 @@ impl<'a> NodeContext<'a> {
                 })
                 .map(|kind| events::node_field(plan, node_id, kind))
                 .unwrap_or_default();
-            let fields = range_rows::fields(census, scope, id, level, &attrs);
+            let site_key = scope.flat
+                && shape.is_none()
+                && shell_children.is_none()
+                && node.handlers.len == 0
+                && {
+                    let (cn, cr, cu, cs) = plan.children_all(Some(node_id), node.arm);
+                    cn.is_empty() && cr.is_empty() && cu.is_empty() && cs.is_empty()
+                }
+                && plan.facts.binding_graph.get()
+                && row_plan
+                    .as_ref()
+                    .is_some_and(|rp| !rp.dominated && rp.fast.is_empty());
+            let fields = range_rows::fields(census, scope, id, level, site_key, &attrs);
             let mut fields = if tag == "a"
                 && namespace == crate::projection::nodes::HTML
                 && props::has_prop(plan, id, PropId::Href)
@@ -1225,7 +1248,9 @@ impl<'a> NodeContext<'a> {
                 return Ok(shapes.row(site, row));
             }
             Ok(Some(match row_plan {
-                Some(rp) => crate::binding_elide::row_with(plan, id, scope, rp, row, census)?,
+                Some(rp) => {
+                    crate::binding_elide::row_with(plan, id, scope, rp, row, site_key, census)?
+                }
                 None => row,
             }))
         };

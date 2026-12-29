@@ -38,7 +38,7 @@ pub(crate) use analysis::{
 };
 use analysis::{hint_values, reused, Navigation};
 pub(crate) use calls::{
-    arithmetic_call, arithmetic_fn, can_refuse as call_can_refuse, check as call_check, function,
+    arithmetic_call, arithmetic_fn, can_refuse as call_can_refuse, check as call_check, function, general_fn_call, is_arithmetic_fn,
     opcode, scalar_math, CallCheck,
 };
 pub(crate) use printer::{
@@ -86,6 +86,8 @@ impl Scope {
 #[derive(Clone, Default)]
 pub(crate) struct Scope {
     fn_arity: u16,
+    fn_named_params: bool,
+    fn_depth: u8,
     /// The script lands beside the page's functions, so it can call them.
     pub(crate) shares_fns: bool,
     /// A shared function uses the action's list counter.
@@ -95,6 +97,8 @@ pub(crate) struct Scope {
     proofs: Option<std::rc::Rc<analysis::ProofCache>>,
     proof_kind: Option<analysis::ProofKind>,
     pub(crate) pending_derives: Option<crate::derive::Pending>,
+    /// Compiler-owned callee capture used during single-pass derive lowering.
+    pub(crate) derive_callees: Option<crate::derive::CalleeMap>,
     pub(crate) gesture: bool,
     pub(crate) ordered: bool,
     pub(crate) page: bool,
@@ -316,13 +320,33 @@ fn lower_checked(
     traps: &mut bool,
     navigation: Option<&mut Navigation<'_>>,
 ) -> Checked<Entry> {
+    let locals = (0..scope.fn_arity)
+        .map(|i| {
+            let name = if scope.fn_named_params {
+                format!("$f{i}")
+            } else {
+                format!("{{{i}}}")
+            };
+            entry(name, !scope.fn_named_params)
+        })
+        .collect();
+    lower_checked_with_locals(plan, code, locals, scope, errors, traps, navigation, None)
+}
+
+pub(super) fn lower_checked_with_locals(
+    plan: &Plan,
+    code: Code,
+    locals: Vec<Entry>,
+    scope: &Scope,
+    errors: Option<&mut Vec<CollectedError>>,
+    traps: &mut bool,
+    navigation: Option<&mut Navigation<'_>>,
+    prelude: Option<&mut String>,
+) -> Checked<Entry> {
     let ops = crate::plan::decode(plan, code).map_err(|e| format!("{e:?}"))?;
     let calls = fns::calls(plan, code, scope);
-    let locals = (0..scope.fn_arity)
-        .map(|i| entry(format!("{{{i}}}"), true))
-        .collect();
     lower_ops(
-        plan, code, &ops, calls, locals, scope, errors, traps, navigation,
+        plan, code, &ops, calls, locals, scope, errors, traps, navigation, prelude,
     )
 }
 

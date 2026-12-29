@@ -51,6 +51,10 @@ pub(crate) struct Function {
     helpers: Helpers,
     traps: bool,
     refuses: bool,
+    scalar: bool,
+    option: bool,
+    bool_val: bool,
+    scalar_text: bool,
 }
 
 /// Whether the operand of `op` is a place in the code.
@@ -396,6 +400,7 @@ fn function(
         None,
         &mut traps,
         None,
+        None,
     );
     let used = plan.facts.expr_helpers.get();
     plan.facts.expr_helpers.set(helpers.union(used));
@@ -415,6 +420,10 @@ fn function(
         helpers: used,
         traps,
         refuses,
+        scalar: false,
+        option: false,
+        bool_val: false,
+        scalar_text: false,
     };
     let mut printed = plan.facts.printed_fns.borrow_mut();
     printed.insert(name.clone(), function.clone());
@@ -431,9 +440,8 @@ fn typed(js: String, kind: TypeKind) -> Entry {
     }
 }
 
-/// Whether `scope` prints script that can read the page's shared functions and lists.
-fn shares(scope: &Scope) -> bool {
-    let analysis = scope.page
+pub(super) fn is_analysis(scope: &Scope) -> bool {
+    scope.page
         || scope.alternatives
         || scope.string_choices
         || scope.finite_items
@@ -445,8 +453,76 @@ fn shares(scope: &Scope) -> bool {
         || scope.swatch.is_some()
         || scope.credential_alternatives.is_some()
         || scope.budget.is_some()
-        || scope.authored_data.enabled();
-    scope.shares_fns && !analysis
+        || scope.authored_data.enabled()
+}
+
+fn shares(scope: &Scope) -> bool {
+    scope.shares_fns && !is_analysis(scope)
+}
+/// Hoist a general pure `plan.functions[id]` body to a single script-level declaration (`$pf{id}`
+/// or `$pg{id}`) when `scope.shares_fns` is active and outside analysis probes.
+pub(super) fn call_fn(
+    plan: &Plan,
+    id: u32,
+    row: &exact_plan::FunctionsRow,
+    args: &[String],
+    scope: &Scope,
+    traps: &mut bool,
+) -> Checked<Option<Entry>> {
+    if !scope.shares_fns || is_analysis(scope) {
+        return Ok(None);
+    }
+    let ordered = scope.turns || scope.ordered;
+    let name = format!("${}{id}", if ordered { "pf" } else { "pg" });
+    let existing = plan.facts.printed_fns.borrow().get(&name).cloned();
+    let function = if let Some(known) = existing {
+        known
+    } else {
+        let fn_scope = Scope {
+            fn_arity: row.arity,
+            fn_named_params: true,
+            turns: ordered,
+            ordered,
+            shares_fns: true,
+            ..Scope::default()
+        };
+        let saved_helpers = plan.facts.expr_helpers.take();
+        let mut fn_traps = false;
+        let body = super::lower_checked(plan, row.body, &fn_scope, None, &mut fn_traps, None)?;
+        let used_helpers = plan.facts.expr_helpers.get();
+        plan.facts.expr_helpers.set(saved_helpers.union(used_helpers));
+        if body.js.len() < 32 {
+            // Tiny body: inline arrow is smaller or equal to a hoisted declaration.
+            return Ok(None);
+        }
+        let params: Vec<String> = (0..row.arity).map(|i| format!("$f{i}")).collect();
+        let function = Function {
+            definition: format!("const {name}=({})=>({});", params.join(","), body.js),
+            helpers: used_helpers,
+            traps: fn_traps,
+            refuses: ordered && fn_traps,
+            scalar: body.scalar,
+            option: body.option,
+            bool_val: body.bool_val,
+            scalar_text: body.scalar_text,
+        };
+        plan.facts
+            .printed_fns
+            .borrow_mut()
+            .insert(name.clone(), function.clone());
+        function
+    };
+    *traps |= function.traps;
+    let helpers = &plan.facts.expr_helpers;
+    helpers.set(helpers.get().union(function.helpers));
+    Ok(Some(Entry {
+        js: format!("{name}({})", args.join(",")),
+        scalar: function.scalar,
+        option: function.option,
+        bool_val: function.bool_val,
+        scalar_text: function.scalar_text,
+        ..Entry::default()
+    }))
 }
 
 /// The calls that `code` holds, where `scope` prints them as calls.

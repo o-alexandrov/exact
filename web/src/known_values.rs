@@ -46,14 +46,20 @@ pub(crate) fn decides(plan: &Plan) -> bool {
 /// The plan with its known values worked out.
 pub(crate) fn settle(plan: Plan, notes: &contract_lower::Expansions) -> Result<Settled, String> {
     let codes = expressions(&plan);
+    let fn_arities: HashMap<(u32, u32), usize> = plan
+        .functions
+        .iter()
+        .map(|row| (place(row.body), usize::from(row.arity)))
+        .collect();
     let mut derives = Derives::default();
     let mut b = PlanBuilder::from_plan(plan);
     let mut settled = HashMap::new();
     let mut places = HashMap::new();
     for code in codes {
-        let bytes = b.plan().code(code);
-        let notes = notes.get(bytes).map_or(&[][..], Vec::as_slice);
-        let body = Body::read(b.plan(), bytes, notes, &mut derives);
+        let bytes = b.plan().code(code).to_vec();
+        let notes = notes.get(&bytes).map_or(&[][..], Vec::as_slice);
+        let arity = fn_arities.get(&place(code)).copied().unwrap_or(0);
+        let body = Body::read_with_arity(b.plan(), &bytes, notes, &mut derives, arity);
         if let Some(body) = body.filter(|body| body.changed) {
             let (asm, statements) = body.assemble(notes, &mut |text| b.str(text));
             settled.insert(code, b.code(asm));
@@ -303,15 +309,25 @@ struct Body {
 impl Body {
     /// `None` for code that is not one expression or action in the shape the lowerer writes.
     fn read(plan: &Plan, code: &[u8], notes: &[Expansion], derives: &mut Derives) -> Option<Self> {
+        Self::read_with_arity(plan, code, notes, derives, 0)
+    }
+
+    fn read_with_arity(
+        plan: &Plan,
+        code: &[u8],
+        notes: &[Expansion],
+        derives: &mut Derives,
+        arity: usize,
+    ) -> Option<Self> {
         let cx = &mut Context { plan, derives };
-        let body = Self::settle(cx, code, notes, Vec::new())?;
+        let body = Self::settle(cx, code, notes, Vec::new(), arity)?;
         let mut shared: Vec<_> = notes.iter().filter_map(|note| body.shares(note)).collect();
         if shared.is_empty() {
             return Some(body);
         }
         // Where two calls begin together, the outer one holds their arguments back until it ends.
         shared.sort_by_key(|call| std::cmp::Reverse(call.range.end));
-        Self::settle(cx, code, notes, shared)
+        Self::settle(cx, code, notes, shared, arity)
     }
 
     fn settle(
@@ -319,6 +335,7 @@ impl Body {
         code: &[u8],
         notes: &[Expansion],
         shared: Vec<Shared>,
+        arity: usize,
     ) -> Option<Self> {
         let ops: Vec<_> = instructions(code).collect::<Result<_, _>>().ok()?;
         let last = ops.len().checked_sub(1)?;
@@ -346,10 +363,13 @@ impl Body {
             body.starts.insert(start, None);
             body.ends.insert((end, start));
         }
+        for _ in 0..arity {
+            body.bind(None, None);
+        }
         body.run(cx, 0..last, 0)?;
         body.arrive(last, 0);
         let top = body.stack.pop();
-        (body.stack.is_empty() && body.locals.is_empty()).then_some(())?;
+        (body.stack.is_empty() && body.locals.len() == arity).then_some(())?;
         match top {
             Some(Entry::Known(value, _)) => {
                 body.values = vec![value.clone()];

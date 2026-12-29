@@ -129,6 +129,7 @@ pub(super) fn lower_ops(
     mut errors: Option<&mut Vec<CollectedError>>,
     traps: &mut bool,
     mut navigation: Option<&mut Navigation<'_>>,
+    prelude: Option<&mut String>,
 ) -> Checked<Entry> {
     let mut locals = Slots {
         values: locals,
@@ -914,6 +915,10 @@ pub(super) fn lower_ops(
                 }
                 Opcode::Eq | Opcode::Ne => {
                     let (b, a) = (pop(&mut stack)?, pop(&mut stack)?);
+                    if let (true, true, Some(va), Some(vb)) = (a.pure_known(), b.pure_known(), &a.value, &b.value) {
+                        let eq = va == vb;
+                        known(Value::Bool(if i.op == Opcode::Eq { eq } else { !eq }))
+                    } else {
                     let scalar = a.scalar || b.scalar;
                     if !scalar {
                         Helper::Equal.require(plan);
@@ -933,6 +938,7 @@ pub(super) fn lower_ops(
                         }),
                         ..entry(primitive(i.op, &args, scalar), true)
                     })
+                    }
                 }
                 Opcode::CountScalars => {
                     let arg = pop(&mut stack)?;
@@ -970,6 +976,9 @@ pub(super) fn lower_ops(
                             }
                             value
                         })
+                    } else if op == Opcode::Not && args[0].pure_known() && matches!(args[0].value, Some(Value::Bool(_))) {
+                        let Some(Value::Bool(b)) = args[0].value else { unreachable!() };
+                        known(Value::Bool(!b)).expect("bool literal")
                     } else if scope.string_choices && op == Opcode::Not {
                         match &args[0].negates {
                             Some(positive) => Entry {
@@ -1047,11 +1056,63 @@ pub(super) fn lower_ops(
                     let row = plan.functions.get(id as usize).ok_or("function index")?;
                     let at = (stack.len().checked_sub(usize::from(row.arity)))
                         .ok_or("call_fn arguments")?;
-                    let scalar_text = stack[at..].iter().all(|a| a.scalar_text);
-                    let args = stack.write_from(at).drain(at..).map(|arg| arg.js).collect();
-                    let form = arithmetic_fn(plan, row)?;
-                    let mut value = entry(arithmetic_call(&form, args), true);
-                    value.scalar_text = scalar_text;
+                    let arg_entries: Vec<Entry> = stack.write_from(at).drain(at..).collect();
+                    let scalar_text = arg_entries.iter().all(|a| a.scalar_text);
+                    let all_known = arg_entries.iter().all(|a| a.value.is_some());
+                    let mut value = if super::fns::is_analysis(scope) || all_known {
+                        if scope.fn_depth >= 16 {
+                            return Err("CallFn analysis depth exceeded".into());
+                        }
+                        let mut fn_locals = arg_entries;
+                        let mut arg_wrappers: Vec<(String, String)> = Vec::new();
+                        if !scope.alternatives {
+                            for (arg_idx, arg) in fn_locals.iter_mut().enumerate() {
+                                if arg.value.is_none() && !arg.simple_read() {
+                                    let name = format!("$ca{}_{arg_idx}", i.pc);
+                                    if ordered {
+                                        materialize(name, arg, &mut statements);
+                                    } else {
+                                        let orig = std::mem::replace(&mut arg.js, name.clone());
+                                        arg_wrappers.push((name, orig));
+                                    }
+                                }
+                            }
+                        }
+                        let mut fn_scope = scope.clone();
+                        fn_scope.fn_arity = 0;
+                        fn_scope.fn_named_params = false;
+                        fn_scope.shares_fns = false;
+                        fn_scope.fn_depth = scope.fn_depth + 1;
+                        let mut res = super::lower_checked_with_locals(
+                            plan,
+                            row.body,
+                            fn_locals,
+                            &fn_scope,
+                            None,
+                            traps,
+                            None,
+                            (ordered || (prelude.is_some() && transactional && choices.is_empty() && joins.is_empty())).then_some(&mut statements),
+                        )?;
+                        if !arg_wrappers.is_empty() {
+                            let params: Vec<&str> = arg_wrappers.iter().map(|(n, _)| n.as_str()).collect();
+                            let inputs: Vec<&str> = arg_wrappers.iter().map(|(_, e)| e.as_str()).collect();
+                            res.js = format!("(({})=>({}))({})", params.join(","), res.js, inputs.join(","));
+                        }
+                        res
+                    } else if super::is_arithmetic_fn(plan, row) {
+                        let args = arg_entries.into_iter().map(|arg| arg.js).collect();
+                        let form = arithmetic_fn(plan, row)?;
+                        let mut v = entry(arithmetic_call(&form, args), true);
+                        v.scalar_text = scalar_text;
+                        v
+                    } else {
+                        let args: Vec<String> = arg_entries.into_iter().map(|arg| arg.js).collect();
+                        if let Some(hoisted) = super::fns::call_fn(plan, id, row, &args, scope, traps)? {
+                            hoisted
+                        } else {
+                            super::general_fn_call(plan, row, args, scope.turns, traps)?
+                        }
+                    };
                     if ordered {
                         checked(&mut value, &mut statements);
                     }
@@ -1489,6 +1550,18 @@ pub(super) fn lower_ops(
                 {
                     checked(&mut next, &mut statements);
                 }
+                if prelude.is_some()
+                    && transactional
+                    && choices.is_empty()
+                    && joins.is_empty()
+                    && !ordered
+                    && i.op != Opcode::CallFn
+                    && !(i.op == Opcode::Concat && next.template.is_some())
+                    && next.value.is_none()
+                    && printer::ordered_instruction(plan, i)
+                {
+                    materialize(format!("$p{}", i.pc), &mut next, &mut statements);
+                }
                 stack.push(next);
             } else if matches!(i.op, Opcode::Str | Opcode::Number | Opcode::Bool) {
                 return Err(unlowered());
@@ -1525,9 +1598,13 @@ pub(super) fn lower_ops(
                 false,
             )),
             (false, 0) => Ok(entry(statements, false)),
-            (false, 1) if ordered || !callback_reads.is_empty() => {
+            (false, 1) if ordered || !callback_reads.is_empty() || prelude.is_some() => {
                 let mut result = stack.pop().unwrap();
-                result.js = format!("(()=>{{{statements}return {};}})()", result.js);
+                if let Some(out) = prelude {
+                    out.push_str(&statements);
+                } else {
+                    result.js = format!("(()=>{{{statements}return {};}})()", result.js);
+                }
                 Ok(result)
             }
             _ if action => Err(

@@ -1,6 +1,62 @@
 use super::*;
 
 #[test]
+fn share_all_code_preserves_cfg_local_depths_after_short_circuit_for_visit_writes() {
+    // Regression for `[web.input-invalid] visit writes need a structured expression stack`:
+    // When an action executes a short-circuit `&&` (emitting `DropLocal` on each branch arm)
+    // before a repeated pure RHS span containing `BindLocal` + `LoadLocal`, linear scanning
+    // double-counted `DropLocal` and computed a wrong `outer_locals`, causing `code_share_arms`
+    // to hoist an inner `LoadLocal` above its own `BindLocal` into a `CallFn` argument.
+    let source = r#"
+component App:
+  state secret = ""
+  state a = false
+  state b = false
+  state out1 = false
+  state out2 = false
+  state out3 = false
+  state out4 = false
+  action setSecret(v: string):
+    secret = v
+  action run1(x: string):
+    if a && b:
+      out1 = false
+    let p = x.trim()
+    let q = p + "-alpha-beta-gamma-delta"
+    out1 = q == "check-alpha-beta-gamma-delta" && p != ""
+  action run2(x: string):
+    if a && b:
+      out2 = false
+    let p = x.trim()
+    let q = p + "-alpha-beta-gamma-delta"
+    out2 = q == "check-alpha-beta-gamma-delta" && p != ""
+  action run3(x: string):
+    if a && b:
+      out3 = false
+    let p = x.trim()
+    let q = p + "-alpha-beta-gamma-delta"
+    out3 = q == "check-alpha-beta-gamma-delta" && p != ""
+  action run4(x: string):
+    if a && b:
+      out4 = false
+    let p = x.trim()
+    let q = p + "-alpha-beta-gamma-delta"
+    out4 = q == "check-alpha-beta-gamma-delta" && p != ""
+  view:
+    column:
+      input type="password" value=secret input=setSecret aria-label="Password"
+      button "1" press=run1("check")
+      button "2" press=run2("check")
+      button "3" press=run3("check")
+      button "4" press=run4("check")
+"#;
+    let raw = contract::compile(source).expect("compile with share_all_code");
+    raw.validate().expect("shared plan must remain valid");
+    let leaks = addresses(&raw).expect("visit_writes::addresses must accept shared action spans");
+    assert!(leaks.is_empty(), "no credential leak expected");
+}
+
+#[test]
 fn credential_classification_bounds_eighteen_choices() {
     let mut source = String::from("component App\n  state draft = \"\"\n");
     for index in 0..18 {
@@ -235,6 +291,40 @@ component Link(value: string, follow: action(string)):
 }
 
 #[test]
+fn shared_component_action_props_do_not_cross_taint_unrelated_callers() {
+    // Caller 1 passes a password-tainted value to a safe non-address action; Caller 2 passes
+    // an ordinary value to an `openURL` action through the same shared component def.
+    // Context-sensitive per-use propagation must report 0 leaks (no false cross-caller taint).
+    let plan = contract::compile_at_tier(
+        r#"component App:
+  state secret = ""
+  state saved = ""
+  state publicPath = "home"
+  action editSecret(value: string):
+    secret = value
+  action storeOnly(value: string):
+    saved = value
+  action openPublic(value: string):
+    openURL("https://a.example/" + value)
+  view:
+    column:
+      input type="password" input=editSecret aria-label="Password"
+      Link(value=secret, follow=storeOnly)
+      Link(value=publicPath, follow=openPublic)
+component Link(value: string, follow: action(string)):
+  action submit:
+    follow(value)
+  view:
+    button "Go" press=submit
+"#,
+        contract::ComponentTier::Frames,
+    )
+    .unwrap();
+    assert_eq!(plan.component_defs.len(), 1);
+    assert!(addresses(&plan).unwrap().is_empty(), "unrelated caller must not inherit sibling taint");
+}
+
+#[test]
 fn a_returned_field_value_reaches_the_receiver() {
     let source = r#"
 routes nav:
@@ -370,3 +460,76 @@ component Secret:
     let stack = "      for e in stack(nav) key=e.id:\n        if e.name == \"edit\":\n          Editor()\n        else:\n          Secret()\n";
     assert_eq!(leaks(&[("      outlet\n", stack)]), [1, 1]);
 }
+
+#[test]
+fn settled_shared_text_field_input_types_admit_while_runtime_changing_non_password_refuses() {
+    // Positive: shared `TextField` called with settled per-site static `type` props
+    // (`text`, `email`, `tel`, `url`, `number`) keeps a single shared component def and
+    // passes web admission (`props::password_type`) while preserving `number` typed_keys.
+    let shared_static = r#"component App:
+  state a = ""
+  state b = ""
+  state c = ""
+  state d = ""
+  state e = ""
+  action setA(v: string):
+    a = v
+  action setB(v: string):
+    b = v
+  action setC(v: string):
+    c = v
+  action setD(v: string):
+    d = v
+  action setE(v: string):
+    e = v
+  view:
+    column:
+      Field(kind="email", value=a, input=setA, label="Email")
+      Field(kind="tel", value=b, input=setB, label="Phone")
+      Field(kind="url", value=c, input=setC, label="Site")
+      Field(kind="number", value=d, input=setD, label="Count")
+      Field(kind="text", value=e, input=setE, label="Name")
+component Field(kind: string, value: string, input: action(string), label: string):
+  view:
+    input
+      type=(kind == "email" ? "email" : kind == "tel" ? "tel" : kind == "url" ? "url" : kind == "number" ? "number" : "text")
+      value=value
+      input=input
+      aria-label=label
+"#;
+    let raw = contract::compile_at_tier(shared_static, contract::ComponentTier::Frames).unwrap();
+    assert_eq!(raw.component_defs.len(), 1, "Field must stay shared");
+    let plan = Plan::new(&raw);
+    let input_site = raw
+        .nodes
+        .iter()
+        .position(|n| n.node_type == NodeType::TextInput as u8)
+        .expect("shared input node");
+    assert_eq!(props::password_type(&plan, input_site), Ok(false));
+    let html = crate::expr_tests::build(shared_static).expect("settled shared TextField must publish cleanly");
+    assert!(html.contains("controlKeys("), "shared Field with number caller must emit controlKeys");
+
+    // Negative: runtime-changing state switching between "email" and "text" MUST STILL REFUSE.
+    let runtime_changing = r#"component App:
+  state mode = "email"
+  state v = ""
+  action toggle:
+    mode = mode == "email" ? "text" : "email"
+  action edit(next: string):
+    v = next
+  view:
+    column:
+      button "Switch" press=toggle
+      input type=(mode == "email" ? "email" : "text") value=v input=edit aria-label="Field"
+"#;
+    let raw_dyn = contract::compile(runtime_changing).unwrap();
+    let plan_dyn = Plan::new(&raw_dyn);
+    let dyn_site = raw_dyn
+        .nodes
+        .iter()
+        .position(|n| n.node_type == NodeType::TextInput as u8)
+        .expect("dynamic input node");
+    let err = props::password_type(&plan_dyn, dyn_site).unwrap_err();
+    assert!(err.contains("text or password"), "runtime email/text switch must refuse: {err}");
+}
+

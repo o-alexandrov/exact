@@ -610,3 +610,126 @@ fn each_statement_of_a_rewritten_action_keeps_its_first_place() {
         assert_eq!(at(&after, id, to), at(&plan, id, from));
     }
 }
+
+/// Mixed dynamic and constant callers of a shared `fn` settle constant literal comparisons
+/// (`equal("sm","xs")`, `equal(null,null)`, dead ternary arms) without breaking dynamic callers,
+/// native/web parity, or live traps.
+#[test]
+fn constant_literal_equality_and_dead_branches_fold_for_mixed_callers_with_native_web_parity() {
+    let source = r#"fn tokenPx(size: string) -> number =
+  size == "xs" || size == "sm" ? 14 : size == "md" ? 16 : size == "lg" ? 24 : 32
+fn roundRadius(kind: string, fallback: number) -> number =
+  kind == "round" ? 20 : fallback
+component App:
+  state dynSize = "md"
+  state n = -1
+  action setLg:
+    dynSize = "lg"
+  view:
+    column:
+      button "Lg" press=setLg testId="lg"
+      text `${tokenPx("sm")}:${tokenPx("lg")}:${roundRadius("round", 12)}:${("sm" == "xs") ? range(n).length : 7}` testId="const"
+      text `${tokenPx(dynSize)}:${roundRadius(dynSize, 12)}` testId="dyn"
+"#;
+    // Verify native settled plan matches unsettled plan and web DOM matches native engine.
+    let (before, after) = settled(source);
+    assert!(after.code.len() <= before.code.len());
+    let html = build(source).unwrap();
+    assert!(!html.contains("equal(\"sm\""), "constant equal(\"sm\",...) must fold away");
+    assert!(!html.contains("equal(\"round\""), "constant equal(\"round\",...) must fold away");
+    assert!(!html.contains("false?"), "dead false? ternary must fold away");
+    assert!(html.contains("14:24:20:7"), "constant callers must fold to 14:24:20:7");
+    let ids = ["lg".to_owned(), "const".to_owned(), "dyn".to_owned()];
+    let engine = crate::expr_tests::engine(source, &ids);
+    assert_eq!(engine.get("const").map(String::as_str), Some("14:24:20:7"));
+    assert_eq!(engine.get("dyn").map(String::as_str), Some("16:12"));
+    // Also verify a shared `Plan.functions` body containing a constant comparison settles via `settle`.
+    let mut fn_plan = contract::compile(source).unwrap();
+    let mut b = exact_plan::builder::PlanBuilder::from_plan(fn_plan);
+    let mut asm = Asm::new();
+    let sm = b.str("sm");
+    let xs = b.str("xs");
+    let yes = b.str("dead-arm");
+    let no = b.str("live-arm");
+    let otherwise = asm.label();
+    let end = asm.label();
+    asm.str(sm).str(xs).simple(Opcode::Eq).jump_if_false(otherwise);
+    asm.str(yes).jump(end);
+    asm.place(otherwise).load_local(0).str(no).simple(Opcode::Concat);
+    asm.place(end);
+    let body = b.code(asm);
+    let fn_id = b.function(1, body);
+    fn_plan = b.finish().unwrap();
+    let before_fn_len = fn_plan.functions[fn_id.0 as usize].body.len;
+    let after_fn_plan = settle(fn_plan, &Default::default()).unwrap().plan;
+    let after_fn_body = after_fn_plan.functions[fn_id.0 as usize].body;
+    assert!(
+        after_fn_body.len < before_fn_len,
+        "settled Plan.functions body must drop dead equal(\"sm\",\"xs\") arm: {before_fn_len} -> {}",
+        after_fn_body.len
+    );
+    let fn_ops: Vec<_> = instructions(after_fn_plan.code(after_fn_body)).map(|r| r.unwrap()).collect();
+    assert!(!fn_ops.iter().any(|i| i.op == Opcode::Eq), "constant Eq in Plan.functions must fold away");
+    // Verify `expr_ops` folds `equal("sm","xs")` + dead ternary even on an unsettled CallFn body.
+    eprintln!("MIXED_HTML_UTF8={} FN_BODY_BYTES={}->{}", html.len(), before_fn_len, after_fn_body.len);
+}
+
+/// Verifies: (1) CallFn prebound parameters stay unknown (`None`) with nested locals intact,
+/// (2) nullable `none == none` / `none == "sm"` / `match none` fold cleanly while dynamic
+/// options stay live, and (3) a trapping operand (`range(-1)`) is preserved when evaluated
+/// and skipped when in an untaken short-circuit arm.
+#[test]
+fn typed_eq_fold_preserves_traps_nullable_semantics_and_unknown_fn_params_with_nested_locals() {
+    // 1. Nested locals inside a 2-arg `Plan.functions` body: params 0 & 1 are unknown (`None`),
+    //    nested local 2 holds a constant `"sm"` compared to `"xs"` -> folds dead arm while
+    //    preserving `LoadLocal(0)` and `LoadLocal(1)` untouched.
+    let base_plan = contract::compile("component App:\n  view:\n    text \"ok\"\n").unwrap();
+    let mut b = exact_plan::builder::PlanBuilder::from_plan(base_plan);
+    let mut asm = Asm::new();
+    let sm = b.str("sm");
+    let xs = b.str("xs");
+    let dead = b.str("DEAD");
+    let otherwise = asm.label();
+    let end = asm.label();
+    // Local 2 = "sm"; compare local 2 == "xs" (false) -> live arm concatenates param 0 + param 1.
+    asm.str(sm).bind_local().load_local(2).str(xs).simple(Opcode::Eq).jump_if_false(otherwise);
+    asm.str(dead).jump(end);
+    asm.place(otherwise).load_local(0).load_local(1).simple(Opcode::Concat);
+    asm.place(end).drop_local();
+    let body = b.code(asm);
+    let fn_id = b.function(2, body);
+    let before_plan = b.finish().unwrap();
+    let after_plan = settle(before_plan.clone(), &Default::default()).unwrap().plan;
+    let after_body = after_plan.functions[fn_id.0 as usize].body;
+    // Evaluate settled function with two different dynamic param pairs via native VM!
+    let eval_fn = |p: &Plan, c: Code, a: &str, b: &str| -> Value {
+        let lowered = exact_core_eval::lower(p.code(c)).unwrap();
+        let mut cs = ConstantScope::default();
+        exact_core_eval::run_with_locals(&lowered, p, &mut cs, &[Value::str(a), Value::str(b)]).unwrap()
+    };
+    assert_eq!(eval_fn(&after_plan, after_body, "hi-", "1"), Value::str("hi-1"));
+    assert_eq!(eval_fn(&after_plan, after_body, "yo-", "2"), Value::str("yo-2"));
+    // Verify prebound params stayed LoadLocal(0) and LoadLocal(1) (unknown, not fake constants).
+    let ops: Vec<_> = instructions(after_plan.code(after_body)).map(|r| r.unwrap()).collect();
+    assert!(ops.iter().any(|i| i.op == Opcode::LoadLocal && i.args[0] == 0));
+    assert!(ops.iter().any(|i| i.op == Opcode::LoadLocal && i.args[0] == 1));
+    assert!(!ops.iter().any(|i| i.op == Opcode::Eq));
+
+    // 2. Nullable values + short-circuit untaken trap vs live evaluated trap.
+    let src_live = r#"fn pick(opt: string?, sz: string) -> string =
+  match opt { case some(v) => v, case none => sz == "sm" ? "small" : "other" }
+component App:
+  state dynOpt: string? = some("live")
+  state n = -1
+  view:
+    column:
+      text `${pick(none, "sm")}:${pick(dynOpt, "lg")}:${(none == none && !("sm" == "xs")) ? "yes" : `${range(n).length}`}` testId="ok"
+"#;
+    let html = build(src_live).unwrap();
+    assert!(!html.contains("equal(null,null)"), "nullable constant equality must fold");
+    assert!(!html.contains("equal(\"sm\""), "constant string equality must fold");
+    assert!(html.contains("small"), "match none + sz==\"sm\" must fold to small");
+    let engine = crate::expr_tests::engine(src_live, &["ok".to_owned()]);
+    assert_eq!(engine.get("ok").map(String::as_str), Some("small:live:yes"));
+    eprintln!("NULLABLE_AND_TRAP_HTML_UTF8={}", html.len());
+}

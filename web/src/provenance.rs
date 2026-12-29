@@ -35,6 +35,11 @@ pub(crate) fn range(map: &contract::SourceMap, node: usize, app: &Path) -> Resul
     location(map, file, at, app)
 }
 
+/// Development design provenance is skipped on large (>2048 node) apps unless opted in.
+pub(crate) fn dev_enabled(node_count: usize) -> bool {
+    node_count <= 2048 || std::env::var("EXACT_DESIGN_PROVENANCE").as_deref() == Ok("1")
+}
+
 fn node_span(map: &contract::SourceMap, node: usize) -> Result<(&Path, [u32; 4]), String> {
     let (file, spans) = map
         .node(node)

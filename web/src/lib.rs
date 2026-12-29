@@ -58,6 +58,7 @@ mod delivery;
 pub(crate) mod derive;
 pub(crate) mod diagnostic;
 mod dial;
+pub(crate) mod event_wrappers;
 mod drawing;
 #[doc(hidden)]
 pub mod drawing_layout;
@@ -1087,6 +1088,7 @@ fn prepare_inner(
         elements,
         region_links,
         mut activations,
+        mut deferred_activations,
         region_scripts,
         long_list_hints,
         tx_docs,
@@ -1094,9 +1096,9 @@ fn prepare_inner(
         local_sites,
         ..
     } = out;
-    for (selected, node) in local_sites.into_iter().zip(plan.nodes.iter()) {
+    for (index, (selected, node)) in local_sites.into_iter().zip(plan.nodes.iter()).enumerate() {
         if !selected {
-            census.unshown(&node);
+            census.unshown(exact_plan::NodesId(index as u32), &node);
         }
     }
     census.cold_documents = colds;
@@ -1124,7 +1126,19 @@ fn prepare_inner(
         cache.clear_entries();
     }
     if cache_session && census.shell_codec.is_none() {
-        output::cache_session(&mut files, &activations, census.lang.as_deref().unwrap_or("en"));
+        output::cache_session(
+            &mut files,
+            &activations,
+            std::mem::take(&mut deferred_activations),
+            census.lang.as_deref().unwrap_or("en"),
+        );
+    } else if !deferred_activations.is_empty() {
+        for (document, activation) in deferred_activations {
+            let html = files.get_mut(&document).expect("a published document exists");
+            let start = html.len();
+            html.extend_from_slice(activation.as_bytes());
+            activations.insert(document, start..html.len());
+        }
     }
     let document_statuses = head::apply_statuses(&mut files, statuses)
         .map_err(input_error("Restore the route table"))?;
@@ -1242,7 +1256,7 @@ fn prepare_inner(
     if census.agent_manifest && options.fragment.is_none() && !census.edit_only {
         agent_manifest::attach(&compiled, &mut files, &collected.fingerprints)?;
     }
-    if options.development && !census.edit_only && (plan.nodes.len() <= 2048 || std::env::var("EXACT_DESIGN_PROVENANCE").as_deref() == Ok("1")) {
+    if options.development && !census.edit_only && provenance::dev_enabled(plan.nodes.len()) {
         let table = provenance::Provenance {
             version: 1,
             inputs_sha256: hash.clone(),

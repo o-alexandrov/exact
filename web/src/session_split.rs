@@ -26,7 +26,8 @@ struct FnSpan {
 
 pub(crate) struct SplitResult {
     pub(crate) core: String,
-    pub(crate) text_urls: BTreeMap<String, String>,
+    /// Per-locale `(url, base64_sha256_sri)` computed from the single SHA-256 digest used for the filename.
+    pub(crate) text_assets: BTreeMap<String, (String, String)>,
 }
 
 /// Externalize inline `$textsRaw` (into per-locale `assets/texts.<locale>.<hash>.js`) and
@@ -34,44 +35,45 @@ pub(crate) struct SplitResult {
 pub(crate) fn externalize_assets(
     script: &str,
     files: &mut BTreeMap<String, Vec<u8>>,
-) -> (Option<String>, BTreeMap<String, String>) {
-    let mut out = script.to_owned();
-    let mut changed = false;
-    let mut text_urls = BTreeMap::new();
+) -> (Option<String>, BTreeMap<String, (String, String)>) {
+    let mut out: Option<String> = None;
+    let mut text_assets = BTreeMap::new();
 
     // 1. Externalize `const $textsRaw={...};` into per-locale deferred scripts.
-    if let Some(pos) = out.find("const $textsRaw={") {
+    if let Some(pos) = script.find("const $textsRaw={") {
         let obj_start = pos + "const $textsRaw=".len();
-        if let Some(end_rel) = out[obj_start..].find("};const $texts=") {
+        if let Some(end_rel) = script[obj_start..].find("};const $texts=") {
             let obj_end = obj_start + end_rel + 1;
-            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&out[obj_start..obj_end]) {
+            if let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&script[obj_start..obj_end]) {
                 if map.len() > 1 {
+                    use base64::Engine as _;
                     let mut urls_json = String::from("{");
                     for (i, (loc, raw_json)) in map.iter().enumerate() {
+                        let loc_json = serde_json::to_string(loc).unwrap();
                         let js = format!(
-                            "globalThis.__exactTexts=globalThis.__exactTexts||{{}};globalThis.__exactTexts[{l}]={raw_json};globalThis.__exactTextsLoad?.({l},globalThis.__exactTexts[{l}]);",
-                            l = serde_json::to_string(loc).unwrap()
+                            "globalThis.__exactTexts=globalThis.__exactTexts||{{}};globalThis.__exactTexts[{loc_json}]={raw_json};globalThis.__exactTextsLoad?.({loc_json},globalThis.__exactTexts[{loc_json}]);",
                         );
-                        let digest = format!("{:x}", Sha256::digest(js.as_bytes()));
+                        let digest = Sha256::digest(js.as_bytes());
+                        let integrity = base64::engine::general_purpose::STANDARD.encode(digest);
                         let safe_loc: String = loc
                             .chars()
                             .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
                             .collect();
-                        let file = format!("assets/texts.{safe_loc}.{}.js", &digest[..12]);
+                        let file = format!("assets/texts.{safe_loc}.{}.js", &format!("{digest:x}")[..12]);
                         files.insert(file.clone(), js.into_bytes());
                         let url = format!("/{file}");
                         if i > 0 {
                             urls_json.push(',');
                         }
-                        urls_json.push_str(&serde_json::to_string(loc).unwrap());
+                        urls_json.push_str(&loc_json);
                         urls_json.push(':');
                         urls_json.push_str(&serde_json::to_string(&url).unwrap());
-                        text_urls.insert(loc.clone(), url);
+                        text_assets.insert(loc.clone(), (url, integrity));
                     }
                     urls_json.push('}');
                     let replacement = format!("const $textsRaw={{}};const $textsUrls={urls_json}");
-                    out.replace_range(pos..obj_end, &replacement);
-                    changed = true;
+                    let buf = out.get_or_insert_with(|| script.to_owned());
+                    buf.replace_range(pos..obj_end, &replacement);
                 }
             }
         }
@@ -80,10 +82,11 @@ pub(crate) fn externalize_assets(
     // 2. Externalize inline base64 `live_markdown` WASM (~332 KB) into a fetched `.wasm` asset.
     const WASM_PREFIX: &str = "WebAssembly.instantiate(Uint8Array.from(atob('";
     const WASM_SUFFIX: &str = "'),c=>c.charCodeAt(0)))";
-    if let Some(pos) = out.find(WASM_PREFIX) {
+    let cur = out.as_deref().unwrap_or(script);
+    if let Some(pos) = cur.find(WASM_PREFIX) {
         let b64_start = pos + WASM_PREFIX.len();
-        if let Some(b64_rel_end) = out[b64_start..].find(WASM_SUFFIX) {
-            let b64 = &out[b64_start..b64_start + b64_rel_end];
+        if let Some(b64_rel_end) = cur[b64_start..].find(WASM_SUFFIX) {
+            let b64 = &cur[b64_start..b64_start + b64_rel_end];
             if b64.len() > 8192 {
                 use base64::Engine as _;
                 if let Ok(wasm) = base64::engine::general_purpose::STANDARD.decode(b64) {
@@ -93,25 +96,25 @@ pub(crate) fn externalize_assets(
                     let replacement = format!(
                         "fetch('/{file}').then(r=>r.arrayBuffer()).then(b=>WebAssembly.instantiate(b))"
                     );
-                    out.replace_range(pos..b64_start + b64_rel_end + WASM_SUFFIX.len(), &replacement);
-                    changed = true;
+                    let buf = out.get_or_insert_with(|| script.to_owned());
+                    buf.replace_range(pos..b64_start + b64_rel_end + WASM_SUFFIX.len(), &replacement);
                 }
             }
         }
     }
 
-    (changed.then_some(out), text_urls)
+    (out, text_assets)
 }
 
 /// Split an externalized classic `session.js` IIFE into a slim core script + lazy `assets/chunk.<hash>.js`
 /// files (plus per-locale text scripts and external WASM). Returns `Some(SplitResult)` when modified.
 pub(crate) fn split_session(script: &str, files: &mut BTreeMap<String, Vec<u8>>) -> Option<SplitResult> {
-    let (ext_script, text_urls) = externalize_assets(script, files);
+    let (ext_script, text_assets) = externalize_assets(script, files);
     let script = ext_script.as_deref().unwrap_or(script);
     let fallback = || {
         ext_script.as_ref().map(|core| SplitResult {
             core: core.clone(),
-            text_urls: text_urls.clone(),
+            text_assets: text_assets.clone(),
         })
     };
     if script.len() < MIN_SESSION_BYTES {
@@ -428,7 +431,7 @@ pub(crate) fn split_session(script: &str, files: &mut BTreeMap<String, Vec<u8>>)
         tail_out.replace_range(dm..dm + DIALOG_MISS.len(), replacement);
     }
     core.push_str(&tail_out);
-    Some(SplitResult { core, text_urls })
+    Some(SplitResult { core, text_assets })
 }
 
 fn collect_ident_tokens(text: &str, out: &mut BTreeSet<String>) {
@@ -460,7 +463,7 @@ const CHUNK_LOADER: &str = concat!(
     "globalThis.__exactChunk=(name,factory)=>{if($__sharedReady)$__loaded.set(name,factory($__scope));else $__pending.set(name,factory);};",
     "function $__ensureShared(){if($__sharedReady)return Promise.resolve();if(!$__sharedPromise){$__sharedPromise=new Promise((res,rej)=>{const s=document.createElement('script');s.src=$__sharedUrl;s.async=true;s.onload=()=>{$__sharedReady?res():($__sharedPromise=null,rej(Error('shared chunk did not register')));};s.onerror=(e)=>{$__sharedPromise=null;rej(e);};document.head.appendChild(s);});}return $__sharedPromise;}",
     // Both outcomes re-commit: a failed chunk's stub answers [], and $__bootHold waits on $__loading.
-    "function $__settled(name){$__loading.delete(name);if($__flush)return;$__flush=true;setTimeout(()=>{if(typeof bindingCache!=='undefined')bindingCache.clear();if(typeof regionCache!=='undefined')regionCache.clear();if(typeof deriveCache!=='undefined')deriveCache.clear();$__flush=false;if(typeof turn==='function')turn(()=>{if(typeof bindingVersions!=='undefined')for(let i=0;i<bindingVersions.length;i++)bindingVersions[i]++;});if(typeof flushPendingDialogs==='function')flushPendingDialogs();},0);}",
+    "function $__settled(name){$__loading.delete(name);if($__flush)return;$__flush=true;setTimeout(()=>{if(typeof bindingCache!=='undefined')bindingCache.clear();if(typeof regionCache!=='undefined')regionCache.clear();if(typeof deriveCache!=='undefined')deriveCache.clear();$__flush=false;if(typeof turn==='function')turn(()=>{if(typeof $bv!=='undefined')for(let i=0;i<$bv.length;i++)$bv[i]++;});if(typeof flushPendingDialogs==='function')flushPendingDialogs();},0);}",
     "function $__call(name,url,args){",
     "const fn=$__loaded.get(name);if(fn)return fn(...args);",
     "if(!$__loading.has(name)&&!$__failed.has(name)){",

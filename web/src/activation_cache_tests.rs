@@ -400,6 +400,72 @@ fn pages_with_a_pinned_child_share_a_script() {
     }
 }
 
+/// Deferred out-of-line session activations must produce byte-identical HTML and
+/// `assets/session.*.js` files compared to inlined activations across `css_sheet::finalize_files`
+/// (including hoisted CSS classes referenced inside both markup and script) and `output::cache_session`.
+#[test]
+fn deferred_session_activations_match_inlined_through_css_finalize_and_cache_session() {
+    let mut sheet_inline = crate::css_sheet::Sheet::test_new_enabled();
+    let mut sheet_defer = crate::css_sheet::Sheet::test_new_enabled();
+
+    let css_a = "padding:12px;color:#1c1917;font-size:15px;";
+    let css_b = "display:flex;flex-direction:column;gap:8px;background:#ffffff;";
+    let mut files_inline = BTreeMap::new();
+    let mut files_defer = BTreeMap::new();
+    let mut acts_inline = BTreeMap::new();
+    let mut deferred_acts = BTreeMap::new();
+    let mut docs = BTreeSet::new();
+
+    let mut shared_act: Option<Arc<String>> = None;
+    for i in 0..6usize {
+        let file = format!("docs/doc-{i}/index.html");
+        docs.insert(file.clone());
+        let slot_i = sheet_inline.test_slot().to_owned();
+        let slot_d = sheet_defer.test_slot().to_owned();
+        let a_i = sheet_inline.test_attr(b'H', css_a);
+        let b_i = sheet_inline.test_attr(b'H', css_b);
+        let a_d = sheet_defer.test_attr(b'H', css_a);
+        let b_d = sheet_defer.test_attr(b'H', css_b);
+        let act_js_i = format!("<script>(()=>{{const r=[{{{}}},{{{}}}];console.log(r);}})();</script>", sheet_inline.test_attr(b'J', css_a), sheet_inline.test_attr(b'J', css_b));
+        let act_js_d = format!("<script>(()=>{{const r=[{{{}}},{{{}}}];console.log(r);}})();</script>", sheet_defer.test_attr(b'J', css_a), sheet_defer.test_attr(b'J', css_b));
+        let shared = shared_act.get_or_insert_with(|| Arc::new(act_js_d.clone()));
+        assert_eq!(shared.as_str(), act_js_d.as_str());
+
+        let head_i = format!("<!doctype html><html><head><style>{slot_i}body{{margin:0}}</style></head><body><div{a_i}><p{b_i}>Doc {i}</p></div><script>/*launch-{i}*/</script>");
+        let head_d = format!("<!doctype html><html><head><style>{slot_d}body{{margin:0}}</style></head><body><div{a_d}><p{b_d}>Doc {i}</p></div><script>/*launch-{i}*/</script>");
+
+        let mut full_i = head_i.clone();
+        let start = full_i.len();
+        full_i.push_str(&act_js_i);
+        acts_inline.insert(file.clone(), start..full_i.len());
+        files_inline.insert(file.clone(), full_i.into_bytes());
+
+        files_defer.insert(file.clone(), head_d.into_bytes());
+        deferred_acts.insert(file, Arc::clone(shared));
+
+        sheet_inline.next_doc();
+        sheet_defer.next_doc();
+    }
+
+    let mut empty_regions_i = BTreeMap::new();
+    let mut empty_regions_d = BTreeMap::new();
+    let mut empty_deferred = BTreeMap::new();
+    let mut empty_acts = BTreeMap::new();
+    let mut boots_i = BTreeMap::new();
+    let mut boots_d = BTreeMap::new();
+    sheet_inline.finalize_files(&docs, &mut files_inline, &mut empty_regions_i, &mut acts_inline, &mut empty_deferred, &mut boots_i);
+    sheet_defer.finalize_files(&docs, &mut files_defer, &mut empty_regions_d, &mut empty_acts, &mut deferred_acts, &mut boots_d);
+
+    // All 6 deferred entries share a single resolved Arc<String> after finalize_files.
+    let ptrs: BTreeSet<usize> = deferred_acts.values().map(|a| Arc::as_ptr(a) as usize).collect();
+    assert_eq!(ptrs.len(), 1, "deferred resolved scripts must share one Arc<String>");
+
+    crate::output::cache_session(&mut files_inline, &acts_inline, BTreeMap::new(), "en");
+    crate::output::cache_session(&mut files_defer, &empty_acts, deferred_acts, "en");
+    assert_eq!(files_defer, files_inline, "deferred session externalization must match inlined byte-for-byte");
+    assert!(files_defer.keys().any(|k| k.starts_with("assets/session.")));
+}
+
 #[test]
 fn cache_hits_share_the_original_script_until_a_route_edits_it() {
     let compiled = contract::compile(

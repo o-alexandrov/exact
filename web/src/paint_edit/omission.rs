@@ -125,7 +125,6 @@ fn added_bindings(
     #[cfg(test)] seed: super::Seed,
 ) -> Option<Added> {
     (before.nodes.len() == after.nodes.len()
-        && before.bindings.len().checked_add(readers.len())? == after.bindings.len()
         && [before, after]
             .iter()
             .all(|p| p.axes.is_empty() && p.looks.is_empty()))
@@ -152,13 +151,13 @@ fn added_bindings(
     });
     (themes == names).then_some(())?;
     let mut added = BTreeMap::new();
-    let mut accounted = HashMap::<Code, usize>::new();
     let same_strings = before.strings == after.strings;
     for (site, (old_node, new_node)) in before.nodes.iter().zip(after.nodes.iter()).enumerate() {
         let mut old_rows = old_node
             .bindings
             .iter()
-            .map(|id| (id.0 as usize, before.binding(id)))
+            .enumerate()
+            .map(|(slot, id)| (slot, before.binding(id)))
             .peekable();
         for id in new_node.bindings.iter() {
             let next = after.binding(id);
@@ -178,11 +177,10 @@ fn added_bindings(
                 {
                     return None;
                 }
-                *accounted.entry(old.expr).or_default() += 1;
                 continue;
             }
             let token = value(after, next.expr)?;
-            let following = old_rows.peek().map_or(usize::MAX, |(id, _)| *id);
+            let following = old_rows.peek().map_or(usize::MAX, |(slot, _)| *slot);
             (super::eligible(&next)
                 && next.id == COLOR as u16
                 && token.as_str()? == readers.get(&site)?)
@@ -195,8 +193,7 @@ fn added_bindings(
         old_rows.next().is_none().then_some(())?;
         masked.nodes.to_mut()[site].bindings = old_node.bindings;
     }
-    (added.len() == readers.len() && accounted.values().sum::<usize>() == before.bindings.len())
-        .then_some(())?;
+    (added.len() == readers.len()).then_some(())?;
     masked.bindings.clone_from(&before.bindings);
     same_tables(
         before.clone(),
@@ -206,6 +203,10 @@ fn added_bindings(
         seed,
     )
     .then_some(())?;
+    let mut accounted = HashMap::<Code, usize>::new();
+    for row in before.bindings.iter() {
+        *accounted.entry(row.expr).or_default() += 1;
+    }
     // Existing non-binding programs keep their positions and meaning.
     let mut unchanged = true;
     before.each_code(&mut |code| {

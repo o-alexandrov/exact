@@ -48,6 +48,7 @@ class Elem {
   get firstChild() { return this._textNode || this.children[0] || null; }
   get textContent() { return this._textNode ? this._textNode.data : ''; }
   set textContent(v) { this._textNode = { data: String(v) }; }
+  hasAttribute(k) { return this.attributes.has(k); }
   getAttribute(k) { return this.attributes.has(k) ? this.attributes.get(k) : null; }
   setAttribute(k, v) { this.attributes.set(k, String(v)); }
   removeAttribute(k) { this.attributes.delete(k); }

@@ -300,14 +300,16 @@ pub(crate) fn document_sheet(css: &str) -> String {
     format!("{css}{DOCUMENT_BASE_CSS}")
 }
 
-/// Keep the script in place so it can still read its parent through document.currentScript.
-pub(crate) fn session_asset(activation: &str) -> Option<(String, String, &[u8])> {
+fn strip_script_tag(activation: &str) -> Option<&str> {
     let script = activation
         .strip_prefix("<script>")?
         .strip_suffix("</script>")?;
-    if script.contains("</script>") {
-        return None;
-    }
+    (!script.contains("</script>")).then_some(script)
+}
+
+/// Keep the script in place so it can still read its parent through document.currentScript.
+pub(crate) fn session_asset(activation: &str) -> Option<(String, String, &[u8])> {
+    let script = strip_script_tag(activation)?;
     let digest = Sha256::digest(script.as_bytes());
     let file = format!("assets/session.{}.js", &format!("{digest:x}")[..12]);
     let integrity = STANDARD.encode(digest);
@@ -321,72 +323,105 @@ pub(crate) fn session_asset(activation: &str) -> Option<(String, String, &[u8])>
 pub(crate) fn cache_session(
     files: &mut BTreeMap<String, Vec<u8>>,
     activations: &BTreeMap<String, std::ops::Range<usize>>,
+    deferred_activations: BTreeMap<String, std::sync::Arc<String>>,
     lang: &str,
 ) {
     // Deduplicate scripts across documents first, then split unique scripts in parallel.
-    let mut unique: BTreeMap<String, String> = BTreeMap::new();
-    let mut doc_keys: Vec<(&str, std::ops::Range<usize>, String)> = Vec::new();
+    // Borrow `&deferred_activations` during hashing so every `Arc<String>` stays alive
+    // (preventing recycled-pointer collisions) and each shared `Arc` is hashed once.
+    let mut unique: BTreeMap<[u8; 32], String> = BTreeMap::new();
+    let mut doc_keys: Vec<(String, Option<std::ops::Range<usize>>, [u8; 32])> = Vec::new();
+    let mut deferred_hashes: std::collections::HashMap<usize, Option<[u8; 32]>> = Default::default();
+    for (document, activation) in &deferred_activations {
+        let ptr = std::sync::Arc::as_ptr(activation) as usize;
+        let raw = if let Some(&cached) = deferred_hashes.get(&ptr) {
+            cached
+        } else {
+            let computed = strip_script_tag(activation).map(|script| {
+                let raw: [u8; 32] = Sha256::digest(script.as_bytes()).into();
+                unique.entry(raw).or_insert_with(|| script.to_owned());
+                raw
+            });
+            deferred_hashes.insert(ptr, computed);
+            computed
+        };
+        if let Some(raw) = raw {
+            doc_keys.push((document.clone(), None, raw));
+        } else {
+            let html = files.get_mut(document).expect("a published document exists");
+            html.extend_from_slice(activation.as_bytes());
+        }
+    }
+    drop(deferred_activations);
     for (document, range) in activations {
         let html = files.get(document).expect("a published document exists");
         let activation = std::str::from_utf8(&html[range.clone()]).expect("generated script");
-        let Some((_orig_file, _orig_tag, script_bytes)) = session_asset(activation) else {
+        let Some(script) = strip_script_tag(activation) else {
             continue;
         };
-        let script = std::str::from_utf8(script_bytes).expect("generated script");
-        let raw = format!("{:x}", Sha256::digest(script_bytes));
-        unique.entry(raw.clone()).or_insert_with(|| script.to_owned());
-        doc_keys.push((document.as_str(), range.clone(), raw));
+        let raw: [u8; 32] = Sha256::digest(script.as_bytes()).into();
+        unique.entry(raw).or_insert_with(|| script.to_owned());
+        doc_keys.push((document.clone(), Some(range.clone()), raw));
     }
-    let unique_vec: Vec<(String, String)> = unique.into_iter().collect();
-    let split_results: Vec<(String, String, Option<String>, BTreeMap<String, Vec<u8>>)> =
+    let unique_vec: Vec<([u8; 32], String)> = unique.into_iter().collect();
+    let split_results: Vec<([u8; 32], String, BTreeMap<String, Vec<u8>>)> =
         if unique_vec.len() <= 1 {
             unique_vec
                 .into_iter()
-                .map(|(raw, script)| split_one_session(raw, &script, lang))
+                .map(|(raw, script)| split_one_session(raw, script, lang))
                 .collect()
         } else {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = unique_vec
-                    .iter()
-                    .map(|(raw, script)| {
-                        scope.spawn(move || split_one_session(raw.clone(), script, lang))
-                    })
+                    .into_iter()
+                    .map(|(raw, script)| scope.spawn(move || split_one_session(raw, script, lang)))
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             })
         };
-    let mut split = BTreeMap::<String, (String, Option<String>)>::new();
-    for (raw, file, texts, emitted) in split_results {
-        split.insert(raw, (file, texts));
+    let mut tags = BTreeMap::<[u8; 32], String>::new();
+    for (raw, tag, emitted) in split_results {
+        tags.insert(raw, tag);
         files.extend(emitted);
     }
     for (document, range, raw) in doc_keys {
-        let (file, texts) = &split[&raw];
-        let texts = texts
-            .as_deref()
-            .map_or_else(String::new, |url| format!(r#"<script src="{url}"></script>"#));
-        let tag = format!(r#"{texts}<script src="/{file}"></script>"#);
-        let html = files.get_mut(document).expect("a published document exists");
-        html.splice(range, tag.bytes());
+        let tag = &tags[&raw];
+        let html = files.get_mut(&document).expect("a published document exists");
+        match range {
+            Some(range) => { html.splice(range, tag.bytes()); }
+            None => html.extend_from_slice(tag.as_bytes()),
+        }
     }
 }
 
 fn split_one_session(
-    raw: String,
-    script: &str,
+    raw: [u8; 32],
+    script: String,
     lang: &str,
-) -> (String, String, Option<String>, BTreeMap<String, Vec<u8>>) {
+) -> ([u8; 32], String, BTreeMap<String, Vec<u8>>) {
     let mut emitted = BTreeMap::new();
-    let result = crate::session_split::split_session(script, &mut emitted);
-    let body = result.as_ref().map_or(script, |r| r.core.as_str());
-    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
-    let file = format!("assets/session.{}.js", &digest[..12]);
-    emitted.insert(file.clone(), body.as_bytes().to_vec());
-    let texts = result
-        .as_ref()
-        .and_then(|r| pick_locale_url(lang, &r.text_urls))
-        .map(str::to_owned);
-    (raw, file, texts, emitted)
+    let result = crate::session_split::split_session(&script, &mut emitted);
+    let (body_bytes, digest, texts) = match result {
+        Some(r) => {
+            let digest: [u8; 32] = Sha256::digest(r.core.as_bytes()).into();
+            let texts = pick_locale_url(lang, &r.text_assets)
+                .map(|(url, sri)| (url.clone(), sri.clone()));
+            (r.core.into_bytes(), digest, texts)
+        }
+        None => (script.into_bytes(), raw, None),
+    };
+    let hex_prefix = format!(
+        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    );
+    let file = format!("assets/session.{hex_prefix}.js");
+    let integrity = STANDARD.encode(digest);
+    emitted.insert(file.clone(), body_bytes);
+    let texts_tag = texts.as_ref().map_or_else(String::new, |(url, text_integrity)| {
+        format!(r#"<script src="{url}" integrity="sha256-{text_integrity}"></script>"#)
+    });
+    let tag = format!(r#"{texts_tag}<script src="/{file}" integrity="sha256-{integrity}"></script>"#);
+    (raw, tag, emitted)
 }
 
 /// The links that ask for the visible images of high priority before the markup arrives.
@@ -400,18 +435,18 @@ pub(crate) fn image_preloads(page: &Page) -> String {
     page.hero_preloads.iter().map(|href| link(href)).collect()
 }
 
-fn pick_locale_url<'a>(lang: &str, urls: &'a BTreeMap<String, String>) -> Option<&'a str> {
+fn pick_locale_url<'a, T>(lang: &str, urls: &'a BTreeMap<String, T>) -> Option<&'a T> {
     if urls.is_empty() {
         return None;
     }
     if let Some(u) = urls.get(lang) {
-        return Some(u.as_str());
+        return Some(u);
     }
     let prefix = lang.split('-').next().unwrap_or(lang);
     if let Some((_, u)) = urls.iter().find(|(k, _)| k.eq_ignore_ascii_case(lang) || k.split('-').next().is_some_and(|p| p.eq_ignore_ascii_case(prefix))) {
-        return Some(u.as_str());
+        return Some(u);
     }
-    urls.get("en-US").or_else(|| urls.values().next()).map(String::as_str)
+    urls.get("en-US").or_else(|| urls.values().next())
 }
 
 pub(crate) fn open_document(
@@ -421,6 +456,29 @@ pub(crate) fn open_document(
     styles: (&str, &str, &str),
     viewport: &str,
     editable_sheet: bool,
+) -> String {
+    open_document_inner(title, (lang, rtl), page, styles, viewport, editable_sheet, true)
+}
+
+pub(crate) fn open_document_without_activation(
+    title: &str,
+    (lang, rtl): (&str, bool),
+    page: &Page,
+    styles: (&str, &str, &str),
+    viewport: &str,
+    editable_sheet: bool,
+) -> String {
+    open_document_inner(title, (lang, rtl), page, styles, viewport, editable_sheet, false)
+}
+
+fn open_document_inner(
+    title: &str,
+    (lang, rtl): (&str, bool),
+    page: &Page,
+    styles: (&str, &str, &str),
+    viewport: &str,
+    editable_sheet: bool,
+    include_activation: bool,
 ) -> String {
     let (order, css, sizes) = styles;
     let editable = pick(editable_sheet, " data-exact-edit-sheet");
@@ -459,12 +517,15 @@ pub(crate) fn open_document(
     };
     let dir = pick(rtl, r#" dir="rtl""#);
     let mut html = format!("<!doctype html><html lang=\"{}\"{dir}><head><meta charset=\"utf-8\">{}<title>{}</title><meta name=\"viewport\" content=\"width=device-width,initial-scale=1{viewport}\">{icon}{preconnect}{preloads}{order}<style{editable}>{css}{DOCUMENT_BASE_CSS}</style>{sizes}{metadata}{}{app_head}</head><body{mode}{root}>", escape(lang), page.past_page, escape(title), page.host_head);
+    let activation = if include_activation { page.activation.as_str() } else { "" };
     // Leave room for the closing tags before retaining the document for assembly.
-    html.reserve_exact(page.html.len() + page.activation.len() + launch.len() + DOCUMENT_END.len());
+    html.reserve_exact(
+        page.html.len() + activation.len() + launch.len() + DOCUMENT_END.len(),
+    );
     html.push_str(markup);
     html.push_str(launch);
     html.push_str(scripts);
-    html.push_str(&page.activation);
+    html.push_str(activation);
     html
 }
 
@@ -873,3 +934,113 @@ pub(crate) mod tests;
 #[cfg(test)]
 #[path = "output_tests.rs"]
 mod list_maximum_tests;
+
+#[cfg(test)]
+mod session_72b_tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use sha2::{Digest, Sha256};
+    use std::sync::Arc;
+
+    #[test]
+    fn deferred_72b_css_and_cache_session_share_resolved_arcs_release_sources_and_preserve_sri() {
+        let mut sheet = crate::css_sheet::Sheet::test_new_enabled();
+        let slot = sheet.test_slot().to_owned();
+        let tok_shared_h = sheet.test_attr(b'H', "display:flex;gap:8px");
+        let tok_shared_j = sheet.test_attr(b'J', "display:flex;gap:8px");
+        let tok_non_session = sheet.test_attr(b'H', "padding:16px");
+
+        let shared_act_raw = Arc::new(format!(
+            r#"<script>(()=>{{const s={{{tok_shared_j}}};const $textsRaw={{"en-US":"{{\"hi\":\"Hello\"}}","ja-JP":"{{\"hi\":\"こんにちは\"}}"}};const $texts={{}};console.log(s,$texts);}})();</script>"#
+        ));
+        let distinct_act_raw = Arc::new(format!(
+            r#"<script>(()=>{{const s={{{tok_shared_j}}};console.log("distinct",s);}})();</script>"#
+        ));
+        let shared_weak = Arc::downgrade(&shared_act_raw);
+        let distinct_weak = Arc::downgrade(&distinct_act_raw);
+
+        let page_a = format!("<!doctype html><html><head><style>{slot}</style></head><body><div {tok_shared_h}>A</div>");
+        let page_b = format!("<!doctype html><html><head><style>{slot}</style></head><body><div {tok_shared_h}>B</div>");
+        let page_c = format!("<!doctype html><html><head><style>{slot}</style></head><body><div>C</div>");
+        let page_static = format!("<!doctype html><html><head><style>{slot}</style></head><body><div {tok_non_session}>Static</div></body></html>");
+
+        let documents = std::collections::BTreeSet::from([
+            "index.html".to_owned(),
+            "about/index.html".to_owned(),
+            "settings/index.html".to_owned(),
+            "static/index.html".to_owned(),
+        ]);
+        let mut files = BTreeMap::from([
+            ("index.html".to_owned(), page_a.into_bytes()),
+            ("about/index.html".to_owned(), page_b.into_bytes()),
+            ("settings/index.html".to_owned(), page_c.into_bytes()),
+            ("static/index.html".to_owned(), page_static.into_bytes()),
+        ]);
+        let mut region_scripts = BTreeMap::new();
+        let mut activations = BTreeMap::new();
+        let mut deferred = BTreeMap::from([
+            ("index.html".to_owned(), Arc::clone(&shared_act_raw)),
+            ("about/index.html".to_owned(), Arc::clone(&shared_act_raw)),
+            ("settings/index.html".to_owned(), Arc::clone(&distinct_act_raw)),
+        ]);
+        let mut boots = BTreeMap::new();
+        drop(shared_act_raw);
+        drop(distinct_act_raw);
+
+        sheet.finalize_files(
+            &documents,
+            &mut files,
+            &mut region_scripts,
+            &mut activations,
+            &mut deferred,
+            &mut boots,
+        );
+
+        // Source pre-CSS Arcs must be released immediately (no unnecessary retained buffers).
+        assert_eq!(shared_weak.strong_count(), 0, "pre-CSS shared source Arc must be released");
+        assert_eq!(distinct_weak.strong_count(), 0, "pre-CSS distinct source Arc must be released");
+        // Shared deferred docs must now point to the exact same post-CSS Arc<String>.
+        assert!(Arc::ptr_eq(&deferred["index.html"], &deferred["about/index.html"]));
+        assert!(!Arc::ptr_eq(&deferred["index.html"], &deferred["settings/index.html"]));
+        // Non-session static doc keeps its own per-document CSS class without pulling session-only classes.
+        let static_html = std::str::from_utf8(&files["static/index.html"]).unwrap();
+        assert!(static_html.contains("padding:16px"), "non-session doc keeps its own CSS: {static_html}");
+        assert!(!static_html.contains("display:flex;gap:8px"), "non-session doc must not inherit session CSS");
+
+        let resolved_shared_weak = Arc::downgrade(&deferred["index.html"]);
+        cache_session(&mut files, &activations, deferred, "ja-JP");
+        // Deferred Arcs must be dropped after cache_session completes.
+        assert_eq!(resolved_shared_weak.strong_count(), 0, "deferred Arc must not leak after cache_session");
+
+        // Verify 2 distinct session assets (shared + distinct) + locale texts asset with exact SRI.
+        let sessions: Vec<_> = files
+            .iter()
+            .filter(|(p, _)| p.starts_with("assets/session."))
+            .collect();
+        assert_eq!(sessions.len(), 2, "expected 1 shared + 1 distinct session asset");
+
+        let (ja_path, ja_bytes) = files
+            .iter()
+            .find(|(p, _)| p.starts_with("assets/texts.ja-JP."))
+            .expect("ja-JP texts asset");
+        let ja_digest = Sha256::digest(ja_bytes);
+        assert_eq!(ja_path, &format!("assets/texts.ja-JP.{}.js", &format!("{ja_digest:x}")[..12]));
+        let ja_sri = STANDARD.encode(ja_digest);
+
+        let idx_html = std::str::from_utf8(&files["index.html"]).unwrap();
+        let about_html = std::str::from_utf8(&files["about/index.html"]).unwrap();
+        let set_html = std::str::from_utf8(&files["settings/index.html"]).unwrap();
+        let expected_texts_tag = format!(r#"<script src="/{ja_path}" integrity="sha256-{ja_sri}"></script>"#);
+        assert!(idx_html.contains(&expected_texts_tag));
+        assert!(about_html.contains(&expected_texts_tag));
+        assert!(!set_html.contains(&expected_texts_tag));
+
+        for (path, bytes) in &sessions {
+            let d = Sha256::digest(bytes);
+            assert_eq!(*path, &format!("assets/session.{}.js", &format!("{d:x}")[..12]));
+            let sri = STANDARD.encode(d);
+            let tag = format!(r#"<script src="/{path}" integrity="sha256-{sri}"></script>"#);
+            assert!(idx_html.contains(&tag) || set_html.contains(&tag), "missing SRI tag for {path}");
+        }
+    }
+}

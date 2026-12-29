@@ -250,7 +250,7 @@ pub(crate) struct WorkerCensusDelta {
 #[derive(Default)]
 pub(crate) struct ShadowEdit {
     pub used: bool,
-    pub alternatives: BTreeMap<u32, String>,
+    pub alternatives: BTreeMap<(usize, u32), String>,
 }
 
 impl Census {
@@ -637,10 +637,12 @@ impl Census {
             .map(|((site, _, action), d)| {
                 let mut d = d.clone();
                 let (kind, id) = site.split_once(':').unwrap_or((site, ""));
-                let id = id.split(':').next().and_then(|id| id.parse::<usize>().ok());
+                let mut parts = id.split(':');
+                let id = parts.next().and_then(|id| id.parse::<usize>().ok());
+                let explicit_node = parts.next().and_then(|n| n.parse::<usize>().ok());
                 let node = id.and_then(|id| match kind {
                     "node" => Some(id),
-                    "binding" => {
+                    "binding" => explicit_node.or_else(|| {
                         let owners = binding_nodes.get_or_insert_with(|| {
                             let mut owners = vec![None; plan.bindings.len()];
                             for (index, node) in plan.nodes.iter().enumerate() {
@@ -651,11 +653,12 @@ impl Census {
                             owners
                         });
                         owners.get(id).copied().flatten()
-                    }
-                    "handler" => plan
-                        .nodes
-                        .iter()
-                        .position(|n| n.handlers.iter().any(|h| h.0 as usize == id)),
+                    }),
+                    "handler" => explicit_node.or_else(|| {
+                        plan.nodes
+                            .iter()
+                            .position(|n| n.handlers.iter().any(|h| h.0 as usize == id))
+                    }),
                     _ => None,
                 });
                 if let Some((id, Some(pc))) = *action {
@@ -780,7 +783,9 @@ impl Census {
         let refused = (self.refusals.keys())
             .filter_map(|(site, ..)| site.strip_prefix("handler:"))
             .collect::<BTreeSet<_>>();
-        if count == recorded && count <= planned && planned - count <= refused.len() {
+        if count == recorded && count == planned {
+            Ok(())
+        } else if count == recorded && count < planned && !refused.is_empty() && planned - count <= refused.len() {
             Ok(())
         } else {
             Err(format!(
@@ -793,16 +798,36 @@ impl Census {
     /// The handlers that the plan and the script do not share, by their places in the source.
     fn miscounted(&self, plan: &Plan) -> String {
         const NAMED: usize = 10;
-        let id = |key: &str, kind| key.strip_prefix(kind)?.parse::<u32>().ok();
-        let recorded: BTreeSet<_> = (self.document_handlers.iter())
+        let parse_pair = |key: &str, kind| -> Option<(u32, u32)> {
+            let rest = key.strip_prefix(kind)?;
+            if let Some((a, b)) = rest.split_once(':') {
+                if kind == "handler:" {
+                    // `handler:<hid>:<node>` (matches `binding:<bid>:<node>`)
+                    Some((b.parse().ok()?, a.parse().ok()?))
+                } else {
+                    // `handler <node>:<hid>`
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                }
+            } else {
+                let hid = rest.parse().ok()?;
+                let node = plan
+                    .nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(_, n)| n.handlers.iter().any(|h| h.0 == hid))
+                    .map(|(i, _)| i as u32)?;
+                Some((node, hid))
+            }
+        };
+        let recorded: BTreeSet<(u32, u32)> = (self.document_handlers.iter())
             .filter(|(_, classes)| !classes.contains("build"))
-            .filter_map(|(key, _)| id(key, "handler "))
+            .filter_map(|(key, _)| parse_pair(key, "handler "))
             .collect();
-        let refused: BTreeSet<_> = (self.refusals.keys())
-            .filter_map(|(site, ..)| id(site, "handler:"))
+        let refused: BTreeSet<(u32, u32)> = (self.refusals.keys())
+            .filter_map(|(site, ..)| parse_pair(site, "handler:"))
             .collect();
-        let planned: BTreeSet<_> = (crate::regions::planned_handlers(plan))
-            .map(|id| id.0)
+        let planned: BTreeSet<(u32, u32)> = (crate::regions::planned_node_handlers(plan))
+            .map(|(node, id)| (node.0, id.0))
             .collect();
         let lost = &(&planned - &recorded) - &refused;
         let extra = &recorded - &planned;
@@ -813,11 +838,9 @@ impl Census {
         ] {
             // Copies of a component share their places.
             let mut places = BTreeMap::<String, usize>::new();
-            for (site, node) in plan.nodes.iter().enumerate() {
-                for handler in node.handlers.iter().filter(|id| ids.contains(&id.0)) {
-                    let place = handler_place(plan, site, handler);
-                    *places.entry(place).or_default() += 1;
-                }
+            for &(site, hid) in &ids {
+                let place = handler_place(plan, site as usize, exact_plan::HandlersId(hid));
+                *places.entry(place).or_default() += 1;
             }
             let mut names = Vec::new();
             let mut rest = ids.len();
@@ -872,7 +895,13 @@ impl Census {
     }
     pub fn drops(&self, _key: &str) -> bool {
         #[cfg(test)]
-        return self.omit.as_deref() == Some(_key);
+        return self.omit.as_deref().is_some_and(|omit| {
+            omit == _key
+                || omit
+                    .strip_prefix("handler ")
+                    .and_then(|id| _key.strip_prefix("handler ")?.split_once(':').map(|(_, hid)| hid == id))
+                    .unwrap_or(false)
+        });
         #[cfg(not(test))]
         false
     }
@@ -881,10 +910,11 @@ impl Census {
         if self.development {
             return;
         }
-        for node in plan.nodes.iter() {
-            self.expected.extend(sites(&node));
+        for (index, node) in plan.nodes.iter().enumerate() {
+            let node_id = exact_plan::NodesId(index as u32);
+            self.expected.extend(sites(node_id, &node));
             if !crate::regions::emitted_node(plan, &node) {
-                self.unshown(&node);
+                self.unshown(node_id, &node);
             }
         }
         self.expected
@@ -897,8 +927,8 @@ impl Census {
         self.expected.retain(|key| !key.starts_with("resource "));
     }
     /// Settle only sites absent from every document and template.
-    pub(crate) fn unshown(&mut self, node: &exact_plan::NodesRow) {
-        for key in sites(node) {
+    pub(crate) fn unshown(&mut self, node_id: exact_plan::NodesId, node: &exact_plan::NodesRow) {
+        for key in sites(node_id, node) {
             if !self.emitted.contains_key(&key) && !self.drops(&key) {
                 self.record(key, "build");
             }
@@ -924,12 +954,13 @@ impl Census {
             let shown = plan.view_nodes().filter(|(_, node)| shows(node));
             active::written_by(plan, shown.flat_map(|(_, node)| node.handlers.iter()))
         });
-        for node in plan.nodes.iter() {
-            if sites(&node).all(|key| self.emitted.contains_key(&key)) {
+        for (index, node) in plan.nodes.iter().enumerate() {
+            let node_id = exact_plan::NodesId(index as u32);
+            if sites(node_id, &node).all(|key| self.emitted.contains_key(&key)) {
                 continue;
             }
             if !shows(&node) || !crate::regions::included(plan, node.parent, node.arm) {
-                self.unshown(&node);
+                self.unshown(node_id, &node);
             } else if !live || self.mixed {
                 for id in node.bindings.iter() {
                     let key = format!("binding {}", id.0);
@@ -958,12 +989,13 @@ impl Census {
                     })
                 })
                 .collect();
-            for node in plan.nodes.iter() {
+            for (index, node) in plan.nodes.iter().enumerate() {
+                let node_id = exact_plan::NodesId(index as u32);
                 let pages: Vec<_> = (views.iter().zip(&written).enumerate())
                     .filter(|(_, (view, _))| crate::regions::included(view, node.parent, node.arm))
                     .collect();
                 if pages.is_empty() {
-                    self.unshown(&node);
+                    self.unshown(node_id, &node);
                 } else if apart && !pages.iter().any(|(route, _)| self.scripted.contains(route)) {
                     for id in node.bindings.iter() {
                         let key = format!("binding {}", id.0);
@@ -984,8 +1016,10 @@ impl Census {
             return Ok(());
         }
         let items = format!("Unaccounted plan items: {}", failures.join(", "));
-        let mut lost = (plan.nodes.iter().enumerate())
-            .filter(|(_, node)| sites(node).any(|key| !self.emitted.contains_key(&key)));
+        let mut lost = (plan.nodes.iter().enumerate()).filter(|(index, node)| {
+            sites(exact_plan::NodesId(*index as u32), node)
+                .any(|key| !self.emitted.contains_key(&key))
+        });
         let range = |site| crate::provenance::range(map, site, app).ok();
         let first = lost.next();
         let unseen = (first.iter().cloned().chain(lost))
@@ -1031,8 +1065,19 @@ fn handler_place(plan: &Plan, site: usize, id: exact_plan::HandlersId) -> String
     }
 }
 
-pub(crate) fn sites(node: &exact_plan::NodesRow) -> impl Iterator<Item = String> + '_ {
-    let handlers = node.handlers.iter().map(|id| format!("handler {}", id.0));
+pub(crate) fn handler_key(node: exact_plan::NodesId, id: exact_plan::HandlersId) -> String {
+    format!("handler {}:{}", node.0, id.0)
+}
+
+pub(crate) fn handler_site(node: exact_plan::NodesId, id: exact_plan::HandlersId) -> String {
+    format!("handler:{}:{}", id.0, node.0)
+}
+
+pub(crate) fn sites(
+    node_id: exact_plan::NodesId,
+    node: &exact_plan::NodesRow,
+) -> impl Iterator<Item = String> + '_ {
+    let handlers = node.handlers.iter().map(move |id| handler_key(node_id, id));
     handlers.chain(node.bindings.iter().map(|id| format!("binding {}", id.0)))
 }
 

@@ -264,3 +264,62 @@ pub(crate) fn action_call(
         (params.join(","), args.join(","), out)
     })
 }
+
+/// Compiler-owned AST scope result for a generated event handler body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandlerScope {
+    /// Free lexical names from the caller's compiler environment (`k`, `items`, `indices`, `$ids`, ...).
+    pub captures: Vec<String>,
+    /// Whether the event parameter `e` is referenced in the body.
+    pub uses_e: bool,
+    /// Whether `mode` is an unresolved reference in the body.
+    pub uses_mode: bool,
+}
+
+/// Analyse a generated event handler body using `oxc` semantic scoping.
+/// Returns `None` for any ambiguous or unsafe case (parse error, `this`/`super`/`arguments`/`eval`,
+/// mutated captured variable, or untracked local capture).
+pub fn handler_scope(body: &str, allowed_captures: &[&str]) -> Option<HandlerScope> {
+    let wrapped = format!("const __h=(e)=>{{{body}}};");
+    module(&wrapped, |semantic| {
+        // Reject lexical `this` or `super` anywhere in the handler AST.
+        for node in semantic.nodes().iter() {
+            if matches!(node.kind(), AstKind::ThisExpression(_) | AstKind::Super(_)) {
+                return None;
+            }
+        }
+        let scoping = semantic.scoping();
+        // Check whether parameter `e` of the outer arrow `(e)=>{...}` is referenced.
+        let arrow_scope = semantic.nodes().iter().find_map(|node| match node.kind() {
+            AstKind::ArrowFunctionExpression(a) => a.scope_id.get(),
+            _ => None,
+        })?;
+        let uses_e = scoping
+            .get_binding(arrow_scope, "e".into())
+            .is_some_and(|sym| !scoping.get_resolved_reference_ids(sym).is_empty());
+
+        let mut captures = Vec::new();
+        let mut uses_mode = false;
+        for (name, refs) in scoping.root_unresolved_references() {
+            let n = name.as_str();
+            if matches!(n, "arguments" | "eval" | "$p" | "$s" | "$f" | "v" | "env") {
+                return None;
+            }
+            if n == "mode" {
+                uses_mode = true;
+                continue;
+            }
+            if allowed_captures.contains(&n) {
+                // Never capture a variable that the handler writes to.
+                if refs.iter().any(|&r| scoping.get_reference(r).is_write()) {
+                    return None;
+                }
+                captures.push(n.to_owned());
+            }
+        }
+        captures.sort();
+        Some(HandlerScope { captures, uses_e, uses_mode })
+    })
+    .ok()
+    .flatten()
+}

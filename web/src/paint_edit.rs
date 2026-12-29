@@ -58,7 +58,9 @@ pub(crate) struct Publication {
     has_omitted_sites: bool,
     retired: bool,
     omitted: omission::Omitted,
-    readers: Arc<BTreeMap<usize, BTreeSet<usize>>>,
+    /// Node-scoped `(node_site, binding_slot)` -> reader sites (itself) so shared literal
+    /// binding ranges across nodes still patch each edited node independently.
+    readers: Arc<BTreeMap<(usize, usize), BTreeSet<usize>>>,
 }
 
 pub(crate) struct Delta {
@@ -125,12 +127,14 @@ impl Preparation {
                 Update::Retire
             };
         }
-        let mut readers = BTreeMap::<usize, BTreeSet<usize>>::new();
+        let mut readers = BTreeMap::<(usize, usize), BTreeSet<usize>>::new();
         for (&site, record) in &self.records {
             if let Some(record) = record {
-                for (binding, _) in &record.parts {
-                    if eligible(&plan.bindings.get(*binding).expect("retained binding")) {
-                        readers.entry(*binding).or_default().insert(site);
+                let range = plan.node(exact_plan::NodesId(site as u32)).bindings;
+                for (slot, _) in &record.parts {
+                    let id = exact_plan::BindingsId(range.start + *slot as u32);
+                    if eligible(&plan.binding(id)) {
+                        readers.entry((site, *slot)).or_default().insert(site);
                     }
                 }
             }
@@ -241,13 +245,14 @@ impl Publication {
             let mut next = record.clone();
             let mut css = String::new();
             let mut end = 0;
-            for (binding, range) in &mut next.parts {
+            let node_bindings = plan.node(exact_plan::NodesId(site as u32)).bindings;
+            for (slot, range) in &mut next.parts {
                 css.push_str(&record.css[end..range.start]);
                 let start = css.len();
-                if let Some((before, after)) = changed.get(binding) {
+                if let Some((before, after)) = changed.get(&(site, *slot)) {
                     let row = plan
                         .bindings
-                        .get(*binding)
+                        .get((node_bindings.start + *slot as u32) as usize)
                         .ok_or("paint binding is missing from the candidate")?;
                     let declaration = |plan: &WebPlan, value| {
                         let (declaration, themed) = crate::mode::leaf(
@@ -479,14 +484,16 @@ fn same_tables(mut old: Plan, mut next: Plan, same_strings: bool, #[cfg(test)] s
 }
 
 /// Account for references to an interned body independently, including uses outside styles.
+/// Compares bindings per node `(node_site, binding_slot)` so shared literal node binding ranges
+/// can split or merge cleanly across edits.
 fn changed_paint(
     old: &Plan,
     new: &Plan,
     token: bool,
     #[cfg(test)] seed: Seed,
-) -> Result<BTreeMap<usize, (Value, Value)>, &'static str> {
-    if old.bindings.len() != new.bindings.len() {
-        return Err("binding count changed");
+) -> Result<BTreeMap<(usize, usize), (Value, Value)>, &'static str> {
+    if old.nodes.len() != new.nodes.len() || old.looks.len() != new.looks.len() {
+        return Err("node or look count changed");
     }
     let same_strings = old.strings == new.strings;
     let mut candidate = new.clone();
@@ -500,38 +507,79 @@ fn changed_paint(
         None
     };
     let mut changed = BTreeMap::new();
-    let mut accounted = HashMap::<Code, usize>::new();
-    for (i, (before, after)) in old.bindings.iter().zip(new.bindings.iter()).enumerate() {
-        let mut expected = after;
-        expected.expr = before.expr;
-        if expected != before {
-            return Err("binding shape changed");
+    for (site, (old_node, new_node)) in old.nodes.iter().zip(new.nodes.iter()).enumerate() {
+        if old_node.bindings.len != new_node.bindings.len {
+            return Err("binding count changed");
         }
-        if !same_code(old, before.expr, new, after.expr, same_strings) {
-            if token {
-                return Err("a token edit also changed executable bindings");
+        for (slot, (old_id, new_id)) in old_node
+            .bindings
+            .iter()
+            .zip(new_node.bindings.iter())
+            .enumerate()
+        {
+            let before = old.binding(old_id);
+            let after = new.binding(new_id);
+            let mut expected = after;
+            expected.expr = before.expr;
+            if expected != before {
+                return Err("binding shape changed");
             }
-            let previous =
-                literal(old, before).ok_or("old binding is outside fixed paint literals")?;
-            let next = literal(new, after).ok_or("new binding is outside fixed paint literals")?;
-            changed.insert(i, (previous, next));
-        }
-        if let Some((old_web, tokens, _tables)) = &readers {
-            if let Some(value) = token_reader(
-                old_web,
-                before,
-                tokens,
-                #[cfg(test)]
-                seed,
-            )
-            .ok_or("a token has a computed, nested or unsupported reader")?
-            {
-                changed.insert(i, (value.clone(), value));
+            if !same_code(old, before.expr, new, after.expr, same_strings) {
+                if token {
+                    return Err("a token edit also changed executable bindings");
+                }
+                let previous =
+                    literal(old, before).ok_or("old binding is outside fixed paint literals")?;
+                let next =
+                    literal(new, after).ok_or("new binding is outside fixed paint literals")?;
+                changed.insert((site, slot), (previous, next));
+            }
+            if let Some((old_web, tokens, _tables)) = &readers {
+                if let Some(value) = token_reader(
+                    old_web,
+                    before,
+                    tokens,
+                    #[cfg(test)]
+                    seed,
+                )
+                .ok_or("a token has a computed, nested or unsupported reader")?
+                {
+                    changed.insert((site, slot), (value.clone(), value));
+                }
             }
         }
-        candidate.bindings.to_mut()[i].expr = before.expr;
-        *accounted.entry(before.expr).or_default() += 1;
+        candidate.nodes.to_mut()[site].bindings = old_node.bindings;
     }
+    for (i, (old_look, new_look)) in old.looks.iter().zip(new.looks.iter()).enumerate() {
+        if old_look.bindings.len != new_look.bindings.len {
+            return Err("interactive look binding count changed");
+        }
+        for (old_id, new_id) in old_look.bindings.iter().zip(new_look.bindings.iter()) {
+            let before = old.binding(old_id);
+            let after = new.binding(new_id);
+            let mut expected = after;
+            expected.expr = before.expr;
+            if expected != before || !same_code(old, before.expr, new, after.expr, same_strings) {
+                return Err("interactive look reads a paint binding");
+            }
+            if let Some((old_web, tokens, _tables)) = &readers {
+                if token_reader(
+                    old_web,
+                    before,
+                    tokens,
+                    #[cfg(test)]
+                    seed,
+                )
+                .ok_or("a token has a computed, nested or unsupported reader")?
+                .is_some()
+                {
+                    return Err("interactive look reads a paint binding");
+                }
+            }
+        }
+        candidate.looks[i].bindings = old_look.bindings;
+    }
+    candidate.bindings.clone_from(&old.bindings);
     if changed.is_empty() {
         return Err("no editable paint binding changed");
     }
@@ -544,14 +592,9 @@ fn changed_paint(
     ) {
         return Err("plan tables changed beyond fixed paint");
     }
-    for look in &old.looks {
-        if look
-            .bindings
-            .iter()
-            .any(|id| changed.contains_key(&(id.0 as usize)))
-        {
-            return Err("interactive look reads a paint binding");
-        }
+    let mut accounted = HashMap::<Code, usize>::new();
+    for row in old.bindings.iter() {
+        *accounted.entry(row.expr).or_default() += 1;
     }
     let mut unaffected = true;
     old.each_code(&mut |code| {

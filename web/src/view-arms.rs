@@ -126,6 +126,66 @@ fn group_inputs(plan: &Plan, scope: &Scope, row: RegionsId) -> Option<String> {
 }
 
 #[allow(clippy::too_many_arguments, reason = "Grouping adds a one-use type.")]
+/// Parse a single-element `[kept(<key>,k,[<deps>],<fn>[,<extra>])]` arm-array expression.
+fn parse_single_kept_arm(expr: &str) -> Option<(&str, &str, &str, Option<&str>)> {
+    let inner = expr.strip_prefix("[kept(")?.strip_suffix(")]")?;
+    let mut args = Vec::with_capacity(5);
+    let bytes = inner.as_bytes();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                args.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    args.push(&inner[start..]);
+    if (args.len() != 4 && args.len() != 5) || args[1] != "k" {
+        return None;
+    }
+    let deps = args[2].strip_prefix('[')?.strip_suffix(']')?;
+    Some((args[0], deps, args[3], args.get(4).copied()))
+}
+
+/// Check whether `s` mentions identifier `ident` (outside property access).
+fn mentions_ident(s: &str, ident: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = s[from..].find(ident) {
+        let at = from + rel;
+        let before_ok = at == 0 || !matches!(bytes[at - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' | b'.');
+        let end = at + ident.len();
+        let after_ok = end == bytes.len() || !matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$');
+        if before_ok && after_ok {
+            return true;
+        }
+        from = at + 1;
+    }
+    false
+}
 pub(super) fn emit(
     plan: &Plan,
     census: &mut Census,
@@ -161,6 +221,51 @@ pub(super) fn emit(
             return expr.clone();
         }
         let names = environment(plan, arm);
+        // Compact single-element `[kept(...)]` arm-array wrappers when `names == ["items", "indices"]`.
+        // Stays a hoisted `function` declaration so route-arm splitting (`data_arms::split`) and
+        // `_w`/`_m` helpers work identically, while sharing repeated `[kept(n,k,[a,b],f,...)]` bodies.
+        if names.len() == 2 && names[0] == "items" && names[1] == "indices" {
+            if let Some((key, deps, f, extra)) = parse_single_kept_arm(expr) {
+                let compact = if deps == "items,indices" {
+                    match extra {
+                        Some(e) if e == key => {
+                            let h = census.view_functions.declare("n,k,a,b,f", "return [kept(n,k,[a,b],f,n)]");
+                            Some(("k,a,b", format!("return {h}({key},k,a,b,{f})")))
+                        }
+                        None => {
+                            let h = census.view_functions.declare("n,k,a,b,f", "return [kept(n,k,[a,b],f)]");
+                            Some(("k,a,b", format!("return {h}({key},k,a,b,{f})")))
+                        }
+                        Some(s) => {
+                            let h = census.view_functions.declare("n,k,a,b,f,s", "return [kept(n,k,[a,b],f,s)]");
+                            Some(("k,a,b", format!("return {h}({key},k,a,b,{f},{s})")))
+                        }
+                    }
+                } else if let Some(prefix) = deps.strip_suffix(",items,indices") {
+                    if !mentions_ident(prefix, "items") && !mentions_ident(prefix, "indices") {
+                        match extra {
+                            Some(e) if e == key => {
+                                let h = census.view_functions.declare("n,k,d,f", "return [kept(n,k,d,f,n)]");
+                                Some(("k,a,b", format!("return {h}({key},k,[{prefix},a,b],{f})")))
+                            }
+                            None => Some(("k,a,b", format!("return [kept({key},k,[{prefix},a,b],{f})]"))),
+                            Some(s) => Some(("k,a,b", format!("return [kept({key},k,[{prefix},a,b],{f},{s})]"))),
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some((c_params, c_body)) = compact {
+                    let orig_len = "k,items,indices".len() + "return ".len() + expr.len();
+                    if c_params.len() + c_body.len() < orig_len {
+                        let name = census.view_functions.declare(c_params, &c_body);
+                        return format!("{name}(k{args})");
+                    }
+                }
+            }
+        }
         let mut params = vec!["k".to_owned()];
         params.extend(names);
         let name = census
@@ -192,7 +297,40 @@ pub(super) fn emit(
                     return Ok("...[]".into());
                 }
                 selects(census, &yes);
-                format!("({subject}?{yes}:{no})")
+                let route_selector = census.route_targets.contains(id)
+                    || (plan.router.is_some()
+                        && crate::regions::data_arms::subject_reads_route(plan, id, false));
+                if joined && !route_selector {
+                    let yes_fn = yes.strip_suffix(&format!("(k{args})"));
+                    let no_fn = no.strip_suffix(&format!("(k{args})"));
+                    let frame_args = if index.is_some() {
+                        "[undefined,...a],[undefined,...b]"
+                    } else {
+                        "[undefined,...a]"
+                    };
+                    let helper_params = if index.is_some() { "c,k,a,b,y,n" } else { "c,k,a,y,n" };
+                    let call_env = if index.is_some() { "items,indices" } else { "items" };
+                    match (yes_fn, no_fn) {
+                        (Some(yf), Some(nf)) => {
+                            let h = census.view_functions.declare(
+                                helper_params,
+                                &format!("return (c?y:n)(k,{frame_args})"),
+                            );
+                            format!("{h}({subject},k,{call_env},{yf},{nf})")
+                        }
+                        (Some(yf), None) if no == "[]" => {
+                            let h_params = if index.is_some() { "c,k,a,b,y" } else { "c,k,a,y" };
+                            let h = census.view_functions.declare(
+                                h_params,
+                                &format!("return c?y(k,{frame_args}):[]"),
+                            );
+                            format!("{h}({subject},k,{call_env},{yf})")
+                        }
+                        _ => format!("({subject}?{yes}:{no})"),
+                    }
+                } else {
+                    format!("({subject}?{yes}:{no})")
+                }
             }
         }
         (RegionKind::Match, [(some, some_scope), (none, none_scope)]) => {
@@ -207,11 +345,52 @@ pub(super) fn emit(
             if some == "[]" && none == "[]" {
                 return Ok("...[]".into());
             }
-            let select = census.view_functions.declare(
-                &format!("k{params},{item}"),
-                &format!("return {item}===null?{none}:{some}"),
-            );
-            format!("{select}(k{params},{subject})")
+            if joined {
+                let some_fn = some.strip_suffix(&format!("(k{some_args})"));
+                let none_fn = none.strip_suffix(&format!("(k{none_args})"));
+                let some_frame = if index.is_some() {
+                    "[v,...a],[undefined,...b]"
+                } else {
+                    "[v,...a]"
+                };
+                let none_frame = if index.is_some() {
+                    "[undefined,...a],[undefined,...b]"
+                } else {
+                    "[undefined,...a]"
+                };
+                let call_env = if index.is_some() { "items,indices" } else { "items" };
+                match (some_fn, none_fn) {
+                    (Some(sf), Some(nf)) => {
+                        let hp = if index.is_some() { "v,k,a,b,s,n" } else { "v,k,a,s,n" };
+                        let h = census.view_functions.declare(
+                            hp,
+                            &format!("return v===null?n(k,{none_frame}):s(k,{some_frame})"),
+                        );
+                        format!("{h}({subject},k,{call_env},{sf},{nf})")
+                    }
+                    (Some(sf), None) if none == "[]" => {
+                        let hp = if index.is_some() { "v,k,a,b,s" } else { "v,k,a,s" };
+                        let h = census.view_functions.declare(
+                            hp,
+                            &format!("return v===null?[]:s(k,{some_frame})"),
+                        );
+                        format!("{h}({subject},k,{call_env},{sf})")
+                    }
+                    _ => {
+                        let select = census.view_functions.declare(
+                            &format!("k{params},{item}"),
+                            &format!("return {item}===null?{none}:{some}"),
+                        );
+                        format!("{select}(k{params},{subject})")
+                    }
+                }
+            } else {
+                let select = census.view_functions.declare(
+                    &format!("k{params},{item}"),
+                    &format!("return {item}===null?{none}:{some}"),
+                );
+                format!("{select}(k{params},{subject})")
+            }
         }
         (RegionKind::Each, [(arm, _)]) => {
             let item_scope = scope
@@ -307,6 +486,12 @@ pub(super) fn emit(
                     format!(
                         "(parentKey?parentKey.slice(0,-1)+',':'[')+'[{id},'+JSON.stringify(key)+']]'"
                     )
+                } else if census.development {
+                    let qk = census.view_functions.declare(
+                        "p,r,k",
+                        "return JSON.stringify([...JSON.parse(p||'[]'),[r,k]])",
+                    );
+                    format!("{qk}(parentKey,{id},key)")
                 } else {
                     format!("JSON.stringify([...JSON.parse(parentKey||'[]'),[{id},key]])")
                 }
@@ -646,4 +831,70 @@ pub(super) fn regions(
         ));
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod arm_array_wrapper_tests {
+    #[test]
+    fn repeated_single_kept_arm_arrays_share_hoisted_helpers_and_preserve_keys_and_laziness() {
+        let source = concat!(
+            "routes nav:\n",
+            "  home \"/\" render=build:\n",
+            "    about \"/about\" render=build\n",
+            "  notfound render=build\n",
+            "component App:\n",
+            "  state show = false\n",
+            "  state rows = [\"a\", \"b\"]\n",
+            "  action flip:\n",
+            "    show = !show\n",
+            "  view:\n",
+            "    column:\n",
+            "      button \"toggle\" press=flip()\n",
+            "      if top(nav).name == \"home\":\n",
+            "        for row, idx in rows key=row:\n",
+            "          if show:\n",
+            "            text `${row}:${idx}`\n",
+        );
+        let compiled = contract::compile(source).unwrap();
+        let plan = crate::plan::Plan::new(&compiled);
+        let _ = plan.facts.joined.set(true);
+        let mut scope = crate::expr::Scope::default();
+        scope.flat = true;
+        scope.instances = true;
+        let when_id = plan.regions.iter().rposition(|r| r.kind == exact_plan::RegionKind::When).unwrap();
+        let mut census = crate::census::Census::default();
+        let mut calls = Vec::new();
+        for i in 0..8 {
+            let expr = if i % 2 == 0 {
+                format!("[kept('n{i}',k,[items,indices],j_cb_{i},'n{i}')]")
+            } else {
+                format!("[kept('n{i}',k,[s0,items,indices],j_cb_{i},'n{i}')]")
+            };
+            let arms = [(Some(expr), scope.clone())];
+            let c = super::emit(&plan, &mut census, &scope, when_id, exact_plan::RegionKind::When, "s0", |_| Ok(String::new()), "v", Some("x"), &arms, None).unwrap();
+            calls.push(c);
+        }
+        let fns = census.view_functions.take();
+        let total_bytes = fns.len() + calls.iter().map(String::len).sum::<usize>();
+        eprintln!("ARM_ARRAY_WRAPPER_8 total_bytes={} fns_bytes={}", total_bytes, fns.len());
+        // All 8 arm wrappers stay hoisted `function jN(k,a,b)` declarations (safe for `data_arms::split`)!
+        assert_eq!(fns.matches("(k,a,b){return ").count(), 8, "expected 8 compact hoisted wrappers: {fns}");
+        assert_eq!(fns.matches("[kept(n,k,[a,b],f,n)]").count(), 1, "expected 1 shared frame-only helper: {fns}");
+        assert_eq!(fns.matches("[kept(n,k,d,f,n)]").count(), 1, "expected 1 shared prefixed-deps helper: {fns}");
+
+        // Execute in Bun to verify lazy evaluation, per-row keys, and exact `[items, indices]` frame forwarding!
+        let mut cb_defs = String::new();
+        for i in 0..8 {
+            cb_defs.push_str(&format!("function j_cb_{i}(s,k,e){{return {{site:s,key:k,row:e.at(-2)[1],idx:e.at(-1)[1]}};}}"));
+        }
+        let script = format!(
+            "let s0=1;function kept(n,k,d,f,s){{return f(s,k,d);}}{cb_defs}{fns}const r0=[{}];s0=0;const rOff=[{}];console.log(JSON.stringify({{len:r0.length,first:r0[0],second:r0[1],lazyOff:rOff.length}}));",
+            calls.join(",").replace("k,items,indices", "':r1',['A'],[0]"),
+            calls.join(",").replace("k,items,indices", "':r2',['B'],[1]"),
+        );
+        let r = crate::tests::bun::run(&script);
+        assert!(r.status.success(), "bun failed: {}", String::from_utf8_lossy(&r.stderr));
+        let out = String::from_utf8(r.stdout).unwrap();
+        assert!(out.contains(r#""len":8"#) && out.contains(r#""site":"n0""#) && out.contains(r#""row":"A""#) && out.contains(r#""lazyOff":0"#), "unexpected runtime output: {out}");
+    }
 }

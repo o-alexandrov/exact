@@ -19,7 +19,7 @@ mod scalar;
 use press::PressRows;
 mod below;
 pub(crate) use below::{draws_stack, every_tab, opened_stack};
-mod data_arms;
+pub(crate) mod data_arms;
 pub(crate) use data_arms::{holds_waits, reads_route, RouteTargets};
 pub(crate) mod data_library;
 pub(crate) mod data_split;
@@ -853,9 +853,25 @@ pub(crate) fn handlers(plan: &Plan) -> Vec<exact_plan::EventKind> {
         .map(|h| plan.handler(h).event)
         .collect()
 }
+pub(crate) fn planned_node_handlers<'a>(
+    plan: &'a Plan<'_>,
+) -> impl Iterator<Item = (exact_plan::NodesId, exact_plan::HandlersId)> + 'a {
+    let cold = plan.facts.cold_region.is_some();
+    plan.nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| emitted_node(plan, n))
+        .flat_map(move |(i, n)| {
+            let node = exact_plan::NodesId(i as u32);
+            n.handlers
+                .iter()
+                .filter(move |&h| !cold || plan.handler(h).event != exact_plan::EventKind::Navigate)
+                .map(move |h| (node, h))
+        })
+}
 pub(crate) fn handler_count(plan: &Plan) -> usize {
     if !pruned(plan) {
-        return plan.handlers.len();
+        return planned_handlers(plan).count();
     }
     *plan
         .facts

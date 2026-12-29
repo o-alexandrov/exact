@@ -95,9 +95,14 @@ impl Entry {
             O::LoadDerive => payload(plan, plan.derives[id].ty),
             O::Record => Some(StyleType::Record(TypesId(id as u32))),
             O::LoadItem | O::LoadBound => subject_type(plan, scope, op.args[0]),
+            O::CallFn => {
+                plan.functions
+                    .get(id)
+                    .is_some_and(|row| plan.is_arithmetic_function(row))
+                    .then_some(StyleType::Number)
+            }
             O::Number
             | O::LoadIndex
-            | O::CallFn
             | O::CountScalars
             | O::Add
             | O::Sub
@@ -284,14 +289,18 @@ impl Template {
 }
 
 fn checked_in(plan: &Plan, value: &Entry, js: &str, prop: &str, domain: &str) -> String {
-    let failure =
-        if value.style_type.is_none() || value.template.as_ref().is_some_and(|t| t.untyped) {
-            super::Helper::InvalidLength.require(plan);
-            format!("$invalidLength('{prop}');")
-        } else {
-            format!("throw Error('Invalid {prop}');")
-        };
-    format!("((v)=>{{if(!Number.isFinite(v){domain}){failure}return v}})({js})")
+    if value.style_type.is_none() || value.template.as_ref().is_some_and(|t| t.untyped) {
+        super::Helper::InvalidLength.require(plan);
+        return format!(
+            "((v)=>{{if(!Number.isFinite(v){domain})$invalidLength('{prop}');return v}})({js})"
+        );
+    }
+    super::Helper::CheckNum.require(plan);
+    if domain.is_empty() {
+        format!("$nv({js},'{prop}',1)")
+    } else {
+        format!("$nv({js},'{prop}')")
+    }
 }
 
 fn numeric_css(
@@ -654,6 +663,14 @@ pub(super) fn finite_lower(
     }
 
     let mut scope = scope.clone().probe();
+    // Defer derive registration during probing using the existing `pending_derives` queue.
+    // Only derives whose `d<id>(` call actually survives in the final emitted `js` are defined;
+    // unfolded static-CSS derives and failed-probe derives never run `derive::define()`.
+    let owned_pending = scope.pending_derives.is_none().then(|| {
+        let q = crate::derive::Pending::default();
+        scope.pending_derives = Some(q.clone());
+        q
+    });
     #[cfg(test)]
     let use_lazy = !plan.facts.inline_finite_conditions_seed.get();
     #[cfg(not(test))]
@@ -661,7 +678,17 @@ pub(super) fn finite_lower(
     scope.lazy_conditions = use_lazy;
     scope.pending_derives = (use_lazy && plan.facts.derive_cache.get()).then(Default::default);
     let mut traps = false;
-    let value = lower_checked(plan, code, &scope, None, &mut traps, None)?;
+    let mut prelude = String::new();
+    let value = super::lower_checked_with_locals(
+        plan,
+        code,
+        Vec::new(),
+        &scope,
+        None,
+        &mut traps,
+        None,
+        Some(&mut prelude),
+    )?;
     let mut cx = VisitCx {
         plan,
         code,
@@ -685,8 +712,13 @@ pub(super) fn finite_lower(
     } else {
         visit(&value, false, &mut BTreeMap::new(), &mut cx, map)?
     };
-    if let Some(pending) = scope.pending_derives {
-        crate::derive::define_used(plan, pending, &js)?;
+    let js = if prelude.is_empty() {
+        js
+    } else {
+        format!("(()=>{{{prelude}return {js};}})()")
+    };
+    if let Some(pending) = owned_pending {
+        crate::derive::flush_pending_in_js(plan, &pending, &js)?;
     }
     Ok((js, traps))
 }

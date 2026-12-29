@@ -722,8 +722,22 @@ fn lower_at(
     depth: usize,
     ctx: &mut Lowering,
 ) -> Checked<Body> {
+    lower_at_with_locals(plan, code, args, Vec::new(), depth, ctx)
+}
+
+fn lower_at_with_locals(
+    plan: &Plan,
+    code: Code,
+    args: Option<&[Expr]>,
+    initial_locals: Vec<Rc<Expr>>,
+    depth: usize,
+    ctx: &mut Lowering,
+) -> Checked<Body> {
     reject_if(depth > 32, "derive depth above 32")?;
-    let mut frame = Frame::default();
+    let mut frame = Frame {
+        locals: initial_locals,
+        ..Frame::default()
+    };
     let mut choices = Vec::<Choice>::new();
     let mut joins = Vec::<(usize, Rc<Expr>, Frame, (usize, usize))>::new();
     let mut writes = Vec::new();
@@ -881,8 +895,16 @@ fn lower_at(
             }
             Opcode::CallFn => {
                 let row = plan.functions.get(id as usize).ok_or("function index")?;
-                let args = operands(&mut frame.stack, usize::from(row.arity))?;
-                Expr::ArithmeticFn(expr::arithmetic_fn(plan, row)?, args)
+                let call_args = operands(&mut frame.stack, usize::from(row.arity))?;
+                if expr::is_arithmetic_fn(plan, row) {
+                    Expr::ArithmeticFn(expr::arithmetic_fn(plan, row)?, call_args)
+                } else {
+                    let body = lower_at_with_locals(plan, row.body, args, call_args, depth + 1, ctx)?;
+                    reject_if(!body.writes.is_empty(), "function writes state")?;
+                    frame.checks.extend(body.checks);
+                    frame.staging.extend(body.staging);
+                    body.value
+                }
             }
             Opcode::Call => {
                 let f = Stdlib::from_wire(id as u8).ok_or("unknown standard function")?;

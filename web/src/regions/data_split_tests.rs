@@ -373,7 +373,7 @@ fn routed_data_apps_share_authenticated_modules() {
         (NOTES, 3, &["note", "notes", "notfound"][..]),
         (ROUTED, 4, &["item"]),
         (READ, 4, &["item"]),
-        (STACK_ROUTES, 3, &["about", "home", "item", "notfound"]),
+        (STACK_ROUTES, 3, &["home", "item", "notfound"]),
     ] {
         let (result, temp) = publish(app, ColdEntries::Automatic, Default::default());
         let reading = data_split_failures(&result, &site(&temp))
@@ -406,6 +406,34 @@ fn routed_data_apps_share_authenticated_modules() {
             reading.documents >= documents && reading.modules >= 2,
             "{app}: {reading:?}"
         );
+        if app == STACK_ROUTES {
+            // `about` compacted below `ARM_BYTES` (1,024 B) so it legitimately stays inline in
+            // the shared continuation runtime while large sibling routes (`home`, `item`,
+            // `notfound`) still split. Verify `/about` remains reachable with its rendered SSR
+            // and client-nav output, and that split sibling views stay out of the runtime.
+            let regions = &result.result["regions"];
+            let about_marker = "The about module draws it, as the item module draws an item";
+            let about_html = std::fs::read_to_string(site(&temp).join("about/index.html"))
+                .expect("stack-routes /about cold-entry document");
+            assert!(
+                about_html.contains("About")
+                    && about_html.contains(about_marker)
+                    && about_html.contains("data-testid=\"about-1\"")
+                    && about_html.contains("data-testid=\"back\""),
+                "stack-routes /about SSR output missing expected rendered content"
+            );
+            let cont_url = regions["continuation"].as_str().unwrap().trim_start_matches('/');
+            let shared = std::fs::read_to_string(site(&temp).join(cont_url)).unwrap();
+            assert!(
+                shared.contains(about_marker),
+                "sub-threshold `about` route view must stay reachable in the shared runtime"
+            );
+            assert!(
+                !shared.contains("First stack item view")
+                    && !shared.contains("Second stack item view"),
+                "large split `item` view must not leak into the shared runtime"
+            );
+        }
         let views: BTreeSet<String> = views.iter().map(|v| v.to_string()).collect();
         assert_eq!(reading.views, views, "{app}");
         println!("{app}: {reading:?}");

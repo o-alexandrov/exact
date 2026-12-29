@@ -137,7 +137,7 @@ pub(crate) fn node_styles(
                     crate::mode::style_binding(plan, &plan.node(exact_plan::NodesId(site)), id)
                         .map_or_else(
                             || format!("node:{site}"),
-                            |binding| format!("binding:{}", binding.0),
+                            |binding| format!("binding:{}:{site}", binding.0),
                         );
                 census.refuse(owner, reason);
                 continue;

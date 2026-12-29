@@ -148,7 +148,7 @@ pub(crate) fn script(
     controls.presses = page.cold.ordered();
     controls.picks = page.cold.picks.is_some();
     controls.cold_ime = page.cold.reader;
-    controls.persisted_text = page.cold.persisted_text;
+    controls.persisted_text = page.cold.persisted_text || (plan.router.is_some() && crate::web_persist::has_persisted_slots(authored.unwrap_or(plan)));
     if !census.split_regions && !plan.facts.tx_split {
         controls.fresh_only(page.cold_control.is_some(), page.cold);
     }
@@ -844,20 +844,21 @@ pub(crate) fn script(
             events::replace_once(&runtime, "/*turn.equality*/", pick(!has_derives, equality))?;
     }
     let mut definitions = String::new();
-    if has_derives {
-        definitions.push_str(equality);
-        definitions.push_str(&crate::derive::for_page(plan, scoped, journal, root_only));
-        plan.facts
-            .derive_functions
-            .borrow()
-            .values()
-            .for_each(|b| definitions.push_str(b));
-    }
+    let mut action_defs = String::new();
     plan.facts
         .action_functions
         .borrow()
         .values()
-        .for_each(|b| definitions.push_str(b));
+        .for_each(|b| action_defs.push_str(b));
+    if has_derives {
+        definitions.push_str(equality);
+        definitions.push_str(&crate::derive::runtime(scoped, journal, root_only));
+        definitions.push_str(&crate::derive::emit_reachable_definitions(
+            plan,
+            &[&head, &view, &view_functions, &js, &runtime, &action_defs, &boot_validation],
+        ));
+    }
+    definitions.push_str(&action_defs);
     crate::webmcp::turn(plan, &mut runtime)?;
     js.push_str(&crate::control_emission::compact(&runtime));
     let omit_dead_each = !development

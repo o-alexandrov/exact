@@ -114,7 +114,11 @@ pub(super) fn host_runtime(plan: &Plan, census: &Census, reply_cause: bool) -> C
         &stamp,
         &revision,
         include_str!("host-edit.js"),
-        &select_template(&host, "lazy", census.list_windows.lazy),
+        &select_template(
+            &select_template(&host, "lazy", census.list_windows.lazy),
+            "joined",
+            crate::routes::joined(plan) && crate::shapes::shared(plan),
+        ),
         selection,
     ] {
         runtime.push_str(part);
