@@ -98,6 +98,94 @@ impl ViewFunctions {
         (bodies, self.retained, self.literals)
     }
 
+    pub(crate) fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    fn descriptor_decl(prefix: &str, descriptors: &[DescriptorEntry]) -> Option<String> {
+        if descriptors.is_empty() {
+            return None;
+        }
+        let has_self_ref = descriptors.iter().any(|entry| match entry {
+            DescriptorEntry::Holes(holes) => holes
+                .iter()
+                .any(|h| matches!(h, DescriptorHole::SelfIndex(_))),
+            DescriptorEntry::Raw(_) => false,
+        });
+        let format_entry = |idx: usize, entry: &DescriptorEntry, out: &mut String| {
+            use std::fmt::Write;
+            match entry {
+                DescriptorEntry::Raw(s) => out.push_str(s),
+                DescriptorEntry::Holes(holes) => {
+                    out.push('[');
+                    for (j, hole) in holes.iter().enumerate() {
+                        if j > 0 {
+                            out.push(',');
+                        }
+                        match hole {
+                            DescriptorHole::Expr(e) => out.push_str(e),
+                            DescriptorHole::SelfIndex(k) => {
+                                debug_assert!(*k < idx, "descriptor self-ref {k} must precede {idx}");
+                                let _ = write!(out, "a[{k}]");
+                            }
+                        }
+                    }
+                    out.push(']');
+                }
+            }
+        };
+        if has_self_ref {
+            // Build into local `a` and publish `_vd{prefix}=a` only after all entries succeed
+            // (no partial table on error); compiler-owned lower-index refs emit `a[k]` directly.
+            let mut out = format!("let _vd{prefix};function _v{prefix}(i){{if(!_vd{prefix}){{const a=[];");
+            for (idx, d) in descriptors.iter().enumerate() {
+                use std::fmt::Write;
+                let _ = write!(out, "a[{idx}]=");
+                format_entry(idx, d, &mut out);
+                out.push(';');
+            }
+            out.push_str(&format!("_vd{prefix}=a;}}return _vd{prefix}[i]}}"));
+            return Some(out);
+        }
+        let mut out = format!("let _vd{prefix};function _v{prefix}(i){{return (_vd{prefix}??=[");
+        for (idx, d) in descriptors.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            format_entry(idx, d, &mut out);
+        }
+        out.push_str("])[i]}");
+        Some(out)
+    }
+
+    pub fn static_descriptor(&mut self, expr: String) -> String {
+        let idx = self.descriptors.len();
+        self.descriptors.push(DescriptorEntry::Raw(expr));
+        format!("_v{}({idx})", self.prefix)
+    }
+
+    /// Record a structured descriptor whose same-table child references are compiler-owned
+    /// lower-index `DescriptorHole::SelfIndex(k)` slots (`k < idx`).
+    pub(crate) fn static_descriptor_holes(&mut self, holes: Vec<DescriptorHole>) -> String {
+        let idx = self.descriptors.len();
+        debug_assert!(holes.iter().all(|h| !matches!(h, DescriptorHole::SelfIndex(k) if *k >= idx)));
+        self.descriptors.push(DescriptorEntry::Holes(holes));
+        format!("_v{}({idx})", self.prefix)
+    }
+
+    pub fn body_count(&self) -> usize {
+        self.bodies.len()
+    }
+
+    pub fn rewrite_const_refs_range(&mut self, start: usize, renames: &[(String, String)]) {
+        if renames.is_empty() {
+            return;
+        }
+        for body in &mut self.bodies[start..] {
+            crate::expr::fns::rewrite_const_refs(body, renames);
+        }
+    }
+
     pub fn merge_from(&mut self, other: &Self) {
         if other.retained && !self.retained {
             self.retained = true;

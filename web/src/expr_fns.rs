@@ -47,7 +47,7 @@ pub(crate) type Printed = BTreeMap<String, Function>;
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) struct Function {
-    definition: String,
+    pub(super) definition: String,
     helpers: Helpers,
     traps: bool,
     refuses: bool,
@@ -737,6 +737,341 @@ fn shared_calls(script: &str) -> impl Iterator<Item = &str> {
 }
 
 /// The functions that `scripts` call, those that they call in turn, and the lists that these read.
+
+/// Intern an immutable, closed JS array/record literal consumed only by read-only list
+/// iteration (`$each`/`.map`/`.filter`), returning a deterministic binding name
+/// (`$ct_<12hex>`) stored in `plan.facts.printed_fns`.
+///
+/// If a different literal already occupies a slot (hash collision), probes suffixes
+/// (`_1`, `_2`, ...) locally. Cross-worker / cross-route merges detect any conflicting
+/// definition via [`merge_printed`] and mark the key poisoned (`definition = ""`) instead
+/// of panicking; [`definitions`] skips poisoned keys and [`inline_singleton_const_tables`]
+/// uses a JS-string-aware scanner so quoted user strings containing `$ct_...` are never
+/// rewritten or counted.
+pub(super) fn intern_const_table(plan: &Plan, literal_js: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(literal_js.as_bytes());
+    let base = format!(
+        "$ct_{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    );
+    let mut printed = plan.facts.printed_fns.borrow_mut();
+    for suffix in 0usize.. {
+        let name = if suffix == 0 {
+            base.clone()
+        } else {
+            format!("{base}_{suffix}")
+        };
+        let def = format!("const {name}={literal_js};");
+        match printed.get(&name) {
+            Some(existing) if !existing.definition.is_empty() && existing.definition == def => {
+                return name;
+            }
+            Some(_) => continue,
+            None => {
+                printed.insert(
+                    name.clone(),
+                    Function {
+                        definition: def,
+                        helpers: Helpers::default(),
+                        traps: false,
+                        refuses: false,
+                        scalar: false,
+                        option: false,
+                        bool_val: false,
+                        scalar_text: false,
+                    },
+                );
+                return name;
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Merge `printed_fns` across route/worker passes without panicking on a `$ct_*` collision.
+/// Returns a list of `(old_name, new_name)` renames if an incoming `$ct_*` key collides with
+/// a different definition already in `dst`, so callers that own the incoming script can
+/// rewrite identifier tokens cleanly; when no script rewrite is possible (or the incoming
+/// definition was already poisoned), the colliding key is declined (not overwritten).
+pub(crate) fn merge_printed(
+    dst: &mut Printed,
+    src: impl IntoIterator<Item = (String, Function)>,
+) -> Vec<(String, String)> {
+    let mut renames = Vec::new();
+    for (name, mut func) in src {
+        if name.starts_with("$ct_") {
+            if let Some(existing) = dst.get(&name) {
+                if existing.definition == func.definition {
+                    continue;
+                }
+                // Collision: allocate a fresh unique suffix in `dst` and record the rename
+                // instead of panicking or silently clobbering `existing`.
+                let lit = func
+                    .definition
+                    .strip_prefix(&format!("const {name}="))
+                    .and_then(|s| s.strip_suffix(';'))
+                    .map(str::to_owned);
+                if let Some(lit) = lit {
+                    for suffix in 1usize.. {
+                        let candidate = format!("{name}_{suffix}");
+                        let cand_def = format!("const {candidate}={lit};");
+                        match dst.get(&candidate) {
+                            Some(e) if e.definition == cand_def => {
+                                renames.push((name, candidate));
+                                break;
+                            }
+                            Some(_) => continue,
+                            None => {
+                                func.definition = cand_def;
+                                dst.insert(candidate.clone(), func);
+                                renames.push((name, candidate));
+                                break;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        dst.insert(name, func);
+    }
+    renames
+}
+
+/// Visit every non-string, non-comment JS code span `(start, end)` in `script`, skipping
+/// single/double-quoted strings, line/block comments, and template literal text while
+/// descending into `${...}` interpolations with balanced brace tracking.
+pub(crate) fn scan_js_code(script: &str, mut on_span: impl FnMut(usize, usize)) {
+    let bytes = script.as_bytes();
+    let mut i = 0usize;
+    let mut span_start = 0usize;
+    let mut tmpl_braces: Vec<usize> = Vec::new();
+    let flush = |start: usize, end: usize, cb: &mut dyn FnMut(usize, usize)| {
+        if end > start {
+            cb(start, end);
+        }
+    };
+    let skip_template_text = |i: &mut usize, tmpl_braces: &mut Vec<usize>| {
+        while *i < bytes.len() {
+            if bytes[*i] == b'\\' {
+                *i = (*i + 2).min(bytes.len());
+            } else if bytes[*i] == b'`' {
+                *i += 1;
+                break;
+            } else if bytes[*i] == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+                tmpl_braces.push(0);
+                *i += 2;
+                break;
+            } else {
+                *i += 1;
+            }
+        }
+    };
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                flush(span_start, i, &mut on_span);
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                span_start = i;
+                continue;
+            }
+            b'`' => {
+                flush(span_start, i, &mut on_span);
+                i += 1;
+                skip_template_text(&mut i, &mut tmpl_braces);
+                span_start = i;
+                continue;
+            }
+            b'{' if !tmpl_braces.is_empty() => {
+                *tmpl_braces.last_mut().unwrap() += 1;
+                i += 1;
+                continue;
+            }
+            b'}' if !tmpl_braces.is_empty() => {
+                let depth = tmpl_braces.last_mut().unwrap();
+                if *depth > 0 {
+                    *depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                flush(span_start, i, &mut on_span);
+                tmpl_braces.pop();
+                i += 1;
+                skip_template_text(&mut i, &mut tmpl_braces);
+                span_start = i;
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                flush(span_start, i, &mut on_span);
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                span_start = i;
+                continue;
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                flush(span_start, i, &mut on_span);
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                span_start = i;
+                continue;
+            }
+            b'/' => {
+                // Skip JS regex literals (e.g. `/[!'()*]/g`) so quotes inside regex classes
+                // never desync string-literal scanning across the rest of the script.
+                let mut p = i;
+                while p > 0 && bytes[p - 1].is_ascii_whitespace() {
+                    p -= 1;
+                }
+                let regex_prev = p == 0 || {
+                    let prev = bytes[p - 1];
+                    if matches!(prev, b'(' | b',' | b'=' | b':' | b'[' | b'!' | b'&' | b'|' | b'?' | b'{' | b'}' | b';' | b'~' | b'^' | b'+' | b'-' | b'*' | b'%' | b'<' | b'>') {
+                        true
+                    } else if prev.is_ascii_alphabetic() {
+                        let mut w = p;
+                        while w > 0 && (bytes[w - 1].is_ascii_alphanumeric() || matches!(bytes[w - 1], b'_' | b'$')) {
+                            w -= 1;
+                        }
+                        matches!(&script[w..p], "return" | "case" | "throw" | "in" | "of" | "typeof" | "void" | "delete" | "new" | "else" | "do")
+                    } else {
+                        false
+                    }
+                };
+                if regex_prev {
+                    let mut j = i + 1;
+                    let mut in_class = false;
+                    let mut closed = false;
+                    while j < bytes.len() && bytes[j] != b'\n' {
+                        match bytes[j] {
+                            b'\\' => j = (j + 2).min(bytes.len()),
+                            b'[' => { in_class = true; j += 1; }
+                            b']' => { in_class = false; j += 1; }
+                            b'/' if !in_class => { j += 1; closed = true; break; }
+                            _ => j += 1,
+                        }
+                    }
+                    if closed {
+                        flush(span_start, i, &mut on_span);
+                        while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                            j += 1;
+                        }
+                        i = j;
+                        span_start = i;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    flush(span_start, bytes.len(), &mut on_span);
+}
+
+/// Scan JS source outside single/double/template string literals and comments, yielding byte
+/// offsets where `needle` appears as a whole identifier token (for `is_const`) or call
+/// prefix (for `!is_const`). Never matches inside quoted user strings.
+pub(crate) fn code_ident_matches(script: &str, needle: &str, is_const: bool) -> Vec<usize> {
+    let mut hits = Vec::new();
+    let bytes = script.as_bytes();
+    let nbytes = needle.as_bytes();
+    if nbytes.is_empty() || bytes.len() < nbytes.len() {
+        return hits;
+    }
+    scan_js_code(script, |start, end| {
+        let mut i = start;
+        while i + nbytes.len() <= end {
+            if bytes[i..].starts_with(nbytes) {
+                let before_ok = i == 0
+                    || !script[..i]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.'));
+                let after_ok = if is_const {
+                    !script[i + nbytes.len()..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+                } else {
+                    true
+                };
+                if before_ok && after_ok {
+                    hits.push(i);
+                    i += nbytes.len();
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    });
+    hits
+}
+
+/// Rewrite identifier tokens outside string literals according to `renames` (`old` -> `new`).
+pub(crate) fn rewrite_const_refs(script: &mut String, renames: &[(String, String)]) {
+    if renames.is_empty() {
+        return;
+    }
+    let mut edits: Vec<(usize, usize, &str)> = Vec::new();
+    for (old, new) in renames {
+        for at in code_ident_matches(script, old, true) {
+            edits.push((at, at + old.len(), new.as_str()));
+        }
+    }
+    edits.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (start, end, replacement) in edits {
+        script.replace_range(start..end, replacement);
+    }
+}
+
+/// Inline any `$ct_*` constant table referenced only once in code outside strings across
+/// `script` + `extra` (with that single reference inside `script`), eliminating the `+40 B`
+/// `const $ct_...=;` declaration overhead on singletons without touching user strings.
+pub(crate) fn inline_singleton_const_tables(plan: &Plan, script: &mut String, extra: &[&str]) {
+    let printed = plan.facts.printed_fns.borrow();
+    let mut replacements: Vec<(usize, usize, &str)> = Vec::new();
+    for (name, function) in printed.iter() {
+        if !name.starts_with("$ct_") {
+            continue;
+        }
+        if extra.iter().any(|s| !code_ident_matches(s, name, true).is_empty()) {
+            continue;
+        }
+        let hits = code_ident_matches(script, name, true);
+        if hits.len() != 1 {
+            continue;
+        }
+        if let Some(lit) = function
+            .definition
+            .strip_prefix(&format!("const {name}="))
+            .and_then(|s| s.strip_suffix(';'))
+        {
+            replacements.push((hits[0], hits[0] + name.len(), lit));
+        }
+    }
+    replacements.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    for (start, end, lit) in replacements {
+        script.replace_range(start..end, lit);
+    }
+}
+
+/// The functions and interned constant tables that `scripts` reference in code, transitively.
 pub(crate) fn definitions(plan: &Plan, scripts: &[&str]) -> String {
     let printed = plan.facts.printed_fns.borrow();
     let mut definitions = BTreeMap::new();

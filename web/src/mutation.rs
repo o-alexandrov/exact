@@ -850,13 +850,14 @@ pub(crate) fn script(
         .borrow()
         .values()
         .for_each(|b| action_defs.push_str(b));
-    if has_derives {
-        definitions.push_str(equality);
-        definitions.push_str(&crate::derive::runtime(scoped, journal, root_only));
-        definitions.push_str(&crate::derive::emit_reachable_definitions(
-            plan,
-            &[&head, &view, &view_functions, &js, &runtime, &action_defs, &boot_validation],
-        ));
+    let derive_roots: [&str; 7] = [&head, &view, &view_functions, &js, &runtime, &action_defs, &boot_validation];
+    if has_derives || !plan.derives.is_empty() {
+        let emitted = crate::derive::emit_reachable_definitions_checked(plan, &derive_roots)?;
+        if has_derives {
+            definitions.push_str(equality);
+            definitions.push_str(&crate::derive::runtime(scoped, journal, root_only));
+            definitions.push_str(&emitted);
+        }
     }
     definitions.push_str(&action_defs);
     crate::webmcp::turn(plan, &mut runtime)?;

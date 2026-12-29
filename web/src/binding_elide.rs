@@ -344,7 +344,16 @@ pub(crate) fn row_with(
     if fast.is_empty() {
         let body = if scope.flat { row } else { format!("({row})") };
         if scope.flat && census.development && plan.node(exact_plan::NodesId(id as u32)).handlers.len == 0 {
-            if let Some((templated, holes)) = parameterize_vnode_row_holes(id, &body, site_key, census.view_functions.prefix()) {
+            let derive_fns = plan.facts.derive_functions.borrow();
+            let parameterized = parameterize_vnode_row_holes(
+                id,
+                &body,
+                site_key,
+                census.view_functions.prefix(),
+                |did| derive_fns.contains_key(&did),
+            );
+            drop(derive_fns);
+            if let Some((templated, holes)) = parameterized {
                 let site_ref = census.view_functions.static_descriptor_holes(holes);
                 return Ok(crate::bindings::keep_with_inputs_site(
                     plan, scope, &node_key, inputs, &templated, Some(&site_ref), census,
@@ -375,7 +384,7 @@ pub(crate) fn row_with(
 }
 
 pub(crate) fn parameterize_container_row(node_id: usize, body: &str) -> Option<(String, String)> {
-    let (out, holes) = parameterize_row(node_id, body, false, false, None)?;
+    let (out, holes) = parameterize_row(node_id, body, false, false, None, &|_| false)?;
     Some((out, format_holes(&holes)))
 }
 
@@ -383,13 +392,13 @@ pub(crate) fn parameterize_container_row(node_id: usize, body: &str) -> Option<(
 /// leaf keyed rows (`site_key == true`, `key:s+k`). Handles compact base-62 binding keys
 /// (`"binding:<b62>[:<b62>]"`), short worker prefixes (`j_<b62>_<b62>`, `jd<b62>_<b62>`),
 /// descriptor refs (`_v<prefix>(<idx>)`), repeated child node keys `'n<digits>'` (deduplicated
-/// per descriptor), and dev `'data-site':<digits>`.
+/// per descriptor), compiler-known bare derive site refs (`,d<id>)`), and dev `'data-site':<digits>`.
 pub(crate) fn parameterize_vnode_row(
     node_id: usize,
     body: &str,
     site_key: bool,
 ) -> Option<(String, String)> {
-    let (out, holes) = parameterize_row(node_id, body, site_key, true, None)?;
+    let (out, holes) = parameterize_row(node_id, body, site_key, true, None, &|_| false)?;
     Some((out, format_holes(&holes)))
 }
 
@@ -398,8 +407,9 @@ pub(crate) fn parameterize_vnode_row_holes(
     body: &str,
     site_key: bool,
     self_prefix: &str,
+    is_emitted_derive: impl Fn(u32) -> bool,
 ) -> Option<(String, Vec<crate::shapes::DescriptorHole>)> {
-    parameterize_row(node_id, body, site_key, true, Some(self_prefix))
+    parameterize_row(node_id, body, site_key, true, Some(self_prefix), &is_emitted_derive)
 }
 
 fn format_holes(holes: &[crate::shapes::DescriptorHole]) -> String {
@@ -419,6 +429,7 @@ fn parameterize_row(
     site_key: bool,
     child_keys: bool,
     self_prefix: Option<&str>,
+    is_emitted_derive: &dyn Fn(u32) -> bool,
 ) -> Option<(String, Vec<crate::shapes::DescriptorHole>)> {
     let self_key = if site_key {
         "key:s+k".to_owned()
@@ -589,7 +600,11 @@ fn parameterize_row(
                 let is_derive = ident.len() >= 2
                     && ident.as_bytes()[0] == b'd'
                     && ident.as_bytes()[1..].iter().all(u8::is_ascii_digit)
-                    && (bytes.get(i) == Some(&b'(') || (bytes.get(i) == Some(&b',') && body[..start].ends_with("$fc(")));
+                    && (bytes.get(i) == Some(&b'(')
+                        || (bytes.get(i) == Some(&b',') && body[..start].ends_with("$fc("))
+                        || (prev_sig == b','
+                            && bytes.get(i) == Some(&b')')
+                            && ident[1..].parse::<u32>().is_ok_and(is_emitted_derive)));
                 if is_derive || is_view_fn_ident(ident) {
                     let idx = push_expr(&mut holes, &mut hole_idx, ident.to_owned());
                     out.push_str(&format!("s[{idx}]"));

@@ -651,7 +651,7 @@ impl Facts {
         }
     }
 
-    pub(crate) fn merge_view_worker_delta(&self, d: &ViewWorkerDelta) {
+    pub(crate) fn merge_view_worker_delta(&self, d: &ViewWorkerDelta) -> Vec<(String, String)> {
         self.expr_helpers.set(self.expr_helpers.get().union(d.expr_helpers));
         let cells = [
             &self.expr_finite,
@@ -704,16 +704,32 @@ impl Facts {
         self.outer_item_reads
             .borrow_mut()
             .extend(d.outer_item_reads.iter().copied());
-        self.derive_functions
-            .borrow_mut()
-            .extend(d.derive_functions.iter().map(|(&k, v)| (k, v.clone())));
         if d.used_frame_cut { self.used_frame_cut.set(true); }
-        self.printed_fns
-            .borrow_mut()
-            .extend(d.printed_fns.iter().map(|(k, v)| (k.clone(), v.clone())));
-        self.action_functions
-            .borrow_mut()
-            .extend(d.action_functions.iter().map(|(&k, v)| (k, v.clone())));
+        let const_renames = crate::expr::fns::merge_printed(
+            &mut self.printed_fns.borrow_mut(),
+            d.printed_fns.iter().map(|(k, v)| (k.clone(), v.clone())),
+        );
+        if const_renames.is_empty() {
+            self.derive_functions
+                .borrow_mut()
+                .extend(d.derive_functions.iter().map(|(&k, v)| (k, v.clone())));
+            self.action_functions
+                .borrow_mut()
+                .extend(d.action_functions.iter().map(|(&k, v)| (k, v.clone())));
+        } else {
+            let mut derives = self.derive_functions.borrow_mut();
+            for (&k, v) in &d.derive_functions {
+                let mut raw = v.render_raw(k);
+                crate::expr::fns::rewrite_const_refs(&mut raw, &const_renames);
+                derives.insert(k, crate::derive::DeriveEntry::Raw(raw.into()));
+            }
+            let mut actions = self.action_functions.borrow_mut();
+            for (&k, v) in &d.action_functions {
+                let mut body = v.clone();
+                crate::expr::fns::rewrite_const_refs(&mut body, &const_renames);
+                actions.insert(k, body);
+            }
+        }
         let mut live = self.live_rows.borrow_mut();
         live.image |= d.live_flags[0];
         live.media |= d.live_flags[1];
@@ -722,6 +738,7 @@ impl Facts {
         live.symbols |= d.live_flags[4];
         live.artwork |= d.live_flags[5];
         live.kept |= d.live_flags[6];
+        const_renames
     }
 
     pub(crate) fn append_shared_functions(&self, out: &mut String) {

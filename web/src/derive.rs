@@ -478,7 +478,6 @@ impl DeriveEntry {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn render_raw(&self, id: u32) -> String {
         let mut out = String::with_capacity(self.raw_len(id));
         self.write_raw(id, &mut out);
@@ -1240,7 +1239,58 @@ fn define(plan: &Plan, root: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Define only the deferred `pending` derives whose `d<id>(` call actually survived in `js`.
+/// Collect every standalone JS identifier `d<id>` in `script`, skipping quoted strings
+/// (`'...'`, `"..."`), line/block comments (`//`, `/* */`), template literal text (while
+/// scanning inside `${...}` expressions), property accesses (`.d<id>`), and object keys
+/// (`{d<id>: ...}` / `,d<id>: ...`) while preserving ternary branches (`cond ? d0 : d1`).
+fn collect_derive_ident_refs(script: &str, out: &mut BTreeSet<u32>) {
+    let bytes = script.as_bytes();
+    let mut prev_sig = 0u8;
+    crate::expr::fns::scan_js_code(script, |start, end| {
+        let mut i = start;
+        while i < end {
+            let b = bytes[i];
+            if b == b'd' {
+                let prev_ok = i == start
+                    || !(bytes[i - 1].is_ascii_alphanumeric()
+                        || matches!(bytes[i - 1], b'_' | b'$' | b'.'));
+                if prev_ok {
+                    let mut j = i + 1;
+                    while j < end && bytes[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    let mut next_sig = j;
+                    while next_sig < end && bytes[next_sig].is_ascii_whitespace() {
+                        next_sig += 1;
+                    }
+                    // Exclude object property keys `{d0: 1}` / `,d0: 1` while keeping ternary `c ? d0 : d1`.
+                    let is_obj_key =
+                        bytes.get(next_sig) == Some(&b':') && matches!(prev_sig, b'{' | b',');
+                    let next_ok = j > i + 1
+                        && !is_obj_key
+                        && (j == end
+                            || !(bytes[j].is_ascii_alphanumeric()
+                                || matches!(bytes[j], b'_' | b'$')));
+                    if next_ok {
+                        if let Ok(id) = script[i + 1..j].parse::<u32>() {
+                            out.insert(id);
+                        }
+                    }
+                    prev_sig = b'd';
+                    i = j;
+                    continue;
+                }
+            }
+            if !b.is_ascii_whitespace() {
+                prev_sig = b;
+            }
+            i += 1;
+        }
+    });
+}
+
+/// Define only the deferred `pending` derives whose `d<id>` identifier actually survived in `js`
+/// (including direct `d<id>(...)`, `$fc(d<id>,...)`, and bare descriptor/site references).
 /// Derives queued during `expr::finite()` probing that were unfolded into static CSS or
 /// discarded on probe fallback are dropped without lowering or entering `derive_functions`.
 pub(crate) fn flush_pending_in_js(plan: &Plan, pending: &Pending, js: &str) -> Result<(), String> {
@@ -1249,32 +1299,7 @@ pub(crate) fn flush_pending_in_js(plan: &Plan, pending: &Pending, js: &str) -> R
         return Ok(());
     }
     let mut retained = BTreeSet::new();
-    let bytes = js.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'd' {
-            let prev_ok = i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric()
-                    || matches!(bytes[i - 1], b'_' | b'$' | b'.'));
-            if prev_ok {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > i + 1
-                    && (bytes.get(j) == Some(&b'(')
-                        || (bytes.get(j) == Some(&b',') && js[..i].ends_with("$fc(")))
-                {
-                    if let Ok(id) = js[i + 1..j].parse::<u32>() {
-                        retained.insert(id);
-                    }
-                }
-                i = j;
-                continue;
-            }
-        }
-        i += 1;
-    }
+    collect_derive_ident_refs(js, &mut retained);
     let to_define: Vec<u32> = queued.drain(..).filter(|id| retained.contains(id)).collect();
     drop(queued);
     for id in to_define {
@@ -1327,36 +1352,23 @@ fn dt_helper_len(param_arity: usize, extra_arity: usize) -> usize {
     write_dt_helper(param_arity, extra_arity, &mut s);
     s.len()
 }
-fn scan_derive_refs(script: &str, entries: &BTreeMap<u32, DeriveEntry>, out: &mut BTreeSet<u32>) {
-    let bytes = script.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'd' {
-            let prev_ok = i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric()
-                    || matches!(bytes[i - 1], b'_' | b'$' | b'.'));
-            if prev_ok {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                let next_ok = j > i + 1
-                    && (j == bytes.len()
-                        || !(bytes[j].is_ascii_alphanumeric()
-                            || matches!(bytes[j], b'_' | b'$')));
-                if next_ok {
-                    if let Ok(id) = script[i + 1..j].parse::<u32>() {
-                        if entries.contains_key(&id) {
-                            out.insert(id);
-                        }
-                    }
-                }
-                i = j;
-                continue;
-            }
+fn scan_derive_refs(
+    script: &str,
+    entries: &BTreeMap<u32, DeriveEntry>,
+    derive_count: u32,
+    out: &mut BTreeSet<u32>,
+    missing: &mut BTreeSet<u32>,
+) {
+    let mut idents = BTreeSet::new();
+    collect_derive_ident_refs(script, &mut idents);
+    for id in idents {
+        if entries.contains_key(&id) {
+            out.insert(id);
+        } else if id < derive_count {
+            missing.insert(id);
         }
-        i += 1;
     }
+    let bytes = script.as_bytes();
     let needle = "deriveCache.get(";
     let mut pos = 0;
     while let Some(rel) = script[pos..].find(needle) {
@@ -1379,10 +1391,18 @@ fn scan_derive_refs(script: &str, entries: &BTreeMap<u32, DeriveEntry>, out: &mu
     }
 }
 
-fn reachable_derives(entries: &BTreeMap<u32, DeriveEntry>, root_scripts: &[&str]) -> BTreeSet<u32> {
+/// Single-pass reachability + liveness walk: scans each root script and live derive body once,
+/// collecting both reachable defined derive IDs and any referenced plan derive IDs missing
+/// from `entries`.
+fn reachable_derives_checked(
+    entries: &BTreeMap<u32, DeriveEntry>,
+    derive_count: u32,
+    root_scripts: &[&str],
+) -> (BTreeSet<u32>, BTreeSet<u32>) {
     let mut live = BTreeSet::new();
+    let mut missing = BTreeSet::new();
     for &s in root_scripts {
-        scan_derive_refs(s, entries, &mut live);
+        scan_derive_refs(s, entries, derive_count, &mut live, &mut missing);
     }
     let mut queue: VecDeque<u32> = live.iter().copied().collect();
     while let Some(id) = queue.pop_front() {
@@ -1390,13 +1410,17 @@ fn reachable_derives(entries: &BTreeMap<u32, DeriveEntry>, root_scripts: &[&str]
         match entry {
             DeriveEntry::Structured(t) => {
                 for &c in t.callees.iter() {
-                    if entries.contains_key(&c) && live.insert(c) {
-                        queue.push_back(c);
+                    if entries.contains_key(&c) {
+                        if live.insert(c) {
+                            queue.push_back(c);
+                        }
+                    } else if c < derive_count {
+                        missing.insert(c);
                     }
                 }
                 let mut found = BTreeSet::new();
-                scan_derive_refs(&t.body_template, entries, &mut found);
-                scan_derive_refs(&t.deps_template, entries, &mut found);
+                scan_derive_refs(&t.body_template, entries, derive_count, &mut found, &mut missing);
+                scan_derive_refs(&t.deps_template, entries, derive_count, &mut found, &mut missing);
                 for c in found {
                     if c != id && live.insert(c) {
                         queue.push_back(c);
@@ -1405,7 +1429,7 @@ fn reachable_derives(entries: &BTreeMap<u32, DeriveEntry>, root_scripts: &[&str]
             }
             DeriveEntry::Raw(s) => {
                 let mut found = BTreeSet::new();
-                scan_derive_refs(s, entries, &mut found);
+                scan_derive_refs(s, entries, derive_count, &mut found, &mut missing);
                 for c in found {
                     if c != id && live.insert(c) {
                         queue.push_back(c);
@@ -1414,19 +1438,50 @@ fn reachable_derives(entries: &BTreeMap<u32, DeriveEntry>, root_scripts: &[&str]
             }
         }
     }
-    live
+    (live, missing)
 }
 
 pub(crate) fn emit_definitions(plan: &Plan) -> String {
     emit_definitions_filtered(plan, None)
 }
 
+#[cfg(test)]
 pub(crate) fn emit_reachable_definitions(plan: &Plan, root_scripts: &[&str]) -> String {
     if root_scripts.is_empty() || plan.facts.tx_split {
         return emit_definitions_filtered(plan, None);
     }
-    let live = reachable_derives(&plan.facts.derive_functions.borrow(), root_scripts);
+    let entries = plan.facts.derive_functions.borrow();
+    let (live, _) = reachable_derives_checked(&entries, plan.derives.len() as u32, root_scripts);
+    drop(entries);
     emit_definitions_filtered(plan, Some(&live))
+}
+
+/// Single-pass reachability + liveness emission for `mutation.rs`: scans `root_scripts` once,
+/// rejects any referenced plan derive lacking a definition (including deferred `$fc(dN,...)`
+/// and bare descriptor `dN` references, and in `tx_split` route splits), and emits live defs.
+pub(crate) fn emit_reachable_definitions_checked(
+    plan: &Plan,
+    root_scripts: &[&str],
+) -> Result<String, String> {
+    let entries = plan.facts.derive_functions.borrow();
+    let derive_count = plan.derives.len() as u32;
+    if root_scripts.is_empty() {
+        drop(entries);
+        return Ok(emit_definitions_filtered(plan, None));
+    }
+    let (live, missing) = reachable_derives_checked(&entries, derive_count, root_scripts);
+    drop(entries);
+    if !missing.is_empty() {
+        let names: Vec<String> = missing.into_iter().map(|id| format!("d{id}")).collect();
+        return Err(format!(
+            "web derive liveness violation: referenced derives lack definitions: {}",
+            names.join(", ")
+        ));
+    }
+    if plan.facts.tx_split {
+        return Ok(emit_definitions_filtered(plan, None));
+    }
+    Ok(emit_definitions_filtered(plan, Some(&live)))
 }
 
 fn dt_table_len(

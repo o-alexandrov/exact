@@ -559,6 +559,7 @@ fn parallel_preemit_defs_impl(
     let scope_instances = scope.instances;
     let scope_qualified_keys = scope.qualified_keys;
     let scope_guarded_resource = scope.guarded_resource;
+    let scope_shares_fns = scope.shares_fns;
     let t_par = std::env::var_os("EXACT_DEV_PROFILE").map(|_| std::time::Instant::now());
     let work_items = work.len();
 
@@ -580,6 +581,7 @@ fn parallel_preemit_defs_impl(
             u8::from(scope_instances),
             u8::from(scope_qualified_keys),
             u8::from(scope_guarded_resource),
+            u8::from(scope_shares_fns),
         ]);
         h.update(census.css_sheet.mark().as_bytes());
         h.update(plan.facts.tx_constant_derives.hash());
@@ -680,8 +682,10 @@ fn parallel_preemit_defs_impl(
     let miss_count = misses.len();
 
     let merge_item = |census: &mut Census, arm_id: Option<exact_plan::ArmsId>, item: &CachedPreemitItem| {
-        plan.facts.merge_view_worker_delta(&item.facts);
+        let const_renames = plan.facts.merge_view_worker_delta(&item.facts);
+        let vf_start = census.view_functions.body_count();
         census.view_functions.merge_from(&item.view_fns);
+        census.view_functions.rewrite_const_refs_range(vf_start, &const_renames);
         census
             .mode_css
             .extend(item.mode_css.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -691,7 +695,9 @@ fn parallel_preemit_defs_impl(
         census.sides |= item.sides;
         census.merge_worker_ref(&item.delta, 0);
         if let (Some(a), Some(body)) = (arm_id, item.arm_body.as_ref()) {
-            census.preemitted_arms.insert(a, body.clone());
+            let mut body = body.clone();
+            crate::expr::fns::rewrite_const_refs(&mut body, &const_renames);
+            census.preemitted_arms.insert(a, body);
         }
     };
     for (arm_id, hit) in &cached_hits {
@@ -769,12 +775,16 @@ fn parallel_preemit_defs_impl(
                                                 crate::shapes::ViewFunctions::with_prefix(format!(
                                                     "cd{idx}_"
                                                 ));
-                                            let mut base_scope = Scope::default();
-                                            base_scope.turns = scope_turns;
-                                            base_scope.flat = scope_flat;
-                                            base_scope.instances = scope_instances;
-                                            base_scope.qualified_keys = scope_qualified_keys;
-                                            base_scope.guarded_resource = scope_guarded_resource;
+                                            let base_scope = Scope::view_worker(
+                                                local_plan,
+                                                None,
+                                                scope_turns,
+                                                scope_flat,
+                                                scope_instances,
+                                                scope_qualified_keys,
+                                                scope_guarded_resource,
+                                                scope_shares_fns,
+                                            );
                                             emit_def_factory(
                                                 local_plan,
                                                 exact_plan::ComponentDefsId(idx as u32),
@@ -791,13 +801,16 @@ fn parallel_preemit_defs_impl(
                                                     "ca{}_",
                                                     arm_id.0
                                                 ));
-                                            let mut arm_scope =
-                                                Scope::at_arm(local_plan, Some(arm_id));
-                                            arm_scope.turns = scope_turns;
-                                            arm_scope.flat = scope_flat;
-                                            arm_scope.instances = scope_instances;
-                                            arm_scope.qualified_keys = scope_qualified_keys;
-                                            arm_scope.guarded_resource = scope_guarded_resource;
+                                            let arm_scope = Scope::view_worker(
+                                                local_plan,
+                                                Some(arm_id),
+                                                scope_turns,
+                                                scope_flat,
+                                                scope_instances,
+                                                scope_qualified_keys,
+                                                scope_guarded_resource,
+                                                scope_shares_fns,
+                                            );
                                             let body = emit_body(
                                                 local_plan,
                                                 arm_id,
@@ -1236,12 +1249,16 @@ fn emit_def_factory(
     let has_actions = df.is_some_and(|f| !f.action_props.is_empty());
     let has_slot = plan.component_slots.iter().any(|sl| sl.def == def_id);
     let carrier_region = plan.arm(def.arm).region.0;
-    let mut def_scope = Scope::default();
-    def_scope.turns = scope.turns;
-    def_scope.flat = scope.flat;
-    def_scope.instances = scope.instances || df.is_some_and(|f| f.slots.len > 0);
-    def_scope.qualified_keys = scope.qualified_keys;
-    def_scope.guarded_resource = scope.guarded_resource;
+    let mut def_scope = Scope::view_worker(
+        plan,
+        None,
+        scope.turns,
+        scope.flat,
+        scope.instances || df.is_some_and(|f| f.slots.len > 0),
+        scope.qualified_keys,
+        scope.guarded_resource,
+        scope.shares_fns,
+    );
     def_scope.component_def = Some((idx, def.props.start, def.props.len, carrier_region));
     def_scope.component_def_has_actions = has_actions;
     def_scope.component_def_has_slot = has_slot;
